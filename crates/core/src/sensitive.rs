@@ -583,6 +583,21 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_start_rejects_active_live_transcript() {
+        with_temp_home(|_| {
+            let live_guard = pid::create_pid_guard(&pid::live_transcript_pid_path()).unwrap();
+            let result = start(Some("Private discussion"));
+            assert!(
+                matches!(result, Err(SensitiveError::CaptureActive("live transcript"))),
+                "sensitive mode must not start while Live captures audio: {result:?}"
+            );
+            assert!(!session_path().exists());
+            drop(live_guard);
+            assert!(start(Some("Private discussion")).is_ok());
+        });
+    }
+
+    #[test]
     fn recording_gate_rejects_active_sensitive_session() {
         with_temp_home(|_| {
             start(Some("Board sync")).unwrap();

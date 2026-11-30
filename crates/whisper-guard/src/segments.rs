@@ -1339,12 +1339,43 @@ pub fn trim_trailing_noise(lines: &[String]) -> Vec<String> {
     }
 }
 
+/// A line up to its last sentence, or `None` if its text is one sentence.
+fn before_last_sentence(line: &str) -> Option<&str> {
+    let text_start = line.len() - text_part(line).len();
+    let text = line[text_start..].trim_end();
+    let end = text
+        .match_indices(". ")
+        .chain(text.match_indices("! "))
+        .chain(text.match_indices("? "))
+        .map(|(i, _)| i)
+        .filter(|&i| ends_sentence(&text[..=i]))
+        .max()?;
+    Some(&line[..text_start + end + 1])
+}
+
+/// Whether the punctuation at the end of `text` closes a sentence. A period
+/// after an abbreviation or an initial ("Mr.", "p.m.", "J.") does not.
+fn ends_sentence(text: &str) -> bool {
+    const ABBREVIATIONS: &[&str] = &[
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "approx", "no",
+    ];
+    let Some(word) = text.strip_suffix('.') else {
+        return true;
+    };
+    let word = word.rsplit(' ').next().unwrap_or(word);
+    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    !(word.chars().count() <= 1
+        || word.contains('.')
+        || ABBREVIATIONS.contains(&word.to_lowercase().as_str()))
+}
+
 /// Strip trailing voice command phrases that get captured by the mic.
 ///
 /// Users commonly say "stop recording" or "end recording" out loud to signal
 /// they're done. The microphone captures these phrases and Whisper transcribes
 /// them as part of the meeting. This function removes them from the last 1-2
-/// lines of the transcript.
+/// lines of the transcript. A line that says more before the command keeps the
+/// sentences that come before the one with the command in it.
 pub fn strip_trailing_commands(lines: &[String]) -> Vec<String> {
     const COMMANDS: &[&str] = &[
         "stop recording",
@@ -1370,11 +1401,10 @@ pub fn strip_trailing_commands(lines: &[String]) -> Vec<String> {
                 .iter()
                 .any(|cmd| text == *cmd || text.ends_with(cmd))
             {
-                tracing::debug!(
-                    line = result.last().map(|l| l.as_str()).unwrap_or(""),
-                    "stripping trailing voice command"
-                );
+                tracing::debug!(line = last.as_str(), "stripping trailing voice command");
+                let kept = before_last_sentence(last).map(str::to_owned);
                 result.pop();
+                result.extend(kept);
             } else {
                 break;
             }
@@ -2519,6 +2549,57 @@ mod tests {
         let result = strip_trailing_commands(&lines);
         assert_eq!(result.len(), 1);
         assert!(result[0].contains("Content"));
+    }
+
+    #[test]
+    fn strip_command_keeps_speech_earlier_in_the_same_line() {
+        let lines = vec![
+            "[0:00] Let's recap".into(),
+            "[10:12] Bob owns the report. It's due Friday! Okay, stop recording.".into(),
+        ];
+        assert_eq!(
+            strip_trailing_commands(&lines),
+            vec![
+                "[0:00] Let's recap",
+                "[10:12] Bob owns the report. It's due Friday!",
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_command_keeps_speech_before_two_trailing_commands() {
+        let lines = vec![
+            "[10:12] Bob owns the report. Okay stop.".into(),
+            "[10:15] Stop recording.".into(),
+        ];
+        assert_eq!(
+            strip_trailing_commands(&lines),
+            vec!["[10:12] Bob owns the report."]
+        );
+    }
+
+    #[test]
+    fn strip_command_does_not_split_at_abbreviations() {
+        for (line, kept) in [
+            ("[0:10] Thanks, Mr. Smith, stop recording.", None),
+            ("[0:10] Call Dr. Lee then stop recording.", None),
+            ("[0:10] Meet at 5 p.m. okay stop recording.", None),
+            ("[0:10] See e.g. stop recording", None),
+            ("[0:10] Ask J. Doe to stop recording.", None),
+            (
+                "[0:10] It's due Friday. Okay, Mr. Smith, stop recording.",
+                Some("[0:10] It's due Friday."),
+            ),
+            (
+                "[0:10] We're done. Thanks Dr. Lee, stop recording.",
+                Some("[0:10] We're done."),
+            ),
+        ] {
+            let lines = vec!["[0:00] Hello there".to_string(), line.to_string()];
+            let mut expected = vec!["[0:00] Hello there".to_string()];
+            expected.extend(kept.map(str::to_string));
+            assert_eq!(strip_trailing_commands(&lines), expected, "{line}");
+        }
     }
 
     #[test]

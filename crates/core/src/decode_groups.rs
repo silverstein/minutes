@@ -292,6 +292,14 @@ pub(crate) struct DecodedAudio {
 /// speech.
 pub(crate) trait AudioDecoder {
     fn decode(&mut self, audio: &[f32]) -> Result<Option<DecodedAudio>, TranscribeError>;
+
+    /// Decode one chunk again on its own, after its group's call lost its
+    /// speech or looped. A lone short chunk is where Whisper most often reads
+    /// its decode-hint prompt back as speech (#1430), so a decoder that sends
+    /// a prompt leaves it out here.
+    fn decode_retry(&mut self, audio: &[f32]) -> Result<Option<DecodedAudio>, TranscribeError> {
+        self.decode(audio)
+    }
 }
 
 impl<F> AudioDecoder for F
@@ -396,7 +404,7 @@ fn decode_group(
     tally: &mut Tally,
 ) -> Result<ChunkLines, TranscribeError> {
     tally.calls += 1;
-    let call = decode_chunks(decoder, samples, &group.chunks)?;
+    let call = decode_chunks(decoder, samples, &group.chunks, false)?;
     if group.chunks.len() == 1 {
         return Ok(call.into_lines(clock_offset));
     }
@@ -421,7 +429,7 @@ fn decode_group(
         };
         for chunk in &group.chunks {
             tally.calls += 1;
-            let one = decode_chunks(decoder, samples, std::slice::from_ref(chunk))?;
+            let one = decode_chunks(decoder, samples, std::slice::from_ref(chunk), true)?;
             let one = one.into_lines(clock_offset);
             lines.add_stats(&one.stats);
             lines.lines.extend(one.lines);
@@ -456,7 +464,7 @@ fn decode_group(
     for (index, chunk) in group.chunks.iter().enumerate() {
         if lost.contains(&index) {
             tally.calls += 1;
-            let one = decode_chunks(decoder, samples, std::slice::from_ref(chunk))?;
+            let one = decode_chunks(decoder, samples, std::slice::from_ref(chunk), true)?;
             let one = one.into_lines(clock_offset);
             lines.add_stats(&one.stats);
             lines.lines.extend(one.lines);
@@ -571,11 +579,13 @@ impl DecodedCall {
     }
 }
 
-/// One decoder call on `chunks` with the kept pauses between them.
+/// One decoder call on `chunks` with the kept pauses between them. `retry`
+/// is a chunk decoded again on its own ([`AudioDecoder::decode_retry`]).
 fn decode_chunks(
     decoder: &mut impl AudioDecoder,
     samples: &[f32],
     chunks: &[(usize, usize)],
+    retry: bool,
 ) -> Result<DecodedCall, TranscribeError> {
     let stretches = speech_stretches(samples, chunks);
     let mut out = DecodedCall {
@@ -591,7 +601,12 @@ fn decode_chunks(
     if audio.is_empty() {
         return Ok(out);
     }
-    let Some(decoded) = decoder.decode(&audio)? else {
+    let decoded = if retry {
+        decoder.decode_retry(&audio)?
+    } else {
+        decoder.decode(&audio)?
+    };
+    let Some(decoded) = decoded else {
         return Ok(out);
     };
     out.stats = decoded.stats;
@@ -1420,6 +1435,37 @@ mod tests {
         let out = decode_groups(&mut decoder, &samples, &[group], 0).unwrap();
         assert_eq!(out.lines, vec!["[0:00] We ship on Friday.", "[0:17] Okay."]);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn chunks_decoded_again_alone_go_through_decode_retry() {
+        // #1430: the retries are the calls that must not carry the prompt.
+        struct Counting {
+            first: usize,
+            retries: usize,
+        }
+        impl AudioDecoder for Counting {
+            fn decode(&mut self, _: &[f32]) -> Result<Option<DecodedAudio>, TranscribeError> {
+                self.first += 1;
+                Ok(None)
+            }
+            fn decode_retry(&mut self, _: &[f32]) -> Result<Option<DecodedAudio>, TranscribeError> {
+                self.retries += 1;
+                Ok(None)
+            }
+        }
+        let (samples, _) = fixture();
+        let plan = DecodePlan::for_source(&samples, 30 * S);
+        let mut counting = Counting {
+            first: 0,
+            retries: 0,
+        };
+        decode_groups(&mut counting, &samples, plan.groups(), 0).unwrap();
+        let chunks: usize = plan.groups().iter().map(|g| g.chunks.len()).sum();
+        let lone = plan.groups().iter().filter(|g| g.chunks.len() == 1).count();
+        assert_eq!(counting.first, plan.groups().len());
+        assert!(chunks > lone);
+        assert_eq!(counting.retries, chunks - lone);
     }
 
     #[test]

@@ -531,6 +531,7 @@ const DECODE_HINT_LEAD: &str = "Names and terms that may appear in this audio:";
 /// The fixed closing sentence of the Whisper decode-hint prompt.
 const DECODE_HINT_INSTRUCTION: &str = "Preserve spelling exactly when heard.";
 
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 fn echo_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -538,6 +539,7 @@ fn echo_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 fn contains_run(words: &[String], run: &[String]) -> bool {
     !run.is_empty() && words.windows(run.len()).any(|window| window == run)
 }
@@ -549,6 +551,7 @@ fn contains_run(words: &[String], run: &[String]) -> bool {
 /// in prompt order within each run, and the segment must contain the whole
 /// fixed lead or the whole fixed instruction. Speech never says those, so a
 /// line that only names a hinted person or term is kept.
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 pub(crate) fn is_decode_prompt_echo(text: &str, prompt: &str) -> bool {
     let words = echo_words(text);
     let prompt_words = echo_words(prompt);

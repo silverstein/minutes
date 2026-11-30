@@ -249,6 +249,7 @@ pub(crate) fn merge_sources(
         cross_source_echo_suppressed,
         sherpa_fell_back_to_whisper: a.sherpa_fell_back_to_whisper || b.sherpa_fell_back_to_whisper,
         silero_found_no_speech: a.silero_found_no_speech && b.silero_found_no_speech,
+        prompt_echo_dropped: a.prompt_echo_dropped + b.prompt_echo_dropped,
     };
     let detected_language = match (voice.detected_language, system.detected_language) {
         (Some(a), Some(b)) if a == b => Some(a),

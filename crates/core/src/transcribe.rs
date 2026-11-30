@@ -69,6 +69,9 @@ pub struct FilterStats {
     /// Silero ran over the whole input and found no speech, so whisper was
     /// not run (#1417).
     pub silero_found_no_speech: bool,
+    /// Whisper segments dropped because they only read the decode-hint
+    /// prompt back (#1430).
+    pub prompt_echo_dropped: usize,
 }
 
 impl FilterStats {
@@ -80,6 +83,12 @@ impl FilterStats {
             parts.push(format!(
                 "cross_source_echo_suppressed: {}",
                 self.cross_source_echo_suppressed
+            ));
+        }
+        if self.prompt_echo_dropped > 0 {
+            parts.push(format!(
+                "decode-hint prompt echoes dropped: {}",
+                self.prompt_echo_dropped
             ));
         }
         if self.silero_found_no_speech {
@@ -486,9 +495,20 @@ impl DecodeHints {
             return None;
         }
         Some(format!(
-            "Names and terms that may appear in this audio: {}. Preserve spelling exactly when heard.",
+            "{DECODE_HINT_LEAD} {}. {DECODE_HINT_INSTRUCTION}",
             phrases.join(", ")
         ))
+    }
+
+    /// These hints without the names and terms, so Whisper gets no prompt.
+    /// The clock and format fields stay.
+    #[cfg_attr(not(feature = "whisper"), allow(dead_code))]
+    pub(crate) fn without_prompt(&self) -> Self {
+        Self {
+            priority_phrases: Vec::new(),
+            contextual_phrases: Vec::new(),
+            ..self.clone()
+        }
     }
 
     #[cfg(feature = "parakeet")]
@@ -504,6 +524,62 @@ impl DecodeHints {
             .cloned()
             .collect()
     }
+}
+
+/// The fixed opening of the Whisper decode-hint prompt.
+const DECODE_HINT_LEAD: &str = "Names and terms that may appear in this audio:";
+/// The fixed closing sentence of the Whisper decode-hint prompt.
+const DECODE_HINT_INSTRUCTION: &str = "Preserve spelling exactly when heard.";
+
+fn echo_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn contains_run(words: &[String], run: &[String]) -> bool {
+    !run.is_empty() && words.windows(run.len()).any(|window| window == run)
+}
+
+/// Whether a Whisper segment only reads the decode-hint `prompt` back
+/// (#1430), such as `Alex Chen, X1. Preserve spelling exactly when heard.`
+///
+/// Every word of the segment must come from runs of the prompt's own words,
+/// in prompt order within each run, and the segment must contain the whole
+/// fixed lead or the whole fixed instruction. Speech never says those, so a
+/// line that only names a hinted person or term is kept.
+pub(crate) fn is_decode_prompt_echo(text: &str, prompt: &str) -> bool {
+    let words = echo_words(text);
+    let prompt_words = echo_words(prompt);
+    if words.is_empty() {
+        return false;
+    }
+    let anchored = contains_run(&words, &echo_words(DECODE_HINT_INSTRUCTION))
+        || contains_run(&words, &echo_words(DECODE_HINT_LEAD));
+    if !anchored {
+        return false;
+    }
+    // Cover the segment with the longest prompt runs, left to right. A
+    // repeated sentence is two runs.
+    let mut at = 0;
+    while at < words.len() {
+        let longest = (0..prompt_words.len())
+            .map(|start| {
+                prompt_words[start..]
+                    .iter()
+                    .zip(&words[at..])
+                    .take_while(|(prompt, said)| prompt == said)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        if longest == 0 {
+            return false;
+        }
+        at += longest;
+    }
+    true
 }
 
 fn normalize_decode_hint_candidate(
@@ -964,6 +1040,7 @@ impl ChunkLines {
         self.stats.skipped_no_speech += other.skipped_no_speech;
         self.stats.after_no_speech_filter += other.after_no_speech_filter;
         self.stats.rescued_no_speech += other.rescued_no_speech;
+        self.stats.prompt_echo_dropped += other.prompt_echo_dropped;
         self.stats.sherpa_fell_back_to_whisper |= other.sherpa_fell_back_to_whisper;
     }
 }
@@ -1151,12 +1228,33 @@ impl crate::decode_groups::AudioDecoder for WhisperCall<'_> {
         &mut self,
         audio: &[f32],
     ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
+        self.decode_with(audio, self.hints)
+    }
+
+    /// A chunk decoded again alone gets no prompt: short lone chunks are
+    /// where Whisper read the prompt back as speech (#1430).
+    fn decode_retry(
+        &mut self,
+        audio: &[f32],
+    ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
+        let hints = self.hints.without_prompt();
+        self.decode_with(audio, &hints)
+    }
+}
+
+#[cfg(feature = "whisper")]
+impl WhisperCall<'_> {
+    fn decode_with(
+        &self,
+        audio: &[f32],
+        hints: &DecodeHints,
+    ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
         match transcribe_whisper_samples_on_clock(
             self.ctx,
             audio,
             Path::new("<decode-group>"),
             self.config,
-            self.hints,
+            hints,
             DECODE_GROUP_CLOCK,
         ) {
             Ok(result) => Ok(Some(crate::decode_groups::DecodedAudio {
@@ -2256,12 +2354,13 @@ fn transcribe_with_whisper(
     params.set_n_threads(num_cpus());
     params.set_language(config.transcription.language.as_deref());
     params.set_token_timestamps(true);
-    if let Some(initial_prompt) = hints.whisper_initial_prompt() {
+    let initial_prompt = hints.whisper_initial_prompt();
+    if let Some(initial_prompt) = initial_prompt.as_deref() {
         tracing::debug!(
             phrases = hints.combined_phrases(12).len(),
             "applying whisper decode hints"
         );
-        params.set_initial_prompt(&initial_prompt);
+        params.set_initial_prompt(initial_prompt);
     }
 
     // Watchdog: abort only when whisper stops making progress, never merely
@@ -2344,6 +2443,15 @@ fn transcribe_with_whisper(
         if text.is_empty() {
             continue;
         }
+        // Whisper can read its prompt back as speech, most often on short or
+        // quiet audio (#1430). Such a line is never rescued.
+        if initial_prompt
+            .as_deref()
+            .is_some_and(|prompt| is_decode_prompt_echo(text, prompt))
+        {
+            stats.prompt_echo_dropped += 1;
+            continue;
+        }
 
         let mins = start_ts / 6000;
         let secs = (start_ts % 6000) / 100;
@@ -2380,6 +2488,12 @@ fn transcribe_with_whisper(
     }
 
     word_clock.finish(&mut seg_data, &mut rescued_seg_data);
+    if stats.prompt_echo_dropped > 0 {
+        tracing::warn!(
+            dropped = stats.prompt_echo_dropped,
+            "dropped whisper segments that only repeated the decode-hint prompt"
+        );
+    }
 
     // Rescue: if ALL segments were filtered out but some had text, keep them.
     // This prevents blank transcripts from long recordings where the no_speech
@@ -6930,6 +7044,7 @@ Hello there.
             cross_source_echo_suppressed: 0,
             sherpa_fell_back_to_whisper: false,
             silero_found_no_speech: false,
+            prompt_echo_dropped: 0,
         };
         let d = stats.diagnosis();
         assert!(
@@ -6967,6 +7082,7 @@ Hello there.
             cross_source_echo_suppressed: 0,
             sherpa_fell_back_to_whisper: false,
             silero_found_no_speech: false,
+            prompt_echo_dropped: 0,
         };
         let d = stats.diagnosis();
         assert!(
@@ -7030,6 +7146,57 @@ Hello there.
         assert!(prompt.contains("Alex Chen"));
         assert!(prompt.contains("X1 Planning"));
         assert!(prompt.contains("Preserve spelling exactly"));
+    }
+
+    #[test]
+    fn prompt_echoes_from_issue_1430_are_recognized() {
+        let hints = DecodeHints::from_candidates(
+            &["Mat".to_string(), "Alex Chen".to_string(), "X1".to_string()],
+            &["Planning Review".to_string()],
+        );
+        let prompt = hints.whisper_initial_prompt().expect("prompt");
+        for echo in [
+            "Mat, Alex Chen, X1, Planning Review. Preserve spelling exactly when heard.",
+            "Preserve spelling exactly when heard.",
+            "Preserve spelling exactly when heard. Preserve spelling exactly when heard.",
+            "preserve spelling exactly when heard Preserve spelling exactly when heard",
+            "Names and terms that may appear in this audio: Mat, Alex Chen.",
+            "X1, Planning Review Preserve spelling exactly when heard",
+        ] {
+            assert!(is_decode_prompt_echo(echo, &prompt), "{echo}");
+        }
+    }
+
+    #[test]
+    fn speech_with_hinted_names_is_not_a_prompt_echo() {
+        let hints = DecodeHints::from_candidates(
+            &["Mat".to_string(), "Alex Chen".to_string(), "X1".to_string()],
+            &["Planning Review".to_string()],
+        );
+        let prompt = hints.whisper_initial_prompt().expect("prompt");
+        for speech in [
+            "Mat.",
+            "Alex Chen, X1.",
+            "Mat, Alex Chen, X1, Planning Review.",
+            "Alex Chen will send the X1 deck.",
+            "Please preserve the spelling of Alex Chen.",
+            "Hola a todos. Preserve spelling exactly when heard.",
+            "",
+        ] {
+            assert!(!is_decode_prompt_echo(speech, &prompt), "{speech}");
+        }
+    }
+
+    #[test]
+    fn hints_without_prompt_keep_their_clock_fields() {
+        let hints = DecodeHints::from_candidates(&["Mat".to_string()], &[]);
+        let bare = hints.without_prompt();
+        assert_eq!(bare.whisper_initial_prompt(), None);
+        assert_eq!(
+            bare.preserve_source_timeline,
+            hints.preserve_source_timeline
+        );
+        assert_eq!(bare.audio_format_extension, hints.audio_format_extension);
     }
 
     #[test]

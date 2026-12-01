@@ -15,7 +15,6 @@
 //!   every client attached to the terminal, so it never carries a meeting
 //!   title, attendee name, path or transcript text.
 
-use base64::Engine;
 use minutes_core::Config;
 use std::io::{IsTerminal, Write};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -74,9 +73,33 @@ pub fn format_report(state: State, progress: Option<u8>, msg: &str) -> String {
     let clean = clean_message(msg);
     if !clean.is_empty() {
         body.push_str(":msg=");
-        body.push_str(&base64::engine::general_purpose::STANDARD.encode(clean.as_bytes()));
+        body.push_str(&base64_standard(clean.as_bytes()));
     }
     format!("\x1b]7501;{body}\x1b\\")
+}
+
+/// Standard base64 with padding (RFC 4648 section 4), the encoding the
+/// protocol uses for free-text values. Kept local so the CLI package gains no
+/// dependency.
+fn base64_standard(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> shift) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 fn clean_message(msg: &str) -> String {
@@ -285,6 +308,23 @@ mod tests {
             format_report(State::Working, None, "Installing updates"),
             "\x1b]7501;state=working:app=minutes:msg=SW5zdGFsbGluZyB1cGRhdGVz\x1b\\"
         );
+    }
+
+    #[test]
+    fn base64_matches_rfc_4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_standard(input.as_bytes()), expected, "{input:?}");
+        }
+        // Multi-byte UTF-8 (the middle dot in "Recording · 3 min").
+        assert_eq!(base64_standard("·".as_bytes()), "wrc=");
     }
 
     #[test]

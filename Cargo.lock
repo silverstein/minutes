@@ -3696,7 +3696,6 @@ name = "minutes-cli"
 version = "0.34.2"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "chrono",
  "clap",
  "csv",

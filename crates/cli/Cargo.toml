@@ -63,7 +63,6 @@ schemars = { workspace = true, features = ["derive"] }
 serde_yaml = { workspace = true }
 ureq = { workspace = true }
 csv = "1"
-base64 = "0.23"
 walkdir = { workspace = true }
 pyannote-rs = { workspace = true, optional = true }
 # Pin ort to rc.10 — rc.12 switched to ndarray 0.17 which conflicts with pyannote-rs's ndarray 0.16.

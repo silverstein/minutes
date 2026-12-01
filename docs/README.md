@@ -58,6 +58,9 @@ Already organized by type — keep as-is. Plans are forward-looking implementati
 - [Coach](coach.md) documents the existing first-party HUD.
 - [RFC 0006](rfcs/0006-live-sidekick-session-and-eval.md) defines the target
   cross-surface session and public-fixture contract.
+- [RFC 0008](rfcs/0008-live-meeting-doc-and-workspace-hosts.md) (draft)
+  proposes a sectioned live meeting doc and host adapters for Recall, herdr
+  and Rex.
 - [Live assistance implementation plan](plans/live-assistance-orchestration-2026-07-15.md)
   records the implemented/deferred boundary and required verification gates.
 - [Developing Coach and live assistance](development/copilot.md) documents

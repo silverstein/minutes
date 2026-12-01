@@ -88,7 +88,7 @@ async function testHeaderLayout(page, url) {
         tab.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
         const addVisibleAtStart = hit(strip.querySelector('.recall-tab-add'));
         return {
-          addVisible, addVisibleAtStart, actionResults, tabResults, bounded: [...header.children].every(within) && header.scrollWidth <= header.clientWidth + 1,
+          addVisible, addVisibleAtStart, actionResults, tabResults, bounded: [...header.children].filter(node => node.checkVisibility()).every(within) && header.scrollWidth <= header.clientWidth + 1,
           width: rect(document.getElementById('recall-panel')).width,
           shortTabWidth: rect(tab.closest('.recall-tab')).width,
           truncated: context.scrollWidth > context.clientWidth && getComputedStyle(context).textOverflow === 'ellipsis',
@@ -111,6 +111,83 @@ async function testHeaderLayout(page, url) {
       console.log(`Recall header ${scenario}: Chat 1 ${Math.round(layout.shortTabWidth)}px, context ${Math.round(layout.compactContextWidth)}px, strip ${layout.scrolls ? 'scrolls' : 'fits'}, all controls hit-tested.`);
     }
   }
+  // The context chips join the tab row when the tabs keep room beside them, and
+  // keep their own row otherwise. Either way every control stays reachable.
+  const plainHeight = await page.evaluate(() => {
+    renderRecallContextChips(null);
+    return document.querySelector('.recall-header').getBoundingClientRect().height;
+  });
+  const meetingOnly = { meeting: meetingTitle };
+  const withDocument = { meeting: meetingTitle, document: 'Board deck draft v7 final final.md' };
+  const chipScenarios = [
+    { width: 960, items: meetingOnly, resume: true, inline: true },
+    { width: 960, items: withDocument, resume: true, inline: true },
+    { width: 720, items: meetingOnly, resume: true },
+    { width: 720, items: withDocument, resume: true },
+    { width: 640, items: meetingOnly, resume: false, inline: true },
+    { width: 560, items: meetingOnly, resume: true },
+    { width: 560, items: withDocument, resume: true, inline: false },
+  ];
+  for (const { width, items, resume, inline: expected } of chipScenarios) {
+    const layout = await page.evaluate(({ width, items, resume, meetingTitle }) => {
+      const model = structuredClone(fixture.model);
+      model.tabs = structuredClone(allTabs.slice(0, 4));
+      model.tabs[3].title = 'Another conversation about long-term planning priorities';
+      document.getElementById('recall-panel').style.width = width + 'px';
+      fixture.applyModel(model);
+      document.getElementById('recall-resume').style.display = resume ? '' : 'none';
+      fixture.setPhase('debrief', meetingTitle);
+      renderRecallContextChips(items);
+      const header = document.querySelector('.recall-header');
+      const rect = node => node.getBoundingClientRect();
+      const bounds = rect(header);
+      const hit = node => {
+        const box = rect(node);
+        return node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      };
+      const inPanel = node => hit(node) && rect(node).left >= bounds.left && rect(node).right <= bounds.right + 1;
+      const chipsBox = document.getElementById('recall-context-chips');
+      const chips = [...chipsBox.querySelectorAll('.recall-context-chip')];
+      const actions = [...header.querySelectorAll('.recall-header-actions button')].filter(node => node.checkVisibility());
+      const phase = document.getElementById('recall-phase-label');
+      return {
+        inline: chipsBox.parentElement === header,
+        below: rect(chipsBox).top >= bounds.bottom - 1,
+        height: bounds.height,
+        tabsWidth: rect(document.getElementById('recall-tabs')).width,
+        chipLabels: chips.map(chip => chip.querySelector('.recall-context-chip-label').title),
+        removes: chips.map(chip => inPanel(chip.querySelector('button'))),
+        actions: actions.map(inPanel),
+        contextShown: document.getElementById('recall-context-label').checkVisibility(),
+        phaseWhole: phase.checkVisibility() && phase.scrollWidth <= phase.clientWidth,
+        bounded: header.scrollWidth <= header.clientWidth + 1,
+      };
+    }, { width, items, resume, meetingTitle });
+    const scenario = width + 'px / ' + Object.keys(items).join('+') + (resume ? ' / Resume' : '');
+    if (expected !== undefined) assert.equal(layout.inline, expected, scenario + (expected ? ' puts the chips on the tab row' : ' keeps the chips on their own row'));
+    assert.ok(Math.abs(layout.height - plainHeight) <= 1, scenario + ' keeps the header one row tall ' + layout.height + ' vs ' + plainHeight);
+    if (layout.inline) {
+      assert.ok(layout.tabsWidth >= 150, scenario + ' leaves the tabs room beside the chips ' + layout.tabsWidth);
+      assert.equal(layout.contextShown, false, scenario + ' drops the context title the meeting chip repeats');
+      assert.equal(layout.phaseWhole, true, scenario + ' keeps the whole phase label');
+    } else {
+      assert.equal(layout.below, true, scenario + ' puts the chip row under the header');
+    }
+    assert.deepEqual(layout.chipLabels, Object.values(items), scenario + ' keeps the full names as tooltips');
+    assert.ok(layout.removes.every(Boolean), scenario + ' keeps every chip remove control clickable');
+    assert.ok(layout.actions.every(Boolean), scenario + ' keeps every action clickable');
+    assert.equal(layout.bounded, true, scenario + ' keeps the header within the panel');
+    console.log(`Recall chips ${scenario}: ${layout.inline ? 'on the tab row, tabs ' + Math.round(layout.tabsWidth) + 'px' : 'own row'}.`);
+  }
+  await page.evaluate(() => { document.getElementById('recall-resume').style.display = ''; });
+  await page.evaluate(async () => {
+    renderRecallContextChips(null);
+    const chipRemove = () => document.querySelector('#recall-context-chips button');
+    renderRecallContextChips({ meeting: 'Weekly sync' });
+    chipRemove().click();
+  });
+  assert.deepEqual(await page.evaluate(() => fixture.calls.filter(call => call.command === 'drop_context').map(call => call.args.item)), ['meeting']);
+  await page.evaluate(() => renderRecallContextChips(null));
   await page.setViewportSize({ width: 1000, height: 590 });
   assert.equal(await page.locator('#btn-recall-weekly').isVisible(), false);
   assert.equal(await page.locator('#recall-context-label').isVisible(), false);

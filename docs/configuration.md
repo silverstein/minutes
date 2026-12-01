@@ -174,7 +174,20 @@ cooldown_minutes = 5
 [assistant]
 agent = "claude"          # CLI launched by the Tauri AI Assistant
 agent_args = []           # Optional extra args, e.g. ["--dangerously-skip-permissions"]
+
+[workspace]
+program_status = "auto"   # "off" stops status reports to the terminal (OSC 7501)
 ```
+
+`minutes record`, `minutes live` and `minutes process` tell the terminal what
+they are doing with the Program Status Protocol (OSC 7501): working (with an
+elapsed time or the current pipeline stage), waiting for consent confirmation,
+done, or failed. Terminals that implement it, such as Rex, show this in tab
+spinners and activity lists, including on paired devices. Other terminals
+ignore it. Reports are written to stderr only when stderr is a terminal, so
+JSON on stdout and detached workers are unaffected. Messages are fixed and
+generic. They never include meeting titles, attendees or transcript text,
+because a status can be shown on every device attached to the session.
 
 `llama3.2` remains only as the legacy post-meeting summarization default above.
 Coach does not use it. `minutes coach setup` selects the strongest reviewed

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 mod dashboard;
 mod demo_data;
+mod program_status;
 mod voice;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -3483,6 +3484,7 @@ fn cmd_record(
     config.ensure_dirs()?;
     let capture_mode = capture_mode_from_str(mode)?;
     let requested_intent = parse_recording_intent(intent)?;
+    let status = program_status::ProgramStatus::from_config(config);
 
     minutes_core::sensitive::ensure_inactive_for_recording()?;
     let preflight = minutes_core::capture::preflight_recording(
@@ -3535,7 +3537,14 @@ fn cmd_record(
             consent,
             consent_notice,
             std::io::stdin().is_terminal(),
-            prompt_for_recording_consent,
+            || {
+                status.report(
+                    program_status::State::BlockedOnQuestion,
+                    None,
+                    "Waiting for consent confirmation",
+                );
+                prompt_for_recording_consent()
+            },
         )?;
         if let Some(warning) = resolved.warning.as_deref() {
             eprintln!("[minutes] {}", warning);
@@ -3640,7 +3649,11 @@ fn cmd_record(
     if config.live_transcript.recording_sidecar {
         capabilities.insert(1, "live.utterance.final".to_string());
     }
-    if let Err(error) = minutes_core::capture::record_to_wav_with_lifecycle(
+    let recording_ticker = status.start_elapsed(match capture_mode {
+        CaptureMode::QuickThought => "Recording a memo",
+        _ => "Recording",
+    });
+    let capture_result = minutes_core::capture::record_to_wav_with_lifecycle(
         &wav_path,
         stop_flag,
         config,
@@ -3649,7 +3662,10 @@ fn cmd_record(
             source: "capture".into(),
             capabilities,
         }),
-    ) {
+    );
+    recording_ticker.stop();
+    if let Err(error) = capture_result {
+        status.report(program_status::State::Error, None, "Recording failed");
         let preserve_for_recovery = cleanup_failed_capture_state();
         if preserve_for_recovery
             || matches!(&error, minutes_core::error::CaptureError::Io(io)
@@ -3659,6 +3675,7 @@ fn cmd_record(
         }
         return Err(error.into());
     }
+    status.report(program_status::State::Working, None, "Saving recording");
     let recording_finished_at = Local::now();
     let user_notes = minutes_core::notes::read_notes();
     let pre_context = minutes_core::notes::read_context();
@@ -3730,7 +3747,22 @@ fn cmd_record(
 
     cleanup_live_capture_state();
 
-    let (job, queued_result) = queued?;
+    let (job, queued_result) = match queued {
+        Ok(queued) => queued,
+        Err(error) => {
+            status.report(
+                program_status::State::Error,
+                None,
+                "Recording saved, but processing could not be queued",
+            );
+            return Err(error);
+        }
+    };
+    status.report(
+        program_status::State::Done,
+        None,
+        "Recording saved; processing in the background",
+    );
     eprintln!(
         "Queued {} processing{}.",
         capture_mode.noun(),
@@ -7379,6 +7411,15 @@ fn cmd_process(
     } else {
         minutes_core::process_trace::start_process_trace(path, ct, config)
     };
+    let status = program_status::ProgramStatus::from_config(config);
+    status.report(program_status::State::Working, None, "Processing");
+    let report_stage = |stage| {
+        status.report(
+            program_status::State::Working,
+            None,
+            program_status::stage_message(stage),
+        )
+    };
     let result = (|| -> Result<()> {
         if authorized_input.is_none() && !path.exists() {
             anyhow::bail!("file not found: {}", path.display());
@@ -7392,7 +7433,7 @@ fn cmd_process(
                 title,
                 config,
                 template,
-                |_| {},
+                report_stage,
             )?
         } else {
             minutes_core::pipeline::process_with_template(
@@ -7402,7 +7443,7 @@ fn cmd_process(
                 config,
                 None,
                 template,
-                |_| {},
+                report_stage,
             )?
         };
         eprintln!("Saved: {}", result.path.display());
@@ -7416,6 +7457,10 @@ fn cmd_process(
         println!("{}", json);
         Ok(())
     })();
+    match &result {
+        Ok(_) => status.report(program_status::State::Done, None, "Processed"),
+        Err(_) => status.report(program_status::State::Error, None, "Processing failed"),
+    }
     match &result {
         Ok(_) => minutes_core::process_trace::stage("process.done"),
         Err(error) => minutes_core::process_trace::stage_with_extra(
@@ -20089,6 +20134,7 @@ fn cmd_live(config: &Config) -> Result<()> {
         eprintln!("[minutes] {}", warning);
     }
 
+    let status = program_status::ProgramStatus::from_config(config);
     eprintln!("Starting live transcript session...");
     eprintln!("Press Ctrl-C or run `minutes stop` to end.\n");
 
@@ -20168,20 +20214,32 @@ fn cmd_live(config: &Config) -> Result<()> {
     // meeting pipeline: a desktop recording started right after Live stops
     // (Go Live switching to both-sides call capture) would otherwise be
     // refused as "already owns capture" for the whole processing time (#1110).
+    let live_ticker = status.start_elapsed("Live transcript");
+    let release_status = status.clone();
     match minutes_core::live_transcript::run_with_partials_releasing_capture(
         stop,
         config,
         live_context_session_id,
         Some(partial_publisher),
-        Box::new(move || drop(capture_relay)),
+        Box::new(move || {
+            drop(capture_relay);
+            live_ticker.stop();
+            release_status.report(
+                program_status::State::Working,
+                None,
+                "Finishing live transcript",
+            );
+        }),
     ) {
         Ok((lines, duration, path)) => {
+            status.report(program_status::State::Done, None, "Live transcript saved");
             eprintln!("\nLive transcript complete:");
             eprintln!("  {} utterances in {:.0}s", lines, duration);
             eprintln!("  Saved to: {}", path.display());
             Ok(())
         }
         Err(e) => {
+            status.report(program_status::State::Error, None, "Live transcript failed");
             eprintln!("Live transcript error: {}", e);
             Err(e.into())
         }

@@ -82,9 +82,13 @@ async function testHeaderLayout(page, url) {
           node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
           return hit(node) && within(node);
         });
+        // New stays reachable without scrolling, even with the last tab in view.
+        [...strip.querySelectorAll('[role="tab"]')].at(-1).scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        const addVisible = hit(strip.querySelector('.recall-tab-add')) && within(strip.querySelector('.recall-tab-add'));
         tab.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        const addVisibleAtStart = hit(strip.querySelector('.recall-tab-add'));
         return {
-          actionResults, tabResults, bounded: [...header.children].every(within) && header.scrollWidth <= header.clientWidth + 1,
+          addVisible, addVisibleAtStart, actionResults, tabResults, bounded: [...header.children].every(within) && header.scrollWidth <= header.clientWidth + 1,
           width: rect(document.getElementById('recall-panel')).width,
           shortTabWidth: rect(tab.closest('.recall-tab')).width,
           truncated: context.scrollWidth > context.clientWidth && getComputedStyle(context).textOverflow === 'ellipsis',
@@ -101,6 +105,7 @@ async function testHeaderLayout(page, url) {
       assert.deepEqual(layout.actionResults.map(item => item.label), ['Resume', 'Weekly', 'End Session']);
       assert.ok(layout.actionResults.every(item => item.hit && item.rowDelta <= 2), scenario + ' keeps every action on the tab row and clickable ' + JSON.stringify(layout.actionResults));
       assert.ok(layout.tabResults.every(Boolean), scenario + ' lets every tab button be reached with horizontal scrolling');
+      assert.ok(layout.addVisible && layout.addVisibleAtStart, scenario + ' keeps New Recall chat visible at either scroll end');
       if (width === 560 && count === 4) assert.ok(layout.scrolls, scenario + ' scrolls after the tabs reach their minimum');
       if (count === 1 || width === 960) assert.equal(layout.scrolls, false, scenario + ' fits the strip first');
       console.log(`Recall header ${scenario}: Chat 1 ${Math.round(layout.shortTabWidth)}px, context ${Math.round(layout.compactContextWidth)}px, strip ${layout.scrolls ? 'scrolls' : 'fits'}, all controls hit-tested.`);

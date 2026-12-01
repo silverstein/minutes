@@ -454,7 +454,7 @@
 
     /* Tabs share the title row with the Recall actions: soft pills, the
        close button only on the active or hovered tab, no boxes or dividers. */
-    .recall-tabs { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; -webkit-app-region: no-drag; }
+    .recall-tabs { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; scroll-padding-inline-end: 32px; -webkit-app-region: no-drag; }
     .recall-tabs::-webkit-scrollbar { display: none; }
     .recall-tab { position: relative; display: flex; align-items: center; flex: 0 1 auto; min-width: min-content; max-width: 200px; border-radius: var(--radius); transition: background-color 120ms ease; }
     .recall-tab:hover { background: var(--surface-fill-hover); }
@@ -466,8 +466,9 @@
     .recall-tab-close { flex-shrink: 0; display: inline-grid; place-items: center; width: 24px; height: 24px; margin-right: 4px; padding: 0; border-radius: 6px; color: var(--text-tertiary); font-size: var(--text-sm); line-height: 1; opacity: 0; }
     .recall-tab:hover .recall-tab-close, .recall-tab:focus-within .recall-tab-close, .recall-tab:has([aria-selected="true"]) .recall-tab-close { opacity: 1; }
     .recall-tab .recall-tab-close:hover { background: var(--surface-fill-strong); color: var(--text); }
-    .recall-tab-add { flex-shrink: 0; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; background: transparent; color: var(--text-secondary); border: none; border-radius: var(--radius); font: inherit; font-size: var(--text-body); line-height: 1; cursor: pointer; }
-    .recall-tab-add:hover { background: var(--surface-fill-hover); color: var(--text); }
+    /* Pinned to the strip's end so New stays visible while the tabs scroll under it. */
+    .recall-tab-add { position: sticky; right: 0; flex-shrink: 0; display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; background: var(--bg); color: var(--text-secondary); border: none; border-radius: var(--radius); font: inherit; font-size: var(--text-body); line-height: 1; cursor: pointer; }
+    .recall-tab-add:hover { background: linear-gradient(var(--surface-fill-hover), var(--surface-fill-hover)), var(--bg); color: var(--text); }
     @media (prefers-reduced-motion: reduce) { .recall-tab { transition: none; } }
     .recall-tab-glyph { display: inline-block; width: 9px; height: 9px; border: 1.5px solid currentColor; border-radius: 50%; flex-shrink: 0; color: var(--text-secondary); margin-inline: 3px; }
     .recall-tab-glyph.waiting { color: var(--accent); background: currentColor; }

@@ -5,6 +5,18 @@ All notable changes to whisper-guard will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-01
+
+### Fixed
+
+- **Docs for `default_whisper_params` and the module overview** no longer say
+  the Silero VAD model path makes whisper transcribe only speech. whisper.cpp
+  applies that VAD only in `whisper_full` and `whisper_full_parallel`. whisper-rs
+  `WhisperState::full` calls `whisper_full_with_state`, which ignores it, so
+  through whisper-rs the path gates nothing. To gate speech, run
+  `whisper_rs::WhisperVadContext` yourself and decode only the speech segments.
+  No code changed.
+
 ## [0.3.3] - 2026-11-16
 
 ### Added

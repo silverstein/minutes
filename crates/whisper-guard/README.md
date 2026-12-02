@@ -112,7 +112,7 @@ justify deleting a real statement.
 
 ```toml
 [dependencies]
-whisper-guard = "0.3.3"
+whisper-guard = "0.3.4"
 ```
 
 ### Using a forked or pinned `whisper-rs`?
@@ -123,7 +123,7 @@ GPU patches, or model compatibility - looking at you, screenpipe-audio), use:
 
 ```toml
 [dependencies]
-whisper-guard = { version = "0.3.3", default-features = false }
+whisper-guard = { version = "0.3.4", default-features = false }
 ```
 
 …and the cleaning pipeline works regardless of which `whisper-rs` is in your tree.
@@ -229,7 +229,7 @@ you depend on `whisper-rs` directly.
 
 ```toml
 [dependencies]
-whisper-guard = { version = "0.3.3", features = ["whisper"] }
+whisper-guard = { version = "0.3.4", features = ["whisper"] }
 ```
 
 ## Examples

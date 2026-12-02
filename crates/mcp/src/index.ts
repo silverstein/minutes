@@ -2325,7 +2325,7 @@ const COPILOT_SUPPORTED = hasFeature(CLI_CAPABILITIES, "copilot_realtime");
 // `./version.ts` (see issue #183). Hosted `.mcpb` bundles will run
 // against CLIs with different minor/patch numbers within the same
 // major; that is explicitly supported.
-const MCP_SERVER_VERSION = "0.34.2";
+const MCP_SERVER_VERSION = "0.35.0";
 
 if (!isClaudeExtension) {
   const stale = findStaleMinutesExtension();

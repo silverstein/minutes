@@ -47,6 +47,47 @@ pub struct Config {
     pub global_hotkey: GlobalHotkeyConfig,
     pub notifications: NotificationsConfig,
     pub ui: UiConfig,
+    /// Terminal workspace integration (program status reports, RFC 0008).
+    pub workspace: WorkspaceConfig,
+}
+
+/// Terminal workspace integration.
+///
+/// `program_status` controls whether `minutes record`, `minutes live` and
+/// `minutes process` report what they are doing to the terminal with the
+/// Program Status Protocol (OSC 7501). Terminals that implement it, such as
+/// Rex, show the report in tab spinners and activity lists; terminals that do
+/// not ignore it. Reports are written only when stderr is a terminal and never
+/// carry meeting titles, attendees or transcript text. Recognized values:
+/// - `"auto"` (default): report when stderr is a terminal.
+/// - `"off"`: never report.
+///
+/// `#[serde(default)]` keeps old `config.toml` files loading.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    /// Program status reporting: `"auto"` or `"off"`.
+    pub program_status: String,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            program_status: "auto".into(),
+        }
+    }
+}
+
+impl WorkspaceConfig {
+    /// Whether program status reports are allowed by configuration.
+    /// `"off"`, `"false"` and `"never"` (any case) disable them; every other
+    /// value counts as `"auto"`.
+    pub fn program_status_enabled(&self) -> bool {
+        !matches!(
+            self.program_status.trim().to_ascii_lowercase().as_str(),
+            "off" | "false" | "never"
+        )
+    }
 }
 
 /// UI language / localization preferences.
@@ -1773,6 +1814,7 @@ impl Default for Config {
             global_hotkey: GlobalHotkeyConfig::default(),
             notifications: NotificationsConfig::default(),
             ui: UiConfig::default(),
+            workspace: WorkspaceConfig::default(),
         }
     }
 }
@@ -3653,6 +3695,27 @@ enabled = true
         assert!(config.notifications.completion_enabled);
         // Coach alerts are opt-in and hidden-HUD-only.
         assert!(!config.notifications.copilot_critical_enabled);
+    }
+
+    #[test]
+    fn workspace_program_status_defaults_on_and_parses_off() {
+        let default: Config = toml::from_str("[transcription]\n").unwrap();
+        assert_eq!(default.workspace.program_status, "auto");
+        assert!(default.workspace.program_status_enabled());
+
+        let off: Config = toml::from_str("[workspace]\nprogram_status = \"off\"\n").unwrap();
+        assert!(!off.workspace.program_status_enabled());
+
+        for value in ["OFF", " never ", "false"] {
+            let config = WorkspaceConfig {
+                program_status: value.into(),
+            };
+            assert!(!config.program_status_enabled(), "{value:?}");
+        }
+        let unknown = WorkspaceConfig {
+            program_status: "sometimes".into(),
+        };
+        assert!(unknown.program_status_enabled());
     }
 
     #[test]

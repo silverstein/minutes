@@ -2,9 +2,9 @@
 // step 15) from the GitHub and npm APIs. Coarse on purpose: better slightly
 // stale and reliable than a flaky build-time fetch.
 // Contributors excludes anonymous entries and dependency automation.
-// GitHub and npm refreshed: 2026-11-23. npm covers 2026-10-24 through 2026-11-22.
+// GitHub and npm refreshed: 2026-12-01. npm covers 2026-11-01 through 2026-11-30.
 
-export const GITHUB_STARS = "1,615";
+export const GITHUB_STARS = "1,630";
 export const GITHUB_FORKS = "189";
-export const GITHUB_CONTRIBUTORS = "42";
-export const NPM_MONTHLY_DOWNLOADS = "4,910";
+export const GITHUB_CONTRIBUTORS = "43";
+export const NPM_MONTHLY_DOWNLOADS = "4,933";

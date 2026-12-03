@@ -94,9 +94,19 @@ minutes consistency                                # Flag contradicting decision
 ### Live transcript (real-time coaching)
 ```bash
 minutes live                                     # Start real-time transcription
+minutes live --mic-only                          # Microphone only, for a conversation in the room
 minutes transcript --since 2m --include-current # Finals + one provisional current draft
 minutes stop                                     # Stop live session
 ```
+Run from a terminal, `minutes live` captures both sides of a call (your
+microphone and this computer's audio) whenever a system-audio route is
+available, like the desktop app's Go Live. It does this by starting a call
+recording with the live transcript on, so the audio is kept and the meeting is
+processed when you stop. Without a route it stays on the microphone and says
+that the other side of a call will not be transcribed. Sessions started without
+a terminal (the MCP `start_live_transcript` tool, `minutes toggle-recording
+--mode live`) still use the microphone alone.
+
 Live and Recording modes stream local transcription. Finalized lines remain the
 durable authority. `--include-current` and MCP
 `read_live_transcript(include_current: true)` may return one provisional draft.

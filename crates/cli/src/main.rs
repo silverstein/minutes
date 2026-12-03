@@ -1346,6 +1346,12 @@ enum Commands {
         /// Overrides the [recording] device setting in config.toml.
         #[arg(short = 'D', long)]
         device: Option<String>,
+
+        /// Listen to the microphone only, for a conversation in the room. Without
+        /// this, Live records both sides of a call (your microphone and this
+        /// computer's audio) whenever a system-audio route is available.
+        #[arg(long)]
+        mic_only: bool,
     },
 
     /// Read the live transcript (delta reads from an active or recent session)
@@ -2747,9 +2753,48 @@ fn main() -> Result<()> {
             save_voice,
             &config,
         ),
-        Commands::Live { language, device } => {
+        Commands::Live {
+            language,
+            device,
+            mic_only,
+        } => {
             if let Some(lang) = language {
                 config.transcription.language = Some(lang);
+            }
+            // Standalone Live hears one input device. On a call through
+            // headphones that misses the other side entirely, so, like the
+            // desktop app's Go Live (#1110), record both sides with the live
+            // transcript on whenever a system-audio route is available.
+            // Only for a person at a terminal: the MCP server and
+            // `toggle-recording --mode live` spawn Live without one and track
+            // the live transcript's own PID file, which a recording never
+            // writes, so they keep the single-device session.
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            if !mic_only && interactive {
+                match live_both_sides_config(&config, device.as_deref()) {
+                    Ok(call_config) => {
+                        eprintln!(
+                            "[minutes] Live is capturing both sides: your microphone and this computer's audio, with the live transcript on. For a conversation in the room, use `minutes live --mic-only`."
+                        );
+                        return cmd_record(
+                            None,
+                            None,
+                            "meeting",
+                            "call",
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &call_config,
+                        );
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "[minutes] Live is listening to your microphone only, so on a call through headphones the other side will not be transcribed. {reason}\n  To capture both sides, add a system-audio route (`minutes sources` lists devices) or use `minutes record --call`. For a conversation in the room, `minutes live --mic-only` skips this check."
+                        );
+                    }
+                }
             }
             if let Some(dev) = device {
                 config.recording.device = Some(dev);
@@ -3247,6 +3292,45 @@ fn cleanup_failed_capture_state() -> bool {
     }
     minutes_core::pid::remove().ok();
     preserve_for_recovery
+}
+
+/// The config to record both sides of a call for `minutes live`, or why Live
+/// has to stay on the microphone alone.
+fn live_both_sides_config(config: &Config, device: Option<&str>) -> Result<Config, String> {
+    let mut call_config = config.clone();
+    resolve_recording_device_overrides(&mut call_config, &[], device.map(str::to_string), true)
+        .map_err(|error| error.to_string())?;
+    let preflight = minutes_core::capture::preflight_recording(
+        CaptureMode::Meeting,
+        Some(RecordingIntent::Call),
+        false,
+        &call_config,
+    )?;
+    live_both_sides_decision(config.live_transcript.recording_sidecar, &preflight)?;
+    Ok(call_config)
+}
+
+/// Whether a call preflight lets Live record both sides with a live transcript.
+fn live_both_sides_decision(
+    recording_sidecar: bool,
+    preflight: &minutes_core::capture::CapturePreflight,
+) -> Result<(), String> {
+    if !recording_sidecar {
+        return Err(
+            "Recording both sides needs the live transcript sidecar, and live_transcript.recording_sidecar is off."
+                .into(),
+        );
+    }
+    if !preflight.system_audio_ready {
+        return Err(format!(
+            "No system-audio route was found for '{}'.",
+            preflight.input_device
+        ));
+    }
+    if let Some(reason) = &preflight.blocking_reason {
+        return Err(reason.clone());
+    }
+    Ok(())
 }
 
 fn desktop_call_capture_workaround() -> &'static str {
@@ -10456,6 +10540,56 @@ mod tests {
             std::env::remove_var(KEY);
         }
         restore
+    }
+
+    fn call_preflight(
+        system_audio_ready: bool,
+        blocking_reason: Option<&str>,
+    ) -> minutes_core::capture::CapturePreflight {
+        minutes_core::capture::CapturePreflight {
+            intent: RecordingIntent::Call,
+            inferred_call_app: None,
+            input_device: "MacBook Pro Microphone".into(),
+            system_audio_ready,
+            allow_degraded: false,
+            microphone_permission: Default::default(),
+            screen_recording_permission: Default::default(),
+            blocking_reason: blocking_reason.map(str::to_string),
+            blocking_kind: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn live_records_both_sides_only_with_a_ready_route_and_a_live_sidecar() {
+        assert!(live_both_sides_decision(true, &call_preflight(true, None)).is_ok());
+
+        let no_route = live_both_sides_decision(true, &call_preflight(false, None)).unwrap_err();
+        assert!(no_route.contains("No system-audio route"), "{no_route}");
+
+        let no_sidecar = live_both_sides_decision(false, &call_preflight(true, None)).unwrap_err();
+        assert!(no_sidecar.contains("recording_sidecar"), "{no_sidecar}");
+
+        let blocked = live_both_sides_decision(
+            true,
+            &call_preflight(true, Some("Grant Screen Recording permission.")),
+        )
+        .unwrap_err();
+        assert_eq!(blocked, "Grant Screen Recording permission.");
+    }
+
+    #[test]
+    fn live_mic_only_flag_parses() {
+        let cli = parse_cli(["minutes", "live", "--mic-only"]).unwrap();
+        assert!(matches!(cli.command, Commands::Live { mic_only: true, .. }));
+        let cli = parse_cli(["minutes", "live"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Live {
+                mic_only: false,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -35,7 +35,7 @@
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const keyHint = index => mac ? `⌘${index + 1}` : `Ctrl+${index + 1}`;
     let chooser = null, pendingLive = null, returnFocus = null, pendingClose = null;
-    let recallEndArmTimer = null, closing = false;
+    let recallEndArmTimer = null, closing = false, pressingArmed = false;
     const closeDescription = document.createElement('span');
     closeDescription.id = 'recall-close-description';
     closeDescription.textContent = 'Its process stops and its saved conversation leaves Recall. Your agent keeps the transcript.';
@@ -138,10 +138,19 @@
     }
 
     endButton?.addEventListener('click', () => requestClose(model.active, endButton));
+    // WebKit (the macOS app) takes focus off a button when the mouse presses
+    // it, so the confirming click itself blurs the armed button. Keep the
+    // confirmation armed for that press; the click that follows confirms it.
     document.addEventListener('pointerdown', event => {
-      if (pendingClose && !pendingClose.button?.contains(event.target)) cancelClose();
+      if (!pendingClose) return;
+      if (pendingClose.button?.contains(event.target)) pressingArmed = true;
+      else cancelClose();
     }, true);
+    for (const type of ['pointerup', 'pointercancel']) {
+      document.addEventListener(type, () => { pressingArmed = false; }, true);
+    }
     document.addEventListener('focusout', event => {
+      if (pressingArmed) return;
       if (pendingClose?.button === event.target
         || (pendingClose?.opener === event.target && event.relatedTarget !== pendingClose.button)) cancelClose();
     });

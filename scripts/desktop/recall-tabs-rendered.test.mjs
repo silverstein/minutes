@@ -168,6 +168,16 @@ async function testCloseControls(page, url) {
   await closesTab('one');
   assert.deepEqual((await closeCalls()).slice(-2), [{ tabId: 'one', confirmed: false }, { tabId: 'one', confirmed: true }]);
 
+  // WebKit, which renders the macOS app, blurs a button when the mouse
+  // presses it. The confirming click must still close the tab (0.35.0 bug).
+  await reset({ active: 'two' });
+  await page.evaluate(() => document.addEventListener('mousedown', event => event.target.closest('button')?.blur(), true));
+  await tab.click();
+  await armed.waitFor();
+  await tab.click();
+  await closesTab('one');
+  assert.deepEqual((await closeCalls()).slice(-2), [{ tabId: 'one', confirmed: false }, { tabId: 'one', confirmed: true }], 'a mouse press that blurs the armed button still confirms');
+
   await reset();
   await end.focus();
   await page.keyboard.press('Enter');

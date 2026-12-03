@@ -52,7 +52,7 @@ hound = "3.5"
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }
 
 # File watching
-notify = "8"
+notify = "9"
 
 # CLI
 clap = { version = "4", features = ["derive"] }

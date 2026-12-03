@@ -2,7 +2,7 @@
 
 **Status:** implementation plan for `minutes-kb83`  
 **Date:** 2026-04-12  
-**Related:** GitHub issue [#115](https://github.com/silverstein/minutes/issues/115), [MULTI-SOURCE-CAPTURE.md](MULTI-SOURCE-CAPTURE.md), [CALL-CAPTURE-DURABLE-PLAN.md](CALL-CAPTURE-DURABLE-PLAN.md)
+**Related:** GitHub issue [#115](https://github.com/silverstein/minutes/issues/115), [multi-source-capture.md](../architecture/multi-source-capture.md), [call-capture-durable-plan.md](call-capture-durable-plan.md)
 
 ## Problem
 

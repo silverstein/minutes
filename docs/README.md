@@ -63,6 +63,8 @@ Already organized by type — keep as-is. Plans are forward-looking implementati
   and Rex.
 - [Live assistance implementation plan](plans/live-assistance-orchestration-2026-07-15.md)
   records the implemented/deferred boundary and required verification gates.
+- [Minutes in Rex](integration/rex.md) covers the status reports Minutes
+  sends to Rex today (RFC 0008 phase 1).
 - [Developing Coach and live assistance](development/copilot.md) documents
   subsystem ownership and runnable checks.
 

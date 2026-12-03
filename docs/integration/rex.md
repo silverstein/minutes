@@ -52,22 +52,37 @@ not support the protocol ignore it. See
 
 ## A meeting layout
 
-A layout that works well: the live transcript in one pane and your agent in
-the pane beside it.
+A layout that works well: Minutes capturing in one pane and your agent in the
+pane beside it. Pick the capture command by where the other people are.
+
+For a call (Zoom, Meet, Teams), capture both sides:
 
 ```bash
-rex split -- minutes live        # live transcript in a new pane on the right
+rex split -- minutes record --call
 ```
 
-Ask your agent in the original pane to read the transcript when you want help:
+`minutes live` listens to one input device, your microphone unless you pass
+`--device`, so on headphones it only hears you. `minutes record --call` also
+records the call audio, and it keeps a live transcript while it records unless
+`live_transcript.recording_sidecar` is off. Call audio needs a system-audio
+route on your Mac; see [multi-source capture](../architecture/multi-source-capture.md).
+
+For people in the same room, the microphone is enough:
+
+```bash
+rex split -- minutes live
+```
+
+Either way, ask your agent in the original pane to read the transcript when
+you want help:
 
 ```bash
 minutes transcript --status
 minutes transcript --since 2m --include-current
 ```
 
-Switch to another tab and the Minutes tab keeps showing "Live transcript ·
-N min", so you can see the transcript is still running. Stop it with
+Switch to another tab and the Minutes tab keeps showing "Recording · N min" or
+"Live transcript · N min", so you can see it is still running. Stop it with
 `minutes stop`. See [live assistance](../live-assistance.md) for how agents
 read the live transcript and what they may and may not do with it.
 

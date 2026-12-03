@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 mod dashboard;
 mod demo_data;
 mod program_status;
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
+mod transcript_follow;
 mod voice;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1348,7 +1350,7 @@ enum Commands {
         device: Option<String>,
     },
 
-    /// Read the live transcript (delta reads from an active or recent session)
+    /// Read or follow the live transcript (delta reads or live streaming)
     Transcript {
         /// Lines since line number N, or duration like "5m", "30s"
         #[arg(long)]
@@ -1358,9 +1360,13 @@ enum Commands {
         #[arg(long)]
         status: bool,
 
-        /// Output format: text or json
-        #[arg(long, default_value = "json", value_parser = ["text", "json"])]
-        format: String,
+        /// Stream live transcript updates as they arrive (defaults to text output)
+        #[arg(short, long)]
+        follow: bool,
+
+        /// Output format: text or json (defaults to text with --follow, json otherwise)
+        #[arg(long, value_parser = ["text", "json"])]
+        format: Option<String>,
 
         /// Include one fresh, clearly provisional current-speech draft
         #[arg(long)]
@@ -2759,9 +2765,16 @@ fn main() -> Result<()> {
         Commands::Transcript {
             since,
             status,
+            follow,
             format,
             include_current,
-        } => cmd_transcript(since.as_deref(), status, &format, include_current),
+        } => cmd_transcript(
+            since.as_deref(),
+            status,
+            follow,
+            format.as_deref(),
+            include_current,
+        ),
         Commands::Dashboard { port, no_open } => dashboard::serve(&config, port, !no_open),
     };
 
@@ -10283,6 +10296,45 @@ mod tests {
             size <= 1024,
             "Commands grew to {size} bytes — box the large variant payloads instead of letting the clap enum grow (see #884)"
         );
+    }
+
+    #[test]
+    fn transcript_follow_cli_parsing_and_format_defaults() {
+        let cli = parse_cli(["minutes", "transcript"]).unwrap();
+        match cli.command {
+            Commands::Transcript { follow, format, .. } => {
+                assert!(!follow);
+                assert_eq!(
+                    transcript_follow::effective_transcript_format(format.as_deref(), follow),
+                    "json"
+                );
+            }
+            _ => panic!("expected Transcript command"),
+        }
+
+        let cli = parse_cli(["minutes", "transcript", "--follow"]).unwrap();
+        match cli.command {
+            Commands::Transcript { follow, format, .. } => {
+                assert!(follow);
+                assert_eq!(
+                    transcript_follow::effective_transcript_format(format.as_deref(), follow),
+                    "text"
+                );
+            }
+            _ => panic!("expected Transcript command"),
+        }
+
+        let cli = parse_cli(["minutes", "transcript", "-f", "--format", "json"]).unwrap();
+        match cli.command {
+            Commands::Transcript { follow, format, .. } => {
+                assert!(follow);
+                assert_eq!(
+                    transcript_follow::effective_transcript_format(format.as_deref(), follow),
+                    "json"
+                );
+            }
+            _ => panic!("expected Transcript command"),
+        }
     }
 
     /// Issue #1000: `--sherpa` must not spend 639 MB and rewrite the engine on a
@@ -20355,9 +20407,41 @@ fn read_current_speech_replay() -> std::result::Result<
 fn cmd_transcript(
     since: Option<&str>,
     status: bool,
-    format: &str,
+    follow: bool,
+    format: Option<&str>,
     include_current: bool,
 ) -> Result<()> {
+    let format = transcript_follow::effective_transcript_format(format, follow);
+
+    if follow {
+        if status {
+            anyhow::bail!("--follow cannot be used with --status");
+        }
+        if include_current {
+            anyhow::bail!("--follow cannot be used with --include-current");
+        }
+        let initial = transcript_follow::parse_since_window(since)?;
+        let follow_format = match format {
+            "json" => transcript_follow::FollowFormat::Json,
+            _ => transcript_follow::FollowFormat::Text,
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = std::sync::Arc::clone(&stop);
+        let _ = ctrlc::set_handler(move || {
+            stop_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let options = transcript_follow::FollowOptions::for_cli(follow_format, initial);
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        return transcript_follow::follow_transcript(
+            &transcript_follow::LiveTranscriptSource,
+            options,
+            &stop,
+            &mut stdout,
+            &mut stderr,
+        );
+    }
+
     if status {
         let s = minutes_core::live_transcript::session_status();
         if format == "json" {
@@ -20399,38 +20483,14 @@ fn cmd_transcript(
         return Ok(());
     }
 
-    let lines = match since {
-        Some(s) if s.ends_with('m') || s.ends_with('s') => {
-            // Duration-based: "5m" or "30s"
-            let (num_str, unit) = s.split_at(s.len() - 1);
-            let num: u64 = num_str
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid duration: {}", s))?;
-            let ms = match unit {
-                "m" => num
-                    .checked_mul(60_000)
-                    .ok_or_else(|| anyhow::anyhow!("duration too large: {}", s))?,
-                "s" => num
-                    .checked_mul(1000)
-                    .ok_or_else(|| anyhow::anyhow!("duration too large: {}", s))?,
-                _ => anyhow::bail!("invalid duration unit: {}", unit),
-            };
+    let lines = match transcript_follow::parse_since_window(since)? {
+        transcript_follow::InitialWindow::SinceDurationMs(ms) => {
             minutes_core::live_transcript::read_since_duration(ms)?
         }
-        Some(s) => {
-            // Line number
-            let n: usize = s.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "invalid --since value: '{}'. Use a line number (42) or duration (5m, 30s)",
-                    s
-                )
-            })?;
+        transcript_follow::InitialWindow::SinceLine(n) => {
             minutes_core::live_transcript::read_since_line(n)?
         }
-        None => {
-            // All lines
-            minutes_core::live_transcript::read_since_line(0)?
-        }
+        transcript_follow::InitialWindow::All => minutes_core::live_transcript::read_since_line(0)?,
     };
 
     if include_current {
@@ -20505,7 +20565,8 @@ fn cmd_transcript(
 fn cmd_transcript(
     _since: Option<&str>,
     _status: bool,
-    _format: &str,
+    _follow: bool,
+    _format: Option<&str>,
     _include_current: bool,
 ) -> Result<()> {
     Err(anyhow::anyhow!(

@@ -91,7 +91,7 @@ impl HostSelection {
 #[derive(Debug, Clone)]
 pub struct RoomArgs {
     pub host: HostSelection,
-    pub session: Option<String>,
+    pub rex_session: Option<String>,
     pub label: String,
     pub agent: Option<String>,
     pub no_agent: bool,
@@ -225,6 +225,72 @@ fn validate_label(label: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Split a command string like `claude --model sonnet` into argv without
+/// invoking a shell. Supports single and double quotes and rejects unclosed
+/// quotes or control characters.
+pub fn split_command_line(input: &str) -> Result<Vec<String>> {
+    if input.chars().any(|c| c.is_control()) {
+        bail!("agent command cannot contain control characters");
+    }
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                _ => current.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if quote.is_some() {
+        bail!("unclosed quote in --agent command");
+    }
+    if in_token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
 fn resolve_agent_argv(args: &RoomArgs, config: &Config) -> Result<Option<Vec<String>>> {
     if args.no_agent {
         return Ok(None);
@@ -237,10 +303,17 @@ fn resolve_agent_argv(args: &RoomArgs, config: &Config) -> Result<Option<Vec<Str
     if cmd.is_empty() {
         return Ok(None);
     }
-    if cmd.chars().any(|c| c.is_control()) {
-        bail!("agent command cannot contain control characters");
+    let mut argv = if args.agent.is_some() {
+        split_command_line(cmd)?
+    } else {
+        if cmd.chars().any(|c| c.is_control()) {
+            bail!("configured assistant.agent cannot contain control characters");
+        }
+        vec![cmd.to_string()]
+    };
+    if argv.is_empty() {
+        return Ok(None);
     }
-    let mut argv = vec![cmd.to_string()];
     // Only inherit configured agent_args when using the configured default agent.
     if args.agent.is_none() {
         for arg in &config.assistant.agent_args {
@@ -405,18 +478,94 @@ pub fn build_rex_agent_split_command(
     }
 }
 
-/// Build the herdr CLI command to launch the transcript view pane.
-pub fn build_herdr_open_command(minutes_bin: &str) -> PlannedCommand {
+fn sanitize_herdr_label_value(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "meeting".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build the herdr CLI command to launch the read-only transcript view terminal.
+///
+/// Uses `--bg --no-parent --no-notify --keep` so `hc run` returns immediately,
+/// never types notes into the launching parent terminal (RFC 0008), and
+/// preserves OSC 7577 recovery on restart.
+pub fn build_herdr_transcript_command(
+    label: &str,
+    cwd: &Path,
+    minutes_bin: &str,
+) -> PlannedCommand {
+    let room_tag = sanitize_herdr_label_value(label);
     PlannedCommand {
         program: "hc".to_string(),
         args: vec![
             "run".to_string(),
+            "--bg".to_string(),
+            "--no-parent".to_string(),
+            "--no-notify".to_string(),
+            "--keep".to_string(),
+            "--cwd".to_string(),
+            cwd.to_string_lossy().into_owned(),
+            "--label".to_string(),
+            format!("room={room_tag}"),
+            "--label".to_string(),
+            "role=transcript".to_string(),
+            "--json".to_string(),
             "--".to_string(),
             minutes_bin.to_string(),
             "transcript".to_string(),
             "--follow".to_string(),
         ],
     }
+}
+
+/// Build the herdr CLI command to launch the companion agent terminal.
+///
+/// Uses `--bg --no-parent --no-notify` so `hc run` returns immediately and
+/// never types notes into the launching terminal.
+pub fn build_herdr_agent_command(label: &str, cwd: &Path, agent_argv: &[String]) -> PlannedCommand {
+    let room_tag = sanitize_herdr_label_value(label);
+    let mut args = vec![
+        "run".to_string(),
+        "--bg".to_string(),
+        "--no-parent".to_string(),
+        "--no-notify".to_string(),
+        "--cwd".to_string(),
+        cwd.to_string_lossy().into_owned(),
+        "--label".to_string(),
+        format!("room={room_tag}"),
+        "--label".to_string(),
+        "role=agent".to_string(),
+        "--json".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(agent_argv.iter().cloned());
+    PlannedCommand {
+        program: "hc".to_string(),
+        args,
+    }
+}
+
+/// Parse a herdr terminal identifier from `hc run --json`.
+pub fn parse_herdr_terminal_id(json_text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json_text.trim()).ok()?;
+    first_string(&value, &["id", "address", "name"]).or_else(|| {
+        value
+            .get("terminal")
+            .and_then(|t| first_string(t, &["id", "address", "name"]))
+    })
 }
 
 /// Parse Rex JSON output from `rex new --json`, `rex window new --json`, or
@@ -551,7 +700,13 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
             &minutes_bin,
             agent_argv.as_deref(),
         )?,
-        WorkspaceHost::Herdr => run_herdr_room(&args, &label, &workspace_dir, &minutes_bin)?,
+        WorkspaceHost::Herdr => run_herdr_room(
+            &args,
+            &label,
+            &workspace_dir,
+            &minutes_bin,
+            agent_argv.as_deref(),
+        )?,
     };
 
     if args.json {
@@ -590,7 +745,7 @@ fn run_rex_room(
     agent_argv: Option<&[String]>,
 ) -> Result<RoomResult> {
     let target_session = args
-        .session
+        .rex_session
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -664,22 +819,49 @@ fn run_herdr_room(
     label: &str,
     workspace_dir: &Path,
     minutes_bin: &str,
+    agent_argv: Option<&[String]>,
 ) -> Result<RoomResult> {
-    let open_cmd = build_herdr_open_command(minutes_bin);
-    if !args.dry_run {
-        let _ = run_planned(&open_cmd)?;
+    let transcript_cmd = build_herdr_transcript_command(label, workspace_dir, minutes_bin);
+    let mut commands = vec![transcript_cmd.clone()];
+    let agent_cmd = agent_argv.map(|argv| build_herdr_agent_command(label, workspace_dir, argv));
+    if let Some(cmd) = &agent_cmd {
+        commands.push(cmd.clone());
     }
+
+    if args.dry_run {
+        return Ok(RoomResult {
+            host: WorkspaceHost::Herdr,
+            capabilities: WorkspaceHost::Herdr.capabilities(),
+            dry_run: true,
+            label: label.to_string(),
+            session_id: None,
+            window_id: None,
+            transcript_block_id: None,
+            agent_block_id: None,
+            workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+            commands,
+        });
+    }
+
+    let transcript_stdout = run_planned(&transcript_cmd)?;
+    let transcript_block_id = parse_herdr_terminal_id(&transcript_stdout);
+    let mut agent_block_id = None;
+    if let Some(cmd) = &agent_cmd {
+        let agent_stdout = run_planned(cmd)?;
+        agent_block_id = parse_herdr_terminal_id(&agent_stdout);
+    }
+
     Ok(RoomResult {
         host: WorkspaceHost::Herdr,
         capabilities: WorkspaceHost::Herdr.capabilities(),
-        dry_run: args.dry_run,
+        dry_run: false,
         label: label.to_string(),
         session_id: None,
         window_id: None,
-        transcript_block_id: None,
-        agent_block_id: None,
+        transcript_block_id,
+        agent_block_id,
         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
-        commands: vec![open_cmd],
+        commands,
     })
 }
 
@@ -796,5 +978,77 @@ mod tests {
         );
         assert!(WorkspaceHost::Rex.capabilities().program_status_osc7501);
         assert!(WorkspaceHost::Rex.capabilities().program_resume_osc7577);
+    }
+
+    #[test]
+    fn split_command_line_supports_flags_and_quotes_and_rejects_unclosed() {
+        assert_eq!(split_command_line("claude").unwrap(), vec!["claude"]);
+        assert_eq!(
+            split_command_line("claude --model sonnet").unwrap(),
+            vec!["claude", "--model", "sonnet"]
+        );
+        assert_eq!(
+            split_command_line("codex --profile \"fast mode\" --flag 'a b'").unwrap(),
+            vec!["codex", "--profile", "fast mode", "--flag", "a b"]
+        );
+        assert!(split_command_line("claude --model \"unclosed").is_err());
+        assert!(split_command_line("claude\n--bad").is_err());
+    }
+
+    #[test]
+    fn herdr_commands_run_detached_without_parent_notifications_or_capture() {
+        let cwd = Path::new("/tmp/room");
+        let transcript = build_herdr_transcript_command("Q4 sync", cwd, "minutes");
+        assert_eq!(transcript.program, "hc");
+        assert!(transcript.args.iter().any(|a| a == "--bg"));
+        assert!(transcript.args.iter().any(|a| a == "--no-parent"));
+        assert!(transcript.args.iter().any(|a| a == "--no-notify"));
+        assert!(transcript.args.iter().any(|a| a == "--keep"));
+        assert!(transcript
+            .args
+            .windows(2)
+            .any(|w| w == ["--cwd", "/tmp/room"]));
+        assert!(transcript
+            .args
+            .windows(2)
+            .any(|w| w == ["--label", "room=Q4-sync"]));
+        assert!(transcript
+            .args
+            .windows(2)
+            .any(|w| w == ["transcript", "--follow"]));
+        assert!(!transcript
+            .args
+            .iter()
+            .any(|a| a == "record" || a == "live" || a == "send"));
+
+        let agent = build_herdr_agent_command(
+            "Q4 sync",
+            cwd,
+            &[
+                "claude".to_string(),
+                "--model".to_string(),
+                "sonnet".to_string(),
+            ],
+        );
+        assert_eq!(agent.program, "hc");
+        assert!(agent.args.iter().any(|a| a == "--bg"));
+        assert!(agent.args.iter().any(|a| a == "--no-parent"));
+        assert!(agent.args.iter().any(|a| a == "--no-notify"));
+        assert!(!agent.args.iter().any(|a| a == "--keep"));
+        assert!(agent
+            .args
+            .windows(2)
+            .any(|w| w == ["--label", "role=agent"]));
+        assert!(agent.args.ends_with(&[
+            "--".to_string(),
+            "claude".to_string(),
+            "--model".to_string(),
+            "sonnet".to_string()
+        ]));
+
+        assert_eq!(
+            parse_herdr_terminal_id(r#"{"id":"t7","status":"running"}"#).as_deref(),
+            Some("t7")
+        );
     }
 }

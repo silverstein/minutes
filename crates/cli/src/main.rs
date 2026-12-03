@@ -2784,7 +2784,7 @@ fn main() -> Result<()> {
         Commands::Room(args) => room::cmd_room(
             room::RoomArgs {
                 host: room::HostSelection::parse(&args.host)?,
-                session: args.session,
+                rex_session: args.rex_session,
                 label: args.label,
                 agent: args.agent,
                 no_agent: args.no_agent,
@@ -10376,10 +10376,12 @@ mod tests {
             "room",
             "--host",
             "rex",
+            "--rex-session",
+            "session:abc",
             "--label",
             "standup",
             "--agent",
-            "codex",
+            "claude --model sonnet",
             "--dry-run",
             "--json",
         ])
@@ -10387,8 +10389,9 @@ mod tests {
         match cli.command {
             Commands::Room(args) => {
                 assert_eq!(args.host, "rex");
+                assert_eq!(args.rex_session.as_deref(), Some("session:abc"));
                 assert_eq!(args.label, "standup");
-                assert_eq!(args.agent.as_deref(), Some("codex"));
+                assert_eq!(args.agent.as_deref(), Some("claude --model sonnet"));
                 assert!(args.dry_run);
                 assert!(args.json);
             }
@@ -20469,14 +20472,14 @@ struct RoomCliArgs {
     host: String,
 
     /// Target Rex session ID or label (defaults to $REX_SESSION, or creates a new session)
-    #[arg(short, long)]
-    session: Option<String>,
+    #[arg(long)]
+    rex_session: Option<String>,
 
     /// Window/tab label for the room
     #[arg(long, default_value = "meeting")]
     label: String,
 
-    /// Agent command to launch beside the transcript pane (defaults to [assistant] agent in config.toml)
+    /// Agent command to launch beside the transcript pane (supports flags, e.g. "claude --model sonnet"; defaults to [assistant] agent in config.toml)
     #[arg(long)]
     agent: Option<String>,
 
@@ -20528,6 +20531,17 @@ fn cmd_transcript(
         let _ = ctrlc::set_handler(move || {
             stop_clone.store(true, std::sync::atomic::Ordering::Relaxed);
         });
+        // OSC 7577 resume safety: terminal restarts deliver SIGHUP/SIGTERM and
+        // expect the process to die *without* emitting `clear=1` (otherwise the
+        // restart wipes the resume record it is trying to restore). Only user
+        // Ctrl-C (SIGINT) should exit cleanly and drop ResumeGuard. Restoring
+        // SIG_DFL here keeps that invariant even if `ctrlc/termination` is ever
+        // enabled in the workspace.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
         let options = transcript_follow::FollowOptions::for_cli(follow_format, initial);
         let resume_argv: &[&str] = match follow_format {
             transcript_follow::FollowFormat::Json => {

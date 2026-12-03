@@ -1158,14 +1158,28 @@ fn non_windows_graph_watch_specs(
     corpus_root: &Path,
     correction_root: &Path,
 ) -> Vec<(PathBuf, RecursiveMode)> {
-    let corpus_root = lexical_absolute_path(corpus_root);
-    let correction_root = lexical_absolute_path(correction_root);
-    let mut watches = vec![
-        (corpus_root.clone(), RecursiveMode::Recursive),
-        (correction_root.clone(), RecursiveMode::Recursive),
+    let roots = [
+        lexical_absolute_path(corpus_root),
+        lexical_absolute_path(correction_root),
     ];
-    for root in [&corpus_root, &correction_root] {
+    // Each path gets exactly one registration. notify 9 replaces a path's
+    // settings when it is watched again, so a non-recursive ancestor watch on
+    // a path that is also a recursive root (the correction namespace nested
+    // inside the corpus, for example) would silently drop the recursive
+    // coverage. Ancestors at or below a recursive root are already covered.
+    let mut watches: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+    for root in &roots {
+        if !watches.iter().any(|(path, _)| path == root) {
+            watches.push((root.clone(), RecursiveMode::Recursive));
+        }
+    }
+    for root in &roots {
         for ancestor in root.ancestors().skip(1) {
+            if roots.iter().any(|root| ancestor.starts_with(root))
+                || watches.iter().any(|(path, _)| path == ancestor)
+            {
+                continue;
+            }
             watches.push((ancestor.to_path_buf(), RecursiveMode::NonRecursive));
         }
     }
@@ -1198,12 +1212,7 @@ fn install_graph_snapshot_watches(
     // read through its replacement, and restored before the final fence.
     // Windows does not need these watches: the retained fence-directory
     // capability chains deny FILE_SHARE_DELETE on every ancestor there.
-    let mut installed = HashSet::new();
     for (path, mode) in watches {
-        let key = (path.clone(), matches!(mode, RecursiveMode::Recursive));
-        if !installed.insert(key) {
-            continue;
-        }
         watcher.watch(&path, mode).map_err(|_| {
             GraphError::Io(std::io::Error::other(
                 "graph snapshot journal could not cover every input namespace",
@@ -5494,6 +5503,30 @@ Skip the wizard. Drop users into a pre-populated demo workspace.
                 path == required && matches!(mode, RecursiveMode::NonRecursive)
             }));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ordered_snapshot_registers_each_path_once_and_keeps_nested_roots_recursive() {
+        // The correction namespace nested inside the corpus root is the layout
+        // where a second, non-recursive registration of the corpus root would
+        // replace its recursive watch (notify 9 semantics).
+        let corpus = PathBuf::from("/tmp/minutes-nested-roots/output");
+        let corrections = corpus.join("state");
+        let watches = non_windows_graph_watch_specs(&corpus, &corrections);
+        let mut seen = HashSet::new();
+        for (path, _) in &watches {
+            assert!(seen.insert(path.clone()), "{path:?} registered twice");
+        }
+        for root in [&corpus, &corrections] {
+            assert!(watches
+                .iter()
+                .any(|(path, mode)| path == root && matches!(mode, RecursiveMode::Recursive)));
+        }
+        assert!(watches.iter().any(|(path, mode)| {
+            path == Path::new("/tmp/minutes-nested-roots")
+                && matches!(mode, RecursiveMode::NonRecursive)
+        }));
     }
 
     #[test]

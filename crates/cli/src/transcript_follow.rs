@@ -175,14 +175,28 @@ impl SessionIdentity {
     }
 }
 
-/// Strip terminal control characters from untrusted transcript/speaker text
-/// before printing in text mode so escape sequences cannot control the pane.
+/// Whether a Unicode scalar is a directional control character that can
+/// visually reorder text in a terminal (trojan-source / bidi spoofing).
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip terminal control and bidi-override characters from untrusted
+/// transcript/speaker text before printing in text mode so escape sequences
+/// or directional overrides cannot control or spoof the pane.
 pub fn sanitize_terminal_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
             '\n' | '\r' | '\t' => out.push(' '),
-            c if c.is_control() => {}
+            c if c.is_control() || is_bidi_control(c) => {}
             c => out.push(c),
         }
     }
@@ -490,15 +504,15 @@ impl FollowSessionState {
         if status.remote_audio != self.last_remote_audio {
             self.last_remote_audio = status.remote_audio;
             if let Some(remote_audio) = status.remote_audio {
-                emit_notice(
-                    self.options,
-                    err,
-                    &format!(
-                        "[minutes] Remote call audio is {} — live lines are from your microphone only.",
-                        remote_audio.as_str()
-                    ),
-                    true,
-                )?;
+                let message = match remote_audio {
+                    RemoteAudioStatus::Missing => {
+                        "[minutes] Remote call audio is missing — live lines are from your microphone only."
+                    }
+                    RemoteAudioStatus::Partial => {
+                        "[minutes] Remote call audio dropped out — recent live lines may be from your microphone only."
+                    }
+                };
+                emit_notice(self.options, err, message, true)?;
             }
         }
         if status.disabled.is_none() && status.diagnostic != self.last_diagnostic {
@@ -578,6 +592,10 @@ mod tests {
             "Hello[31m world !"
         );
         assert_eq!(sanitize_terminal_text("Alex\x07"), "Alex");
+        assert_eq!(
+            sanitize_terminal_text("safe\u{202E}gnioops\u{2066}text\u{200F}"),
+            "safegnioopstext"
+        );
     }
 
     #[test]
@@ -854,7 +872,9 @@ mod follow_tests {
         let mut s1 = base_status(true, 0);
         s1.remote_audio = Some(RemoteAudioStatus::Missing);
         let s2 = s1.clone();
-        let source = ScriptedSource::new(vec![(s1, vec![]), (s2, vec![])]);
+        let mut s3 = base_status(true, 0);
+        s3.remote_audio = Some(RemoteAudioStatus::Partial);
+        let source = ScriptedSource::new(vec![(s1, vec![]), (s2, vec![]), (s3, vec![])]);
 
         let mut state = FollowSessionState::new(text_options(InitialWindow::All));
         let mut out = Vec::new();
@@ -862,9 +882,11 @@ mod follow_tests {
 
         assert!(state.step(&source, &mut out, &mut err).unwrap());
         assert!(state.step(&source, &mut out, &mut err).unwrap());
+        assert!(state.step(&source, &mut out, &mut err).unwrap());
 
         let stderr = String::from_utf8(err).unwrap();
-        assert_eq!(stderr.matches("Remote call audio").count(), 1);
+        assert_eq!(stderr.matches("Remote call audio is missing").count(), 1);
+        assert_eq!(stderr.matches("Remote call audio dropped out").count(), 1);
     }
 
     #[test]

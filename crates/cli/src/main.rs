@@ -1360,7 +1360,7 @@ enum Commands {
         #[arg(long)]
         status: bool,
 
-        /// Stream live transcript updates as they arrive (defaults to text output)
+        /// Stream live transcript updates until Ctrl-C (for interactive terminal viewing; agents should use bounded --since reads; defaults to text output)
         #[arg(short, long)]
         follow: bool,
 

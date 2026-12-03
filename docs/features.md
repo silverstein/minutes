@@ -94,7 +94,8 @@ minutes consistency                                # Flag contradicting decision
 ### Live transcript (real-time coaching)
 ```bash
 minutes live                                     # Start real-time transcription
-minutes transcript --since 2m --include-current # Finals + one provisional current draft
+minutes transcript --follow                      # Stream plain-text lines in a terminal (for humans; runs until Ctrl-C)
+minutes transcript --since 2m --include-current # Bounded read for agents: finals + one provisional current draft
 minutes stop                                     # Stop live session
 ```
 Live and Recording modes stream local transcription. Finalized lines remain the

@@ -4,7 +4,7 @@ This document describes the **current shipped scope** of Minutes' experimental
 Apple Speech integration. It is intentionally practical and user-facing.
 
 If you want the benchmark evidence that informed this experiment, see
-[`docs/designs/apple-speech-benchmark-2026-04-22.md`](designs/apple-speech-benchmark-2026-04-22.md).
+[`docs/designs/apple-speech-benchmark-2026-04-22.md`](../designs/apple-speech-benchmark-2026-04-22.md).
 
 ## Current product scope
 
@@ -94,6 +94,6 @@ Apple Speech does **not** currently:
 ## Related docs
 
 - Benchmark evidence:
-  [`docs/designs/apple-speech-benchmark-2026-04-22.md`](designs/apple-speech-benchmark-2026-04-22.md)
+  [`docs/designs/apple-speech-benchmark-2026-04-22.md`](../designs/apple-speech-benchmark-2026-04-22.md)
 - Parakeet setup and scope:
   [`docs/architecture/parakeet.md`](parakeet.md)

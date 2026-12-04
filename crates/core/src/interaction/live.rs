@@ -1,8 +1,9 @@
 //! Provider capabilities and independent speaking/working state.
 //!
-//! Gemini contract verified 2026-09-15:
-//! https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live-extended-thinking
-//! https://ai.google.dev/gemini-api/docs/live-api/tools
+//! Gemini contract verified:
+//! - 2026-09-15: `gemini-3.8-live` & `gemini-3.8-live-extended-thinking`
+//! - 2026-12-03: `gemini-4-live` unified fast (`minimal`) and async thinking
+//!   (`low`/`medium`/`high`) on `v1beta`
 
 use std::collections::BTreeSet;
 
@@ -20,11 +21,45 @@ impl LiveProfile {
     /// Unknown models require an explicit adapter, rather than silently
     /// inheriting wire assumptions from a name substring.
     pub fn gemini(model: &str) -> Result<Self> {
+        Self::gemini_with_thinking(model, "")
+    }
+
+    /// Resolve the capability profile for a Gemini Live model and configured
+    /// `thinking_level`.
+    ///
+    /// `gemini-4-live` unifies fast snap-response (`""` or `"minimal"`) and
+    /// native background reasoning (`"low"`, `"medium"`, `"high"`) on one
+    /// `v1beta` endpoint. Legacy 3.8 models remain supported explicitly.
+    pub fn gemini_with_thinking(model: &str, thinking_level: &str) -> Result<Self> {
         match model.strip_prefix("models/").unwrap_or(model) {
             "gemini-3.8-live" => Ok(Self::Standard),
             "gemini-3.8-live-extended-thinking" => Ok(Self::AsyncReasoning),
+            "gemini-4-live" => match thinking_level.trim().to_ascii_lowercase().as_str() {
+                "" | "minimal" => Ok(Self::Standard),
+                "low" | "medium" | "high" => Ok(Self::AsyncReasoning),
+                _ => Err(
+                    "thinking_level for gemini-4-live must be minimal, low, medium or high".into(),
+                ),
+            },
             _ => Err("unknown Live model capability profile".into()),
         }
+    }
+
+    /// Whether this model requires the `v1alpha` WebSocket endpoint.
+    /// `gemini-4-live` runs both fast and thinking modes on `v1beta`.
+    pub fn gemini_uses_v1alpha(model: &str) -> bool {
+        matches!(
+            model.strip_prefix("models/").unwrap_or(model),
+            "gemini-3.8-live-extended-thinking"
+        )
+    }
+
+    /// Whether this model accepts `generationConfig.thinkingConfig`.
+    pub fn gemini_supports_thinking_config(model: &str) -> bool {
+        matches!(
+            model.strip_prefix("models/").unwrap_or(model),
+            "gemini-4-live" | "gemini-3.8-live-extended-thinking"
+        )
     }
 
     pub fn function_declaration(self, mut declaration: Value) -> Result<Value> {

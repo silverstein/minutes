@@ -44,6 +44,7 @@ pub struct ToolContext {
     redirects: Mutex<super::steering::Redirects>,
     pub(crate) calls: Arc<Mutex<crate::interaction::calls::Calls>>,
     pub(crate) continuity: Mutex<super::continuity::Continuity>,
+    pub(crate) meeting_doc: crate::meeting_doc::MeetingDocStore,
     pub(super) delegation_context: super::delegation_context::Store,
     codex_app_server: super::codex_app_server::Transport,
 }
@@ -152,6 +153,7 @@ impl ToolContext {
             continuity: Mutex::new(crate::voice_live::continuity::Continuity::new(
                 Config::minutes_dir().join("work-capsules"),
             )),
+            meeting_doc: crate::meeting_doc::MeetingDocStore::default_store(),
         }
     }
 
@@ -231,6 +233,36 @@ impl ToolContext {
                 "add_note",
                 "Save a Minutes meeting annotation, NOT an Apple Notes document. Requires local review; a proposal is not a saved note. For Apple Notes use create_apple_note.",
                 json!({"text": {"type": "string", "description": "The note text"}}),
+            ),
+            decl(
+                "read_meeting_doc",
+                "Read the active or frozen live meeting doc (RFC 0008): title, frozen state, user notes, agenda items with IDs and status, agent outline, active advice, open questions with IDs, and draft decisions with IDs. Use before adding agenda items, taking meeting doc notes, or accepting/dismissing proposals.",
+                json!({
+                    "section": {
+                        "type": "string",
+                        "enum": ["notes", "agenda", "outline", "advice", "questions", "decisions"],
+                        "description": "Optional single section to return instead of the full meeting doc"
+                    }
+                }),
+            ),
+            decl(
+                "add_meeting_doc_note",
+                "Append a user-authored note to the active or frozen live meeting doc's notes section (mirrored to current-notes.md). Requires local review; a proposal is not a saved note.",
+                json!({"text": {"type": "string", "description": "Note text to append to the meeting doc"}}),
+            ),
+            decl(
+                "add_meeting_doc_agenda",
+                "Add a user-owned agenda item to the live meeting doc (for pre-meeting prep or during a meeting). Requires local review; a proposal is not saved until approved.",
+                json!({"text": {"type": "string", "description": "Agenda item wording"}}),
+            ),
+            decl(
+                "decide_meeting_doc_item",
+                "Accept or dismiss a proposed open question or draft decision in the live or frozen meeting doc by its exact item_id from read_meeting_doc (e.g. d1, q1). Only user-accepted decisions are promoted into the meeting record. Requires local review.",
+                json!({
+                    "section": {"type": "string", "enum": ["questions", "decisions"], "description": "Proposal section"},
+                    "item_id": {"type": "string", "description": "Exact item ID from read_meeting_doc (e.g. d1 or q1)"},
+                    "action": {"type": "string", "enum": ["accept", "dismiss"], "description": "User decision"}
+                }),
             ),
         ];
         if self.config.voice_live.work_memory {
@@ -943,6 +975,117 @@ impl ToolContext {
                 let saved = crate::notes::add_note(&text)?;
                 Ok(json!({"saved": true, "detail": saved}))
             }
+            "read_meeting_doc" => {
+                crate::sensitive::ensure_inactive_for_recording().map_err(|e| e.to_string())?;
+                let section = str_arg(args, "section");
+                match self.meeting_doc.load(None) {
+                    Ok(doc) => {
+                        if let Some(sec_raw) = section {
+                            let kind = crate::meeting_doc::SectionKind::parse(&sec_raw)
+                                .map_err(|e| e.to_string())?;
+                            let full = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
+                            Ok(json!({
+                                "exists": true,
+                                "session_id": doc.session_id,
+                                "title": doc.title,
+                                "revision": doc.revision,
+                                "frozen": doc.frozen,
+                                "section": kind.as_str(),
+                                "data": full.get(kind.as_str()).cloned().unwrap_or(Value::Null),
+                            }))
+                        } else {
+                            let now = chrono::Utc::now();
+                            let active_advice: Vec<_> = doc.active_advice(now);
+                            let open_questions: Vec<_> = doc
+                                .questions
+                                .items
+                                .iter()
+                                .filter(|i| i.status != crate::meeting_doc::ProposalStatus::Dismissed)
+                                .collect();
+                            let visible_decisions: Vec<_> = doc
+                                .decisions
+                                .items
+                                .iter()
+                                .filter(|i| i.status != crate::meeting_doc::ProposalStatus::Dismissed)
+                                .collect();
+                            Ok(json!({
+                                "exists": true,
+                                "session_id": doc.session_id,
+                                "title": doc.title,
+                                "revision": doc.revision,
+                                "frozen": doc.frozen,
+                                "notes": doc.notes,
+                                "agenda": doc.agenda,
+                                "outline": doc.outline,
+                                "active_advice": active_advice,
+                                "questions": open_questions,
+                                "decisions": visible_decisions,
+                            }))
+                        }
+                    }
+                    Err(crate::meeting_doc::MeetingDocError::NotFound) => Ok(json!({
+                        "exists": false,
+                        "message": "No active meeting doc. Create one with `minutes doc init`."
+                    })),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "add_meeting_doc_note" => {
+                crate::sensitive::ensure_inactive_for_recording().map_err(|e| e.to_string())?;
+                let text = str_arg(args, "text").ok_or("text is required")?;
+                let outcome = self
+                    .meeting_doc
+                    .append_user_note(None, &text, None)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "saved": true,
+                    "revision": outcome.doc.revision,
+                    "frozen": outcome.doc.frozen,
+                    "notes_count": outcome.doc.notes.entries.len(),
+                }))
+            }
+            "add_meeting_doc_agenda" => {
+                crate::sensitive::ensure_inactive_for_recording().map_err(|e| e.to_string())?;
+                let text = str_arg(args, "text").ok_or("text is required")?;
+                let outcome = self
+                    .meeting_doc
+                    .add_agenda_item(None, &text)
+                    .map_err(|e| e.to_string())?;
+                let item_id = outcome
+                    .doc
+                    .agenda
+                    .items
+                    .last()
+                    .map(|i| i.id.clone())
+                    .unwrap_or_default();
+                Ok(json!({
+                    "saved": true,
+                    "item_id": item_id,
+                    "revision": outcome.doc.revision,
+                    "agenda_count": outcome.doc.agenda.items.len(),
+                }))
+            }
+            "decide_meeting_doc_item" => {
+                crate::sensitive::ensure_inactive_for_recording().map_err(|e| e.to_string())?;
+                let sec_raw = str_arg(args, "section").ok_or("section is required")?;
+                let item_id = str_arg(args, "item_id").ok_or("item_id is required")?;
+                let action_raw = str_arg(args, "action").ok_or("action is required")?;
+                let section =
+                    crate::meeting_doc::SectionKind::parse(&sec_raw).map_err(|e| e.to_string())?;
+                let action = crate::meeting_doc::UserDecisionAction::parse(&action_raw)
+                    .map_err(|e| e.to_string())?;
+                let outcome = self
+                    .meeting_doc
+                    .decide_proposal(None, section, &item_id, action)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({
+                    "saved": true,
+                    "section": section.as_str(),
+                    "item_id": item_id,
+                    "action": action_raw,
+                    "revision": outcome.doc.revision,
+                }))
+            }
             "resolve_person" => {
                 let heard = str_arg(args, "name").ok_or("name is required")?;
                 Ok(json!({"query": heard, "candidates": self.names.resolve(&heard, 5)}))
@@ -1175,7 +1318,15 @@ fn delegation_input(question: &str, context: Option<&Value>) -> String {
 fn requires_host_review(name: &str, connected: bool) -> bool {
     connected
         || desktop::find(name).is_some_and(|v| v.risk == desktop::Risk::Outward)
-        || matches!(name, "propose_checkpoint" | "add_note" | "ask_agent")
+        || matches!(
+            name,
+            "propose_checkpoint"
+                | "add_note"
+                | "add_meeting_doc_note"
+                | "add_meeting_doc_agenda"
+                | "decide_meeting_doc_item"
+                | "ask_agent"
+        )
 }
 
 fn meeting_search_query(args: &Value) -> Result<String, String> {
@@ -1207,7 +1358,8 @@ fn decl(name: &str, description: &str, properties: Value) -> Value {
         "search_meetings" | "research_topic" | "search_brain" => vec!["query"],
         "get_meeting" | "read_brain" => vec!["path"],
         "get_person_profile" | "resolve_person" => vec!["name"],
-        "add_note" => vec!["text"],
+        "add_note" | "add_meeting_doc_note" | "add_meeting_doc_agenda" => vec!["text"],
+        "decide_meeting_doc_item" => vec!["section", "item_id", "action"],
         "ask_agent" => vec!["question"],
         "think_deeply" | "research_public" => vec!["question"],
         "open_research_source" => vec!["source_id"],
@@ -1686,6 +1838,7 @@ mod tests {
             continuity: Mutex::new(crate::voice_live::continuity::Continuity::new(
                 Config::minutes_dir().join("work-capsules"),
             )),
+            meeting_doc: crate::meeting_doc::MeetingDocStore::default_store(),
         }
     }
 
@@ -2577,5 +2730,95 @@ mod tests {
     fn body_strips_frontmatter() {
         assert_eq!(body_of("---\ntitle: t\n---\nhello"), "hello");
         assert_eq!(body_of("no frontmatter"), "no frontmatter");
+    }
+
+    #[test]
+    fn meeting_doc_tools_read_directly_and_require_host_review_for_writes() {
+        use crate::meeting_doc::{
+            AgentSectionWrite, Citation, MeetingDocStore, ProposalStatus, SectionKind,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = MeetingDocStore::in_dir(
+            dir.path().join("live-doc"),
+            dir.path().join("agents.allow"),
+            Some(dir.path().join("current-notes.md")),
+        );
+        let mut ctx = ctx_with(None);
+        ctx.meeting_doc = store.clone();
+
+        // Missing doc returns exists=false without erroring.
+        let empty = ctx.execute("read_meeting_doc", &json!({}));
+        assert!(!empty.is_error);
+        let empty_v: Value = serde_json::from_str(&empty.text).unwrap();
+        assert_eq!(empty_v["exists"], false);
+
+        // Initialize doc, add an agent-proposed decision, and freeze.
+        store
+            .init(
+                "s-voice-1",
+                Some("Pricing Sync".into()),
+                &["Tiering".into()],
+            )
+            .unwrap();
+        std::fs::write(
+            dir.path().join("agents.allow"),
+            "claude: live_doc.decisions\n",
+        )
+        .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("s-voice-1".into()),
+                section: SectionKind::Decisions,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "Ship annual enterprise plan in Q1".into(),
+                citations: vec![Citation::parse_spec("transcript_final:line-8").unwrap()],
+                ttl_secs: None,
+            })
+            .unwrap();
+        store.freeze(None).unwrap();
+
+        // Read returns full frozen meeting doc including proposed decision d1.
+        let read = ctx.execute("read_meeting_doc", &json!({}));
+        assert!(!read.is_error, "{}", read.text);
+        let read_v: Value = serde_json::from_str(&read.text).unwrap();
+        assert_eq!(read_v["exists"], true);
+        assert_eq!(read_v["frozen"], true);
+        assert_eq!(read_v["decisions"][0]["id"], "d1");
+
+        // All three mutating meeting doc tools require host approval first.
+        for (name, args) in [
+            ("add_meeting_doc_note", json!({"text": "Dana owns rollout"})),
+            ("add_meeting_doc_agenda", json!({"text": "Billing dates"})),
+            (
+                "decide_meeting_doc_item",
+                json!({"section": "decisions", "item_id": "d1", "action": "accept"}),
+            ),
+        ] {
+            assert!(requires_host_review(name, false));
+            let prop = ctx.execute(name, &args);
+            assert!(!prop.is_error, "{name}: {}", prop.text);
+            assert!(prop.text.contains("needs_host_approval"), "{name}");
+            let proposal_id = serde_json::from_str::<Value>(&prop.text).unwrap()["proposal_id"]
+                .as_u64()
+                .unwrap();
+            // Simulate host approval and execute.
+            ctx.continuity
+                .lock()
+                .unwrap()
+                .host_command(&format!("/approve {proposal_id}"))
+                .unwrap()
+                .unwrap();
+            let done = ctx.execute_approved(proposal_id);
+            assert!(!done.is_error, "{name}: {}", done.text);
+        }
+
+        let updated = store.load(None).unwrap();
+        assert_eq!(updated.notes.entries.len(), 1);
+        assert_eq!(updated.notes.entries[0].text, "Dana owns rollout");
+        assert_eq!(updated.agenda.items.len(), 2);
+        assert_eq!(updated.decisions.items[0].status, ProposalStatus::Accepted);
+        assert_eq!(updated.accepted_decisions().len(), 1);
     }
 }

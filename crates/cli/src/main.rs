@@ -17,7 +17,13 @@ use serde::{Deserialize, Serialize};
 
 mod dashboard;
 mod demo_data;
+mod doc_cli;
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
+mod program_resume;
 mod program_status;
+mod room;
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
+mod transcript_follow;
 mod voice;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1354,7 +1360,13 @@ enum Commands {
         mic_only: bool,
     },
 
-    /// Read the live transcript (delta reads from an active or recent session)
+    /// Work with the live meeting doc (notes, agenda, agent outline and advice)
+    Doc {
+        #[command(subcommand)]
+        action: Box<doc_cli::DocAction>,
+    },
+
+    /// Read or follow the live transcript (delta reads or live streaming)
     Transcript {
         /// Lines since line number N, or duration like "5m", "30s"
         #[arg(long)]
@@ -1364,14 +1376,21 @@ enum Commands {
         #[arg(long)]
         status: bool,
 
-        /// Output format: text or json
-        #[arg(long, default_value = "json", value_parser = ["text", "json"])]
-        format: String,
+        /// Stream live transcript updates until Ctrl-C (for interactive terminal viewing; agents should use bounded --since reads; defaults to text output)
+        #[arg(short, long)]
+        follow: bool,
+
+        /// Output format: text or json (defaults to text with --follow, json otherwise)
+        #[arg(long, value_parser = ["text", "json"])]
+        format: Option<String>,
 
         /// Include one fresh, clearly provisional current-speech draft
         #[arg(long)]
         include_current: bool,
     },
+
+    /// Open a meeting room layout (live transcript + agent) in a workspace host such as Rex or herdr
+    Room(Box<RoomCliArgs>),
 
     /// Open the Meeting Intelligence Dashboard in your browser
     Dashboard {
@@ -2047,7 +2066,12 @@ fn main() -> Result<()> {
     // fires roughly once per 100ms during a recording (issue #163). Demoting
     // them to warn keeps real errors visible without flooding the terminal.
     // RUST_LOG, when set, overrides this default entirely.
-    let app_level = if cli.verbose { "debug" } else { "info" };
+    //
+    // At a terminal, a person is watching, so routine INFO lines (device
+    // selection, sample rates, model paths) are noise and the default is WARN.
+    // When stderr is piped or redirected (the desktop app, the MCP server's
+    // copilot log, scripts), keep INFO so those logs keep their detail.
+    let app_level = default_app_log_level(cli.verbose, std::io::stderr().is_terminal());
     let default_filter = format!("{app_level},whisper_rs=warn,ggml=warn");
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
@@ -2801,12 +2825,34 @@ fn main() -> Result<()> {
             }
             cmd_live(&config)
         }
+        Commands::Doc { action } => doc_cli::cmd_doc(*action),
         Commands::Transcript {
             since,
             status,
+            follow,
             format,
             include_current,
-        } => cmd_transcript(since.as_deref(), status, &format, include_current),
+        } => cmd_transcript(
+            since.as_deref(),
+            status,
+            follow,
+            format.as_deref(),
+            include_current,
+        ),
+        Commands::Room(args) => room::cmd_room(
+            room::RoomArgs {
+                host: room::HostSelection::parse(&args.host)?,
+                rex_session: args.rex_session,
+                label: args.label,
+                agent: args.agent,
+                no_agent: args.no_agent,
+                cwd: args.cwd,
+                print_resume_rule: args.print_resume_rule,
+                dry_run: args.dry_run,
+                json: args.json,
+            },
+            &config,
+        ),
         Commands::Dashboard { port, no_open } => dashboard::serve(&config, port, !no_open),
     };
 
@@ -3331,6 +3377,16 @@ fn live_both_sides_decision(
         return Err(reason.clone());
     }
     Ok(())
+}
+
+/// Default tracing level for the CLI's own logs: `debug` with `--verbose`,
+/// `warn` when stderr is a terminal (a person is watching), `info` otherwise.
+fn default_app_log_level(verbose: bool, stderr_is_terminal: bool) -> &'static str {
+    match (verbose, stderr_is_terminal) {
+        (true, _) => "debug",
+        (false, true) => "warn",
+        (false, false) => "info",
+    }
 }
 
 fn desktop_call_capture_workaround() -> &'static str {
@@ -10367,6 +10423,95 @@ mod tests {
             size <= 1024,
             "Commands grew to {size} bytes — box the large variant payloads instead of letting the clap enum grow (see #884)"
         );
+    }
+
+    #[test]
+    fn terminal_logs_default_to_warnings_while_piped_logs_keep_info() {
+        assert_eq!(default_app_log_level(false, true), "warn");
+        assert_eq!(default_app_log_level(false, false), "info");
+        assert_eq!(default_app_log_level(true, true), "debug");
+        assert_eq!(default_app_log_level(true, false), "debug");
+    }
+
+    #[test]
+    fn transcript_follow_cli_parsing_and_format_defaults() {
+        let cli = parse_cli(["minutes", "transcript"]).unwrap();
+        match cli.command {
+            Commands::Transcript { follow, format, .. } => {
+                assert!(!follow);
+                assert_eq!(
+                    transcript_follow::effective_transcript_format(format.as_deref(), follow),
+                    "json"
+                );
+            }
+            _ => panic!("expected Transcript command"),
+        }
+
+        let cli = parse_cli(["minutes", "transcript", "--follow"]).unwrap();
+        match cli.command {
+            Commands::Transcript { follow, format, .. } => {
+                assert!(follow);
+                assert_eq!(
+                    transcript_follow::effective_transcript_format(format.as_deref(), follow),
+                    "text"
+                );
+            }
+            _ => panic!("expected Transcript command"),
+        }
+
+        let cli = parse_cli(["minutes", "transcript", "-f", "--format", "json"]).unwrap();
+        match cli.command {
+            Commands::Transcript { follow, format, .. } => {
+                assert!(follow);
+                assert_eq!(
+                    transcript_follow::effective_transcript_format(format.as_deref(), follow),
+                    "json"
+                );
+            }
+            _ => panic!("expected Transcript command"),
+        }
+    }
+
+    #[test]
+    fn room_cli_parsing_handles_defaults_and_flags() {
+        let cli = parse_cli(["minutes", "room"]).unwrap();
+        match cli.command {
+            Commands::Room(args) => {
+                assert_eq!(args.host, "auto");
+                assert_eq!(args.label, "meeting");
+                assert!(!args.no_agent);
+                assert!(!args.print_resume_rule);
+                assert!(!args.dry_run);
+            }
+            _ => panic!("expected Room command"),
+        }
+
+        let cli = parse_cli([
+            "minutes",
+            "room",
+            "--host",
+            "rex",
+            "--rex-session",
+            "session:abc",
+            "--label",
+            "standup",
+            "--agent",
+            "claude --model sonnet",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room(args) => {
+                assert_eq!(args.host, "rex");
+                assert_eq!(args.rex_session.as_deref(), Some("session:abc"));
+                assert_eq!(args.label, "standup");
+                assert_eq!(args.agent.as_deref(), Some("claude --model sonnet"));
+                assert!(args.dry_run);
+                assert!(args.json);
+            }
+            _ => panic!("expected Room command"),
+        }
     }
 
     /// Issue #1000: `--sherpa` must not spend 639 MB and rewrite the engine on a
@@ -20485,13 +20630,102 @@ fn read_current_speech_replay() -> std::result::Result<
     ))
 }
 
+#[derive(clap::Args)]
+struct RoomCliArgs {
+    /// Workspace host: auto, rex, or herdr
+    #[arg(long, default_value = "auto", value_parser = ["auto", "rex", "herdr"])]
+    host: String,
+
+    /// Target Rex session ID or label (defaults to $REX_SESSION, or creates a new session)
+    #[arg(long)]
+    rex_session: Option<String>,
+
+    /// Window/tab label for the room
+    #[arg(long, default_value = "meeting")]
+    label: String,
+
+    /// Agent command to launch beside the transcript pane (supports flags, e.g. "claude --model sonnet"; defaults to [assistant] agent in config.toml)
+    #[arg(long)]
+    agent: Option<String>,
+
+    /// Open only the live transcript view pane without an agent pane
+    #[arg(long)]
+    no_agent: bool,
+
+    /// Working directory for the agent pane (defaults to Minutes' managed room context directory)
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+
+    /// Print the optional Rex init.lua trust rule for OSC 7577 transcript-pane resume and exit
+    #[arg(long)]
+    print_resume_rule: bool,
+
+    /// Print the room layout commands without opening panes
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Output structured JSON
+    #[arg(long)]
+    json: bool,
+}
+
 #[cfg(feature = "whisper")]
 fn cmd_transcript(
     since: Option<&str>,
     status: bool,
-    format: &str,
+    follow: bool,
+    format: Option<&str>,
     include_current: bool,
 ) -> Result<()> {
+    let format = transcript_follow::effective_transcript_format(format, follow);
+
+    if follow {
+        if status {
+            anyhow::bail!("--follow cannot be used with --status");
+        }
+        if include_current {
+            anyhow::bail!("--follow cannot be used with --include-current");
+        }
+        let initial = transcript_follow::parse_since_window(since)?;
+        let follow_format = match format {
+            "json" => transcript_follow::FollowFormat::Json,
+            _ => transcript_follow::FollowFormat::Text,
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = std::sync::Arc::clone(&stop);
+        let _ = ctrlc::set_handler(move || {
+            stop_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        // OSC 7577 resume safety: terminal restarts deliver SIGHUP/SIGTERM and
+        // expect the process to die *without* emitting `clear=1` (otherwise the
+        // restart wipes the resume record it is trying to restore). Only user
+        // Ctrl-C (SIGINT) should exit cleanly and drop ResumeGuard. Restoring
+        // SIG_DFL here keeps that invariant even if `ctrlc/termination` is ever
+        // enabled in the workspace.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
+        let options = transcript_follow::FollowOptions::for_cli(follow_format, initial);
+        let resume_argv: &[&str] = match follow_format {
+            transcript_follow::FollowFormat::Json => {
+                &["minutes", "transcript", "--follow", "--format", "json"]
+            }
+            transcript_follow::FollowFormat::Text => &["minutes", "transcript", "--follow"],
+        };
+        let _resume_guard = program_resume::ResumeGuard::register_view(resume_argv);
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        return transcript_follow::follow_transcript(
+            &transcript_follow::LiveTranscriptSource,
+            options,
+            &stop,
+            &mut stdout,
+            &mut stderr,
+        );
+    }
+
     if status {
         let s = minutes_core::live_transcript::session_status();
         if format == "json" {
@@ -20533,38 +20767,14 @@ fn cmd_transcript(
         return Ok(());
     }
 
-    let lines = match since {
-        Some(s) if s.ends_with('m') || s.ends_with('s') => {
-            // Duration-based: "5m" or "30s"
-            let (num_str, unit) = s.split_at(s.len() - 1);
-            let num: u64 = num_str
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid duration: {}", s))?;
-            let ms = match unit {
-                "m" => num
-                    .checked_mul(60_000)
-                    .ok_or_else(|| anyhow::anyhow!("duration too large: {}", s))?,
-                "s" => num
-                    .checked_mul(1000)
-                    .ok_or_else(|| anyhow::anyhow!("duration too large: {}", s))?,
-                _ => anyhow::bail!("invalid duration unit: {}", unit),
-            };
+    let lines = match transcript_follow::parse_since_window(since)? {
+        transcript_follow::InitialWindow::SinceDurationMs(ms) => {
             minutes_core::live_transcript::read_since_duration(ms)?
         }
-        Some(s) => {
-            // Line number
-            let n: usize = s.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "invalid --since value: '{}'. Use a line number (42) or duration (5m, 30s)",
-                    s
-                )
-            })?;
+        transcript_follow::InitialWindow::SinceLine(n) => {
             minutes_core::live_transcript::read_since_line(n)?
         }
-        None => {
-            // All lines
-            minutes_core::live_transcript::read_since_line(0)?
-        }
+        transcript_follow::InitialWindow::All => minutes_core::live_transcript::read_since_line(0)?,
     };
 
     if include_current {
@@ -20639,7 +20849,8 @@ fn cmd_transcript(
 fn cmd_transcript(
     _since: Option<&str>,
     _status: bool,
-    _format: &str,
+    _follow: bool,
+    _format: Option<&str>,
     _include_current: bool,
 ) -> Result<()> {
     Err(anyhow::anyhow!(

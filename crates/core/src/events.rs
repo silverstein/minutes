@@ -609,6 +609,41 @@ fn validate_agent_annotation_request(
     Ok(())
 }
 
+/// Check whether `agent_id` is explicitly granted `scope` in `allowlist_path`.
+///
+/// Unlike [`is_agent_event_allowlisted`] (which preserves legacy bare-agent
+/// entries for `agent.annotation`), this requires `scope` to be named
+/// explicitly after `:` (for example `claude: live_doc.outline, live_doc.decisions`).
+/// Default deny: a missing file or a bare `agent_id` entry returns `Ok(false)`.
+pub fn is_agent_scope_explicitly_allowlisted(
+    agent_id: &str,
+    scope: &str,
+    allowlist_path: &Path,
+) -> std::io::Result<bool> {
+    if !allowlist_path.exists() {
+        return Ok(false);
+    }
+
+    let allowlist = fs::read_to_string(allowlist_path)?;
+    Ok(parse_agents_allowlist_explicit_scope(
+        &allowlist, agent_id, scope,
+    ))
+}
+
+fn parse_agents_allowlist_explicit_scope(input: &str, agent_id: &str, scope: &str) -> bool {
+    input.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+
+        let Some((candidate, scopes)) = parse_agents_allowlist_line(line) else {
+            return false;
+        };
+        candidate == agent_id && scopes.contains(&scope)
+    })
+}
+
 fn is_agent_event_allowlisted(
     agent_id: &str,
     event_type: &str,
@@ -2674,5 +2709,44 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn explicit_scope_allowlist_rejects_bare_agent_entries_and_matches_named_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowlist = dir.path().join("agents.allow");
+        fs::write(
+            &allowlist,
+            "# comment\ncodex\nclaude: live_doc.outline, live_doc.decisions\n",
+        )
+        .unwrap();
+
+        // Bare `codex` entry still allows legacy agent.annotation, but MUST NOT
+        // satisfy explicit live_doc.* scopes.
+        assert!(is_agent_event_allowlisted("codex", "agent.annotation", &allowlist).unwrap());
+        assert!(
+            !is_agent_scope_explicitly_allowlisted("codex", "live_doc.outline", &allowlist)
+                .unwrap()
+        );
+
+        // Explicit scopes match only what is listed.
+        assert!(
+            is_agent_scope_explicitly_allowlisted("claude", "live_doc.outline", &allowlist)
+                .unwrap()
+        );
+        assert!(
+            is_agent_scope_explicitly_allowlisted("claude", "live_doc.decisions", &allowlist)
+                .unwrap()
+        );
+        assert!(
+            !is_agent_scope_explicitly_allowlisted("claude", "live_doc.advice", &allowlist)
+                .unwrap()
+        );
+
+        // Missing file defaults to deny.
+        let missing = dir.path().join("missing.allow");
+        assert!(
+            !is_agent_scope_explicitly_allowlisted("claude", "live_doc.outline", &missing).unwrap()
+        );
     }
 }

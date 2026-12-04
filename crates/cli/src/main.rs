@@ -3357,6 +3357,14 @@ fn live_both_sides_config(config: &Config, device: Option<&str>) -> Result<Confi
         &call_config,
     )?;
     live_both_sides_decision(config.live_transcript.recording_sidecar, &preflight)?;
+    // The recording path refuses to start when the system-audio probe hears
+    // only digital silence, because that also looks like a tap without
+    // permission. Live is usually started before the call connects, so check
+    // here and fall back to the microphone instead of exiting.
+    check_meeting_system_audio_probe(CaptureMode::Meeting, None, &call_config).map_err(|_| {
+        "Nothing is playing on this computer yet, so Minutes can't confirm it can hear the other side. Start `minutes live` once the call is connected."
+            .to_string()
+    })?;
     Ok(call_config)
 }
 

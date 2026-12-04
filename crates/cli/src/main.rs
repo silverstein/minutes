@@ -2060,7 +2060,12 @@ fn main() -> Result<()> {
     // fires roughly once per 100ms during a recording (issue #163). Demoting
     // them to warn keeps real errors visible without flooding the terminal.
     // RUST_LOG, when set, overrides this default entirely.
-    let app_level = if cli.verbose { "debug" } else { "info" };
+    //
+    // At a terminal, a person is watching, so routine INFO lines (device
+    // selection, sample rates, model paths) are noise and the default is WARN.
+    // When stderr is piped or redirected (the desktop app, the MCP server's
+    // copilot log, scripts), keep INFO so those logs keep their detail.
+    let app_level = default_app_log_level(cli.verbose, std::io::stderr().is_terminal());
     let default_filter = format!("{app_level},whisper_rs=warn,ggml=warn");
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
@@ -3288,6 +3293,16 @@ fn cleanup_failed_capture_state() -> bool {
     }
     minutes_core::pid::remove().ok();
     preserve_for_recovery
+}
+
+/// Default tracing level for the CLI's own logs: `debug` with `--verbose`,
+/// `warn` when stderr is a terminal (a person is watching), `info` otherwise.
+fn default_app_log_level(verbose: bool, stderr_is_terminal: bool) -> &'static str {
+    match (verbose, stderr_is_terminal) {
+        (true, _) => "debug",
+        (false, true) => "warn",
+        (false, false) => "info",
+    }
 }
 
 fn desktop_call_capture_workaround() -> &'static str {
@@ -10324,6 +10339,14 @@ mod tests {
             size <= 1024,
             "Commands grew to {size} bytes — box the large variant payloads instead of letting the clap enum grow (see #884)"
         );
+    }
+
+    #[test]
+    fn terminal_logs_default_to_warnings_while_piped_logs_keep_info() {
+        assert_eq!(default_app_log_level(false, true), "warn");
+        assert_eq!(default_app_log_level(false, false), "info");
+        assert_eq!(default_app_log_level(true, true), "debug");
+        assert_eq!(default_app_log_level(true, false), "debug");
     }
 
     #[test]

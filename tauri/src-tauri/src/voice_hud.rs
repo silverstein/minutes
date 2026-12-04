@@ -198,6 +198,11 @@ pub(crate) fn event(
                 "upcoming_meetings" => "Checking calendar",
                 "search_meetings" | "get_meeting" | "list_meetings" => "Looking up meetings",
                 "search_brain" | "read_brain" => "Looking up your notes",
+                "read_meeting_doc"
+                | "add_meeting_doc_note"
+                | "add_meeting_doc_agenda"
+                | "decide_meeting_doc_item" => "Updating meeting doc",
+                "look_at_screen" => "Looking at screen",
                 "ask_agent" => "Preparing agent review",
                 _ => "Looking up an answer",
             }
@@ -283,6 +288,26 @@ pub(crate) fn close(app: &tauri::AppHandle, detail: &str) {
     if session.snapshot.state != "closed" {
         finish(app, &mut session, detail.into());
     }
+}
+
+#[cfg(feature = "voice-live")]
+pub(crate) fn is_active_generation(app: &tauri::AppHandle, generation: u64) -> bool {
+    let hud = app.state::<VoiceHud>();
+    let session = hud.0.lock().unwrap_or_else(|e| e.into_inner());
+    session.generation == generation && session.snapshot.state != "closed"
+}
+
+#[cfg(feature = "voice-live")]
+pub(crate) fn close_if_generation(app: &tauri::AppHandle, generation: u64, detail: &str) -> bool {
+    let hud = app.state::<VoiceHud>();
+    let mut session = hud.0.lock().unwrap_or_else(|e| e.into_inner());
+    if session.generation != generation {
+        return false;
+    }
+    if session.snapshot.state != "closed" {
+        finish(app, &mut session, detail.into());
+    }
+    true
 }
 
 #[tauri::command]

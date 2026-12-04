@@ -22088,96 +22088,113 @@ pub fn cmd_start_voice(
 
     try_acquire_voice(&state)?;
 
-    let started = (|| -> Result<(), String> {
-        let hud_generation = crate::voice_hud::open(&app)?;
-        let emitter = app.clone();
-        // The session can end without anyone asking it to: the socket drops,
-        // the microphone stream ends, the provider closes the turn. Nothing
-        // else observes that, so without this the flag stays set forever, the
-        // tray keeps claiming a session that is gone, and recording, dictation
-        // and live transcript all stay locked out until the user happens to
-        // click Voice again.
-        let closed_active = Arc::clone(&state.voice_active);
-        let session = voice_live::start(
-            &config,
-            voice_live::SessionOptions {
-                mode,
-                // The tray has no key to hold, so a silent fall back to plain
-                // capture is not something this surface can ride out.
-                require_open_mic: true,
-                ..voice_live::SessionOptions::default()
-            },
-            move |event| {
-                // Two terminal signals, because the Closed *event* does not
-                // cover every way a session ends: several provider failures
-                // just break out of the loop without emitting it. Teardown
-                // always sets the Closed *state*, so that is the reliable one;
-                // the event is kept because it carries the reason and arrives
-                // first.
-                let ending = matches!(
-                    event,
-                    minutes_core::voice_live::VoiceLiveEvent::Closed { .. }
-                        | minutes_core::voice_live::VoiceLiveEvent::State {
-                            state: minutes_core::voice_live::VoiceLiveState::Closed
-                        }
-                );
-                // Emit first, so a HUD sees why it closed before it sees the
-                // tray go idle.
-                let current_hud = crate::voice_hud::event(&emitter, hud_generation, &event);
-                let _ = emitter.emit("voice:event", &event);
-                if ending && current_hud {
-                    closed_active.store(false, Ordering::SeqCst);
-                    // Post the tray sync to the main thread rather than doing it
-                    // here. Tray menu setters dispatch to the main thread and
-                    // wait, and the main thread may be inside `session.stop()`
-                    // joining this very thread. Calling it inline deadlocks the
-                    // two against each other. `run_on_main_thread` returns
-                    // immediately, so this thread can always finish and be
-                    // joined; the sync runs when the main thread is free.
-                    let syncing = emitter.clone();
-                    let _ = emitter.run_on_main_thread(move || {
-                        crate::sync_tray_state(&syncing);
-                    });
-                    // Deliberately not touching `voice_session` here: the handle
-                    // it would take owns the join handle for this thread. The
-                    // next start retires it instead.
-                }
-            },
-        )
-        .map_err(|e| e.to_string())?;
-
-        // Connecting and opening audio takes long enough for the user to hit
-        // Close in the meantime. A stop during that window finds no handle to
-        // take, clears the flag and returns, and without this check the start
-        // would then store a live session while the tray said idle and
-        // recording was allowed over the top of it. The flag is the record of
-        // who won: if it went false, the stop did, so honor it.
-        let mut slot = state
-            .voice_session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !state.voice_active.load(Ordering::SeqCst) {
-            drop(slot);
-            end_voice_session_off_thread(session);
-            return Err("Voice was closed while it was starting.".into());
-        }
-        *slot = Some(session);
-        Ok(())
-    })();
-
-    match started {
-        Ok(()) => {
-            crate::sync_tray_state(&app);
-            Ok("Voice session started".into())
-        }
+    let hud_generation = match crate::voice_hud::open(&app) {
+        Ok(generation) => generation,
         Err(e) => {
-            crate::voice_hud::close(&app, "Could not start Voice");
-            // Never leave the slot claimed by a session that failed to open.
             state.voice_active.store(false, Ordering::SeqCst);
             crate::sync_tray_state(&app);
-            Err(e)
+            return Err(e);
         }
+    };
+    crate::sync_tray_state(&app);
+
+    // `voice_live::start` loads the known-people graph projection, opens the
+    // TLS/WebSocket connection to Google, and initializes macOS CoreAudio
+    // VoiceProcessingIO. Running it off the main thread lets the HUD paint
+    // "Connecting" immediately without beachballing the desktop app.
+    let app_bg = app.clone();
+    let voice_active = Arc::clone(&state.voice_active);
+    let voice_session = Arc::clone(&state.voice_session);
+    let spawn = std::thread::Builder::new()
+        .name("voice-session-start".into())
+        .spawn(move || {
+            let emitter = app_bg.clone();
+            let closed_active = Arc::clone(&voice_active);
+            let started = voice_live::start(
+                &config,
+                voice_live::SessionOptions {
+                    mode,
+                    // The tray has no key to hold, so a silent fall back to plain
+                    // capture is not something this surface can ride out.
+                    require_open_mic: true,
+                    ..voice_live::SessionOptions::default()
+                },
+                move |event| {
+                    // Two terminal signals, because the Closed *event* does not
+                    // cover every way a session ends: several provider failures
+                    // just break out of the loop without emitting it. Teardown
+                    // always sets the Closed *state*, so that is the reliable one;
+                    // the event is kept because it carries the reason and arrives
+                    // first.
+                    let ending = matches!(
+                        event,
+                        minutes_core::voice_live::VoiceLiveEvent::Closed { .. }
+                            | minutes_core::voice_live::VoiceLiveEvent::State {
+                                state: minutes_core::voice_live::VoiceLiveState::Closed
+                            }
+                    );
+                    // Emit first, so a HUD sees why it closed before it sees the
+                    // tray go idle.
+                    let current_hud = crate::voice_hud::event(&emitter, hud_generation, &event);
+                    let _ = emitter.emit("voice:event", &event);
+                    if ending && current_hud {
+                        closed_active.store(false, Ordering::SeqCst);
+                        // Post the tray sync to the main thread rather than doing it
+                        // here. Tray menu setters dispatch to the main thread and
+                        // wait, and the main thread may be inside `session.stop()`
+                        // joining this very thread. Calling it inline deadlocks the
+                        // two against each other. `run_on_main_thread` returns
+                        // immediately, so this thread can always finish and be
+                        // joined; the sync runs when the main thread is free.
+                        let syncing = emitter.clone();
+                        let _ = emitter.run_on_main_thread(move || {
+                            crate::sync_tray_state(&syncing);
+                        });
+                        // Deliberately not touching `voice_session` here: the handle
+                        // it would take owns the join handle for this thread. The
+                        // next start retires it instead.
+                    }
+                },
+            );
+
+            match started {
+                Ok(session) => {
+                    // Connecting and opening audio takes long enough for the user
+                    // to hit Close (or restart) in the meantime. Only store the
+                    // session if this exact HUD generation is still active.
+                    let mut slot = voice_session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !voice_active.load(Ordering::SeqCst)
+                        || !crate::voice_hud::is_active_generation(&app_bg, hud_generation)
+                    {
+                        drop(slot);
+                        end_voice_session_off_thread(session);
+                        return;
+                    }
+                    *slot = Some(session);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if crate::voice_hud::close_if_generation(&app_bg, hud_generation, &msg) {
+                        voice_active.store(false, Ordering::SeqCst);
+                        let syncing = app_bg.clone();
+                        let _ = app_bg.run_on_main_thread(move || {
+                            crate::sync_tray_state(&syncing);
+                        });
+                        show_user_notification(&app_bg, "Voice", &msg);
+                    }
+                }
+            }
+        });
+
+    if let Err(err) = spawn {
+        let msg = format!("Could not start Voice: {err}");
+        crate::voice_hud::close_if_generation(&app, hud_generation, &msg);
+        state.voice_active.store(false, Ordering::SeqCst);
+        crate::sync_tray_state(&app);
+        return Err(msg);
     }
+
+    Ok("Voice session starting".into())
 }
 
 /// Retire a session that ended by itself but has not been cleaned up.

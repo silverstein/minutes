@@ -418,7 +418,10 @@ pub struct MeetingDoc {
 
 impl MeetingDoc {
     /// Create a new empty meeting doc bound to `session_id`.
-    pub fn new(session_id: impl Into<String>, title: Option<String>) -> Result<Self, MeetingDocError> {
+    pub fn new(
+        session_id: impl Into<String>,
+        title: Option<String>,
+    ) -> Result<Self, MeetingDocError> {
         let session_id = session_id.into().trim().to_string();
         if session_id.is_empty() || session_id.chars().any(|c| c.is_control()) {
             return Err(MeetingDocError::InvalidInput(
@@ -500,10 +503,7 @@ impl MeetingDoc {
     /// Render the markdown projection using a deterministic timestamp (for tests).
     pub fn render_markdown_at(&self, now: DateTime<Utc>) -> String {
         let mut md = String::new();
-        let heading = self
-            .title
-            .as_deref()
-            .unwrap_or("Live Meeting Doc");
+        let heading = self.title.as_deref().unwrap_or("Live Meeting Doc");
         let state_label = if self.frozen { "frozen" } else { "live" };
         md.push_str(&format!("# {heading}\n\n"));
         md.push_str(&format!(
@@ -560,7 +560,7 @@ impl MeetingDoc {
             md.push('\n');
             if let Some(agent) = &self.outline.updated_by {
                 let cite_suffix = format_citations_suffix(&self.outline.citations);
-                md.push_str(&format!("\n_Updated by `{agent}`{cite_suffix}_\n"));
+                md.push_str(&format!("\nUpdated by `{agent}`{cite_suffix}\n"));
             }
             md.push('\n');
         }
@@ -731,7 +731,9 @@ pub enum MeetingDocError {
         got: String,
     },
     /// Agent tried to write after capture stopped and agent sections froze.
-    #[error("meeting doc is frozen after capture stopped; agent writes to '{section}' are rejected")]
+    #[error(
+        "meeting doc is frozen after capture stopped; agent writes to '{section}' are rejected"
+    )]
     Frozen {
         /// Section name rejected.
         section: String,
@@ -753,7 +755,9 @@ pub enum MeetingDocError {
         allowlist_path: PathBuf,
     },
     /// Optimistic revision mismatch: caller read a stale revision.
-    #[error("stale revision for section '{section}': expected rev {expected}, current rev is {current}")]
+    #[error(
+        "stale revision for section '{section}': expected rev {expected}, current rev is {current}"
+    )]
     StaleRevision {
         /// Section name.
         section: String,
@@ -1295,10 +1299,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
     let mut file = fs::File::create(&tmp_path)?;
     file.write_all(bytes)?;
@@ -1339,11 +1340,8 @@ mod tests {
             fs::write(&allowlist, text).unwrap();
         }
         let notes_mirror = dir.path().join("current-notes.md");
-        let store = MeetingDocStore::in_dir(
-            dir.path().join("live-doc"),
-            allowlist,
-            Some(notes_mirror),
-        );
+        let store =
+            MeetingDocStore::in_dir(dir.path().join("live-doc"), allowlist, Some(notes_mirror));
         (dir, store)
     }
 
@@ -1395,7 +1393,9 @@ mod tests {
     #[test]
     fn optimistic_revision_and_citations_and_session_binding_are_enforced() {
         let (_dir, store) = test_store(Some("claude: live_doc.outline\n"));
-        store.init("sess-1", Some("Design Review".into()), &[]).unwrap();
+        store
+            .init("sess-1", Some("Design Review".into()), &[])
+            .unwrap();
 
         // Missing citation rejected.
         let err = store
@@ -1524,7 +1524,11 @@ mod tests {
 
         // User can still add notes (mirrored to current-notes.md) and accept decisions.
         store
-            .append_user_note(Some("sess-1"), "Follow up with Dana", Some("[12:04]".into()))
+            .append_user_note(
+                Some("sess-1"),
+                "Follow up with Dana",
+                Some("[12:04]".into()),
+            )
             .unwrap();
         let mirrored = fs::read_to_string(dir.path().join("current-notes.md")).unwrap();
         assert!(mirrored.contains("- [12:04] Follow up with Dana"));
@@ -1547,7 +1551,9 @@ mod tests {
     #[test]
     fn direct_projection_tamper_is_detected_and_overwritten_on_next_write() {
         let (_dir, store) = test_store(Some("claude: live_doc.outline\n"));
-        store.init("sess-1", Some("Tamper Test".into()), &[]).unwrap();
+        store
+            .init("sess-1", Some("Tamper Test".into()), &[])
+            .unwrap();
 
         // Simulate an agent editing meeting-doc.md directly.
         fs::write(store.projection_path(), "# Tampered directly\n").unwrap();

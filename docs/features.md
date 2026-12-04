@@ -111,6 +111,27 @@ writing named plaintext audio. See [Apple Speech](architecture/apple-speech.md)
 and [Parakeet](architecture/parakeet.md). The desktop Live Mode toggle starts
 the same stream.
 
+### Meeting doc (RFC 0008)
+```bash
+minutes doc init --title "Pricing review" --agenda "Q1 pricing" --agenda "Hiring"
+minutes doc note "Ask Dana about churn first"   # your notes; agents can never write these
+minutes doc show                                # the read-only markdown view
+minutes doc show --format json --section outline   # with the section revision agents need
+minutes doc accept --section decisions --item d1   # promote an agent's draft decision
+minutes doc freeze                                 # capture stopped: agent sections lock
+```
+One meeting doc per capture session, with fixed sections: your `notes` and
+`agenda`, and agent-written `outline`, `advice`, `questions` and `decisions`.
+An agent writes with `minutes doc write --section outline --rev N --agent claude
+--cite transcript_final:line-12`, or updates an agenda item with `minutes doc
+agenda`. Every write needs a citation and the section revision it read, and the
+agent needs an explicit grant per section in `~/.minutes/agents.allow`, for
+example `claude: live_doc.outline, live_doc.advice`. A bare agent name grants
+nothing here. Your notes are mirrored to `current-notes.md`, so the post-meeting
+pipeline sees them as before. The doc lives in `~/.minutes/live-doc/`, and
+`meeting-doc.md` is a projection: edit it through `minutes doc`, because direct
+edits are overwritten.
+
 ### Dictation mode
 ```bash
 minutes dictate                                  # Speak → text appears as you talk

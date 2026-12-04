@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 mod dashboard;
 mod demo_data;
+mod doc_cli;
 #[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 mod program_resume;
 mod program_status;
@@ -1351,6 +1352,12 @@ enum Commands {
         /// Overrides the [recording] device setting in config.toml.
         #[arg(short = 'D', long)]
         device: Option<String>,
+    },
+
+    /// Work with the live meeting doc (notes, agenda, agent outline and advice)
+    Doc {
+        #[command(subcommand)]
+        action: Box<doc_cli::DocAction>,
     },
 
     /// Read or follow the live transcript (delta reads or live streaming)
@@ -2768,6 +2775,7 @@ fn main() -> Result<()> {
             }
             cmd_live(&config)
         }
+        Commands::Doc { action } => doc_cli::cmd_doc(*action),
         Commands::Transcript {
             since,
             status,

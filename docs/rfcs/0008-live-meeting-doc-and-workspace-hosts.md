@@ -1,8 +1,8 @@
 # RFC 0008: Live Meeting Doc and Workspace Host Adapters
 
-Status: draft for discussion
+Status: accepted for Phase 1–2 (open questions resolved 2026-12-03)
 
-Date: 2026-12-01
+Date: 2026-12-01 (updated 2026-12-03)
 
 Related: RFC 0003 (agent event bus), RFC 0004 (copilot stream and
 failure isolation), RFC 0006 (live assistance session), RFC 0007 (Voice Live),
@@ -331,15 +331,10 @@ rules), and signed dev app click tests for anything in the viewer.
   hosts, but consent and disclosure need their own design first.
 - Phone push notifications (Rex does not support them for third parties yet).
 
-## Open questions
+## Resolved decisions (2026-12-03)
 
-1. Where agent sections live after finalization: persisted next to the meeting
-   (labeled agent output), or discarded with only accepted items kept. RFC
-   0006 keeps raw live chat in memory only; a document the user saw may
-   deserve different treatment.
-2. Whether the section set is fixed or comes from meeting templates (RFC
-   0001), for example a sales call agenda versus a one-on-one.
-3. Whether `minutes doc watch` should also render the Decision Board, or the
-   board migrates into the generated-views store.
-4. Whether the in-app viewer shows agent sections inline or in a side column.
-5. Naming: "live doc", "meeting doc" or "room".
+1. **Post-meeting persistence:** Keep agent sections persisted next to the meeting, explicitly labeled as agent output. Only user-accepted items (decisions and action items) are promoted into the canonical meeting record.
+2. **Section set for v1:** Fixed set of six sections (`notes`, `agenda`, `outline`, `advice`, `questions`, `decisions`) rather than template-defined sections.
+3. **Decision Board relationship:** Keep the Voice Live Decision Board separate from the meeting doc store.
+4. **In-app viewer layout:** Render agent sections in a side column rather than inline inside the user's notes.
+5. **Naming:** Call it **"meeting doc"** (CLI subcommand `minutes doc`).

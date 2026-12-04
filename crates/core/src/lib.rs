@@ -182,6 +182,7 @@ pub mod live_sidekick;
 pub mod logging;
 pub mod macos_permissions;
 pub mod markdown;
+pub mod meeting_doc;
 /// Post-pass name correction (config-gated, off by default): the big lever of
 /// the name-accuracy epic (bead minutes-25x3.4).
 pub mod name_correction;

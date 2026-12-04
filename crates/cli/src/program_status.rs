@@ -81,7 +81,7 @@ pub fn format_report(state: State, progress: Option<u8>, msg: &str) -> String {
 /// Standard base64 with padding (RFC 4648 section 4), the encoding the
 /// protocol uses for free-text values. Kept local so the CLI package gains no
 /// dependency.
-fn base64_standard(bytes: &[u8]) -> String {
+pub(crate) fn base64_standard(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

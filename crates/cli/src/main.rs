@@ -17,7 +17,11 @@ use serde::{Deserialize, Serialize};
 
 mod dashboard;
 mod demo_data;
+mod doc_cli;
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
+mod program_resume;
 mod program_status;
+mod room;
 #[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 mod transcript_follow;
 mod voice;
@@ -1350,6 +1354,12 @@ enum Commands {
         device: Option<String>,
     },
 
+    /// Work with the live meeting doc (notes, agenda, agent outline and advice)
+    Doc {
+        #[command(subcommand)]
+        action: Box<doc_cli::DocAction>,
+    },
+
     /// Read or follow the live transcript (delta reads or live streaming)
     Transcript {
         /// Lines since line number N, or duration like "5m", "30s"
@@ -1372,6 +1382,9 @@ enum Commands {
         #[arg(long)]
         include_current: bool,
     },
+
+    /// Open a meeting room layout (live transcript + agent) in a workspace host such as Rex or herdr
+    Room(Box<RoomCliArgs>),
 
     /// Open the Meeting Intelligence Dashboard in your browser
     Dashboard {
@@ -2767,6 +2780,7 @@ fn main() -> Result<()> {
             }
             cmd_live(&config)
         }
+        Commands::Doc { action } => doc_cli::cmd_doc(*action),
         Commands::Transcript {
             since,
             status,
@@ -2779,6 +2793,20 @@ fn main() -> Result<()> {
             follow,
             format.as_deref(),
             include_current,
+        ),
+        Commands::Room(args) => room::cmd_room(
+            room::RoomArgs {
+                host: room::HostSelection::parse(&args.host)?,
+                rex_session: args.rex_session,
+                label: args.label,
+                agent: args.agent,
+                no_agent: args.no_agent,
+                cwd: args.cwd,
+                print_resume_rule: args.print_resume_rule,
+                dry_run: args.dry_run,
+                json: args.json,
+            },
+            &config,
         ),
         Commands::Dashboard { port, no_open } => dashboard::serve(&config, port, !no_open),
     };
@@ -10357,6 +10385,48 @@ mod tests {
                 );
             }
             _ => panic!("expected Transcript command"),
+        }
+    }
+
+    #[test]
+    fn room_cli_parsing_handles_defaults_and_flags() {
+        let cli = parse_cli(["minutes", "room"]).unwrap();
+        match cli.command {
+            Commands::Room(args) => {
+                assert_eq!(args.host, "auto");
+                assert_eq!(args.label, "meeting");
+                assert!(!args.no_agent);
+                assert!(!args.print_resume_rule);
+                assert!(!args.dry_run);
+            }
+            _ => panic!("expected Room command"),
+        }
+
+        let cli = parse_cli([
+            "minutes",
+            "room",
+            "--host",
+            "rex",
+            "--rex-session",
+            "session:abc",
+            "--label",
+            "standup",
+            "--agent",
+            "claude --model sonnet",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room(args) => {
+                assert_eq!(args.host, "rex");
+                assert_eq!(args.rex_session.as_deref(), Some("session:abc"));
+                assert_eq!(args.label, "standup");
+                assert_eq!(args.agent.as_deref(), Some("claude --model sonnet"));
+                assert!(args.dry_run);
+                assert!(args.json);
+            }
+            _ => panic!("expected Room command"),
         }
     }
 
@@ -20426,6 +20496,45 @@ fn read_current_speech_replay() -> std::result::Result<
     ))
 }
 
+#[derive(clap::Args)]
+struct RoomCliArgs {
+    /// Workspace host: auto, rex, or herdr
+    #[arg(long, default_value = "auto", value_parser = ["auto", "rex", "herdr"])]
+    host: String,
+
+    /// Target Rex session ID or label (defaults to $REX_SESSION, or creates a new session)
+    #[arg(long)]
+    rex_session: Option<String>,
+
+    /// Window/tab label for the room
+    #[arg(long, default_value = "meeting")]
+    label: String,
+
+    /// Agent command to launch beside the transcript pane (supports flags, e.g. "claude --model sonnet"; defaults to [assistant] agent in config.toml)
+    #[arg(long)]
+    agent: Option<String>,
+
+    /// Open only the live transcript view pane without an agent pane
+    #[arg(long)]
+    no_agent: bool,
+
+    /// Working directory for the agent pane (defaults to Minutes' managed room context directory)
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+
+    /// Print the optional Rex init.lua trust rule for OSC 7577 transcript-pane resume and exit
+    #[arg(long)]
+    print_resume_rule: bool,
+
+    /// Print the room layout commands without opening panes
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Output structured JSON
+    #[arg(long)]
+    json: bool,
+}
+
 #[cfg(feature = "whisper")]
 fn cmd_transcript(
     since: Option<&str>,
@@ -20453,7 +20562,25 @@ fn cmd_transcript(
         let _ = ctrlc::set_handler(move || {
             stop_clone.store(true, std::sync::atomic::Ordering::Relaxed);
         });
+        // OSC 7577 resume safety: terminal restarts deliver SIGHUP/SIGTERM and
+        // expect the process to die *without* emitting `clear=1` (otherwise the
+        // restart wipes the resume record it is trying to restore). Only user
+        // Ctrl-C (SIGINT) should exit cleanly and drop ResumeGuard. Restoring
+        // SIG_DFL here keeps that invariant even if `ctrlc/termination` is ever
+        // enabled in the workspace.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
         let options = transcript_follow::FollowOptions::for_cli(follow_format, initial);
+        let resume_argv: &[&str] = match follow_format {
+            transcript_follow::FollowFormat::Json => {
+                &["minutes", "transcript", "--follow", "--format", "json"]
+            }
+            transcript_follow::FollowFormat::Text => &["minutes", "transcript", "--follow"],
+        };
+        let _resume_guard = program_resume::ResumeGuard::register_view(resume_argv);
         let mut stdout = std::io::stdout().lock();
         let mut stderr = std::io::stderr().lock();
         return transcript_follow::follow_transcript(

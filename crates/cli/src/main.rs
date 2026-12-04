@@ -2164,7 +2164,11 @@ fn main() -> Result<()> {
                 eprintln!("[minutes] Starting with microphone muted (system audio only).");
             }
 
-            if call && source.len() < 2 {
+            if call && source.len() < 2 && call_uses_core_audio_tap(&config) {
+                eprintln!(
+                    "[minutes] Capturing this computer's audio with the Core Audio process tap (recording.capture_backend)."
+                );
+            } else if call && source.len() < 2 {
                 // --call with auto-detect: resolve loopback device
                 if let Some(loopback) = minutes_core::capture::detect_loopback_device() {
                     eprintln!(
@@ -3401,6 +3405,15 @@ fn normalize_source_override(source: Option<&str>) -> Option<String> {
     }
 }
 
+/// Whether call capture goes through the Core Audio process tap, which takes
+/// the system output directly instead of a loopback input device.
+fn call_uses_core_audio_tap(config: &Config) -> bool {
+    matches!(
+        minutes_core::system_audio_backend::configured_capture_backend(config),
+        Ok(minutes_core::system_audio_backend::CaptureBackendKind::CoreAudioTap)
+    )
+}
+
 fn resolve_recording_device_overrides(
     config: &mut Config,
     source: &[String],
@@ -3420,15 +3433,23 @@ fn resolve_recording_device_overrides(
     }
 
     if call {
-        if let Some(loopback) = minutes_core::capture::detect_loopback_device() {
-            let voice = source
-                .first()
-                .map(String::as_str)
-                .and_then(|value| normalize_source_override(Some(value)))
-                .or(device.clone());
+        let voice = source
+            .first()
+            .map(String::as_str)
+            .and_then(|value| normalize_source_override(Some(value)))
+            .or(device.clone());
+        // The Core Audio tap captures the default system output itself and
+        // refuses a named loopback device, so it must not be swapped for one
+        // that happens to be installed (MMAudio, BlackHole, a Teams driver).
+        let call_source = if call_uses_core_audio_tap(config) {
+            Some(minutes_core::system_audio_backend::CORE_AUDIO_TAP_CAPTURE_BACKEND.to_string())
+        } else {
+            minutes_core::capture::detect_loopback_device()
+        };
+        if let Some(call_source) = call_source {
             config.recording.sources = Some(minutes_core::config::SourcesConfig {
                 voice,
-                call: Some(loopback),
+                call: Some(call_source),
             });
             config.recording.device = None;
             return Ok(());
@@ -10721,6 +10742,16 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(blocked, "Grant Screen Recording permission.");
+    }
+
+    #[test]
+    fn call_capture_uses_the_tap_instead_of_an_installed_loopback_device() {
+        let mut config = Config::default();
+        config.recording.capture_backend = "core-audio-tap".into();
+        resolve_recording_device_overrides(&mut config, &[], None, true).unwrap();
+        let sources = config.recording.sources.expect("call sources set");
+        assert_eq!(sources.call.as_deref(), Some("core-audio-tap"));
+        assert!(config.recording.device.is_none());
     }
 
     #[test]

@@ -6186,6 +6186,13 @@ where
     Ok(result)
 }
 
+/// Whether a processed recording should be summarized: never when the noise
+/// gate replaced the transcript, never for a no-speech recording, and never
+/// when summarization is turned off.
+fn should_summarize(forced_no_speech: bool, status: Option<OutputStatus>, engine: &str) -> bool {
+    !forced_no_speech && status != Some(OutputStatus::NoSpeech) && engine != "none"
+}
+
 fn process_with_progress_and_sidecar<F>(
     audio_path: &Path,
     content_type: ContentType,
@@ -6489,9 +6496,16 @@ where
     // Skip summarization when the all-noise gate replaced the transcript body:
     // the LLM has nothing to summarize, and we'd just burn tokens / surface
     // a hallucinated summary on top of a hallucinated transcript.
-    let summary: Option<String> = if forced_no_speech_diagnosis.is_some() {
+    // Also skip when too few words cleared the filter (`status: NoSpeech` from
+    // `min_words`, including an empty transcript): an LLM handed nothing still
+    // writes a confident summary, with invented decisions and owners (#1453).
+    let summary: Option<String> = if !should_summarize(
+        forced_no_speech_diagnosis.is_some(),
+        status,
+        &config.summarization.engine,
+    ) {
         None
-    } else if config.summarization.engine != "none" {
+    } else {
         on_progress(PipelineStage::Summarizing);
         tracing::info!(step = "summarize", "generating summary");
 
@@ -6564,8 +6578,6 @@ where
             raw_summary = Some(s);
             formatted
         })
-    } else {
-        None
     };
     if summary.is_none() && config.summarization.engine != "none" {
         log_structured_llm_step(
@@ -9474,6 +9486,20 @@ pub fn run_post_record_hook(config: &Config, transcript_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_speech_recordings_are_never_summarized() {
+        // #1453: an empty transcript (too few words, not the noise gate) was
+        // still sent to the summarizer, which invented a meeting.
+        assert!(!should_summarize(
+            false,
+            Some(OutputStatus::NoSpeech),
+            "auto"
+        ));
+        assert!(!should_summarize(true, None, "auto"));
+        assert!(!should_summarize(false, None, "none"));
+        assert!(should_summarize(false, None, "auto"));
+    }
 
     #[test]
     fn summary_coverage_persists_and_marks_incomplete_work() {

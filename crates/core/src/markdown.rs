@@ -1605,6 +1605,9 @@ pub(crate) fn render_markdown(
 
     let mut content = format!("---\n{}---\n\n", yaml);
 
+    // A no-speech recording never carries a summary: there is nothing it could
+    // be grounded in, so any summary here would be invented (#1453).
+    let summary = summary.filter(|_| frontmatter.status != Some(OutputStatus::NoSpeech));
     if let Some(summary_text) = summary {
         content.push_str("## Summary\n\n");
         content.push_str(summary_text);
@@ -4224,6 +4227,27 @@ mod tests {
         assert_eq!(yaml_quote("with \"quotes\""), r#""with \"quotes\"""#);
         assert_eq!(yaml_quote("back\\slash"), r#""back\\slash""#);
         assert_eq!(yaml_quote("tab\there"), r#""tab\there""#);
+    }
+
+    #[test]
+    fn no_speech_output_never_carries_a_summary() {
+        let fm = Frontmatter {
+            status: Some(OutputStatus::NoSpeech),
+            ..test_frontmatter()
+        };
+        let invented = "**DECISIONS:** Set a specific date for the product launch.";
+        let content = render_markdown(&fm, "", Some(invented), None, None).unwrap();
+        assert!(!content.contains("## Summary"), "{content}");
+        assert!(!content.contains("product launch"), "{content}");
+        assert!(content.contains("No speech detected"));
+
+        let spoken = Frontmatter {
+            status: None,
+            ..test_frontmatter()
+        };
+        let content =
+            render_markdown(&spoken, "hello", Some("A real summary."), None, None).unwrap();
+        assert!(content.contains("## Summary") && content.contains("A real summary."));
     }
 
     #[test]

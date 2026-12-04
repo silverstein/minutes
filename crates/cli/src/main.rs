@@ -2780,7 +2780,7 @@ fn main() -> Result<()> {
             }
             cmd_live(&config)
         }
-        Commands::Doc { action } => doc_cli::cmd_doc(*action),
+        Commands::Doc { action } => doc_cli::cmd_doc(*action, &config),
         Commands::Transcript {
             since,
             status,
@@ -2801,6 +2801,8 @@ fn main() -> Result<()> {
                 label: args.label,
                 agent: args.agent,
                 no_agent: args.no_agent,
+                with_doc: args.doc,
+                doc_session: args.session,
                 cwd: args.cwd,
                 print_resume_rule: args.print_resume_rule,
                 dry_run: args.dry_run,
@@ -10396,6 +10398,8 @@ mod tests {
                 assert_eq!(args.host, "auto");
                 assert_eq!(args.label, "meeting");
                 assert!(!args.no_agent);
+                assert!(!args.doc);
+                assert!(args.session.is_none());
                 assert!(!args.print_resume_rule);
                 assert!(!args.dry_run);
             }
@@ -10413,6 +10417,9 @@ mod tests {
             "standup",
             "--agent",
             "claude --model sonnet",
+            "--doc",
+            "--session",
+            "capture-7",
             "--dry-run",
             "--json",
         ])
@@ -10423,10 +10430,35 @@ mod tests {
                 assert_eq!(args.rex_session.as_deref(), Some("session:abc"));
                 assert_eq!(args.label, "standup");
                 assert_eq!(args.agent.as_deref(), Some("claude --model sonnet"));
+                assert!(args.doc);
+                assert_eq!(args.session.as_deref(), Some("capture-7"));
                 assert!(args.dry_run);
                 assert!(args.json);
             }
             _ => panic!("expected Room command"),
+        }
+    }
+
+    #[test]
+    fn doc_watch_cli_parsing_handles_optional_session() {
+        let cli = parse_cli(["minutes", "doc", "watch"]).unwrap();
+        match cli.command {
+            Commands::Doc { action } => match *action {
+                doc_cli::DocAction::Watch { session } => assert!(session.is_none()),
+                other => panic!("expected DocAction::Watch, got {other:?}"),
+            },
+            _ => panic!("expected Doc command"),
+        }
+
+        let cli = parse_cli(["minutes", "doc", "watch", "--session", "s-99"]).unwrap();
+        match cli.command {
+            Commands::Doc { action } => match *action {
+                doc_cli::DocAction::Watch { session } => {
+                    assert_eq!(session.as_deref(), Some("s-99"))
+                }
+                other => panic!("expected DocAction::Watch, got {other:?}"),
+            },
+            _ => panic!("expected Doc command"),
         }
     }
 
@@ -20517,6 +20549,14 @@ struct RoomCliArgs {
     /// Open only the live transcript view pane without an agent pane
     #[arg(long)]
     no_agent: bool,
+
+    /// Also open a live meeting doc watch pane (`minutes doc watch`) in the room
+    #[arg(long)]
+    doc: bool,
+
+    /// Capture session ID to pass to `minutes doc watch` when `--doc` is enabled
+    #[arg(long)]
+    session: Option<String>,
 
     /// Working directory for the agent pane (defaults to Minutes' managed room context directory)
     #[arg(long)]

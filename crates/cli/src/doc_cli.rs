@@ -4,13 +4,20 @@
 //! The store enforces section ownership, `agents.allow` grants, optimistic
 //! revisions and citations; this module only parses arguments and prints.
 
+use crate::program_resume;
+use crate::program_status::{self, ProgramStatus};
+use crate::transcript_follow::should_use_color;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use minutes_core::meeting_doc::{
-    AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation, MeetingDocStore, SectionKind,
-    UserDecisionAction, WriteOutcome,
+    AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation, MeetingDoc, MeetingDocError,
+    MeetingDocStore, SectionKind, UserDecisionAction, WriteOutcome,
 };
-use std::io::Read;
+use minutes_core::Config;
+use std::io::{self, IsTerminal, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 /// Subcommands of `minutes doc`.
 #[derive(Subcommand, Debug)]
@@ -130,15 +137,21 @@ pub enum DocAction {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Watch live meeting doc updates until Ctrl-C (for interactive terminal viewing; agents should use `minutes doc show`)
+    Watch {
+        /// Require the doc to belong to this capture session
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 /// Run a `minutes doc` subcommand against the default store.
-pub fn cmd_doc(action: DocAction) -> Result<()> {
-    run(
-        action,
-        &MeetingDocStore::default_store(),
-        &mut std::io::stdout(),
-    )
+pub fn cmd_doc(action: DocAction, config: &Config) -> Result<()> {
+    let store = MeetingDocStore::default_store();
+    if let DocAction::Watch { session } = action {
+        return cmd_doc_watch(session.as_deref(), &store, config);
+    }
+    run(action, &store, &mut std::io::stdout())
 }
 
 fn parse_citations(specs: &[String]) -> Result<Vec<Citation>> {
@@ -288,8 +301,436 @@ fn run(action: DocAction, store: &MeetingDocStore, out: &mut impl std::io::Write
             let outcome = store.freeze(session.as_deref())?;
             report(&outcome, "Agent sections frozen", out)?;
         }
+        DocAction::Watch { .. } => {
+            bail!("`minutes doc watch` runs as an interactive renderer via cmd_doc");
+        }
     }
     Ok(())
+}
+
+/// Display options for [`watch_doc`] and [`DocWatchState`].
+#[derive(Debug, Clone, Copy)]
+pub struct WatchOptions {
+    pub poll_interval: Duration,
+    pub is_tty: bool,
+    pub use_color: bool,
+}
+
+impl WatchOptions {
+    /// Build options for interactive CLI execution.
+    pub fn for_cli() -> Self {
+        let is_tty = io::stdout().is_terminal();
+        let use_color = should_use_color(
+            is_tty && io::stderr().is_terminal(),
+            std::env::var_os("NO_COLOR").is_some(),
+            std::env::var("TERM").ok().as_deref(),
+        );
+        Self {
+            poll_interval: Duration::from_millis(250),
+            is_tty,
+            use_color,
+        }
+    }
+}
+
+/// Whether a Unicode scalar is a directional control character that can
+/// visually reorder text in a terminal (trojan-source / bidi spoofing).
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip terminal escape/control and Unicode bidi-override characters from
+/// multiline markdown before displaying in a terminal pane, preserving normal
+/// line breaks so untrusted agent text cannot control or spoof the pane.
+pub fn sanitize_terminal_multiline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\r' => {}
+            '\t' => out.push_str("  "),
+            c if c.is_control() || is_bidi_control(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build a compact text agenda progress strip when the doc has agenda items.
+pub fn format_agenda_progress(doc: &MeetingDoc) -> Option<String> {
+    let total = doc.agenda.items.len();
+    if total == 0 {
+        return None;
+    }
+    let covered = doc
+        .agenda
+        .items
+        .iter()
+        .filter(|i| i.status == AgendaStatus::Covered)
+        .count();
+    let skipped = doc
+        .agenda
+        .items
+        .iter()
+        .filter(|i| i.status == AgendaStatus::Skipped)
+        .count();
+    const BAR_WIDTH: usize = 12;
+    let filled = (covered * BAR_WIDTH) / total;
+    let empty = BAR_WIDTH.saturating_sub(filled);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
+    if skipped > 0 {
+        Some(format!(
+            "Agenda: {covered}/{total} covered ({skipped} skipped) [{bar}]"
+        ))
+    } else {
+        Some(format!("Agenda: {covered}/{total} covered [{bar}]"))
+    }
+}
+
+/// Render one sanitized terminal frame for a [`MeetingDoc`].
+pub fn render_watch_frame(doc: &MeetingDoc, options: WatchOptions, frame_index: usize) -> String {
+    let sanitized = sanitize_terminal_multiline(&doc.render_markdown());
+    let progress = format_agenda_progress(doc);
+    let mut out = String::with_capacity(sanitized.len() + 192);
+
+    if options.is_tty {
+        // Clear viewport and home cursor for a clean repaint on TTYs.
+        out.push_str("\x1b[2J\x1b[H");
+    } else if frame_index > 0 {
+        out.push_str("\n---\n");
+    }
+
+    let mut inserted_progress = false;
+    for line in sanitized.lines() {
+        if options.use_color {
+            if line.starts_with("# ") {
+                out.push_str("\x1b[1;36m");
+                out.push_str(line);
+                out.push_str("\x1b[0m\n");
+            } else if line.starts_with("## ") {
+                out.push_str("\x1b[1;33m");
+                out.push_str(line);
+                out.push_str("\x1b[0m\n");
+            } else if line.starts_with("> ") {
+                out.push_str("\x1b[2m");
+                out.push_str(line);
+                out.push_str("\x1b[0m\n");
+            } else if line.starts_with("- [x] ") || line.contains("**[accepted by user]**") {
+                out.push_str("\x1b[32m");
+                out.push_str(line);
+                out.push_str("\x1b[0m\n");
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+
+        if !inserted_progress && line.starts_with("> ") {
+            if let Some(ref strip) = progress {
+                if options.use_color {
+                    out.push_str("\x1b[36m");
+                    out.push_str(strip);
+                    out.push_str("\x1b[0m\n");
+                } else {
+                    out.push_str(strip);
+                    out.push('\n');
+                }
+            }
+            inserted_progress = true;
+        }
+    }
+
+    if options.is_tty {
+        let state = if doc.frozen { "frozen" } else { "live" };
+        let footer = format!(
+            "\nWatching meeting doc · rev {} · {} · Ctrl-C to exit\n",
+            doc.revision, state
+        );
+        if options.use_color {
+            out.push_str("\x1b[2m");
+            out.push_str(&footer);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(&footer);
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileMetaStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocSnapshotId {
+    session_id: String,
+    revision: u64,
+    frozen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    None,
+    WaitingForDoc,
+    SessionMismatch,
+    ReadError,
+}
+
+/// Outcome of one [`DocWatchState::step`] poll tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchStep {
+    /// Keep watching; `frozen` reports the current doc freeze state if rendered.
+    Continue { frozen: Option<bool> },
+    /// Stop cleanly (for example stdout pipe closed).
+    Stop,
+}
+
+/// Stateful, metadata-gated watcher for a [`MeetingDocStore`].
+///
+/// Only checks `meeting-doc.json` file metadata on each tick; never reads the
+/// file unless its size or mtime changed, and never polls the live transcript.
+pub struct DocWatchState {
+    options: WatchOptions,
+    last_meta: Option<FileMetaStamp>,
+    last_snapshot: Option<DocSnapshotId>,
+    last_notice: NoticeKind,
+    rendered_frames: usize,
+}
+
+impl DocWatchState {
+    pub fn new(options: WatchOptions) -> Self {
+        Self {
+            options,
+            last_meta: None,
+            last_snapshot: None,
+            last_notice: NoticeKind::None,
+            rendered_frames: 0,
+        }
+    }
+
+    /// Poll the store once, rendering a new frame only when the doc changes.
+    pub fn step(
+        &mut self,
+        store: &MeetingDocStore,
+        session: Option<&str>,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> Result<WatchStep> {
+        let store_path = store.store_path();
+        let meta = match std::fs::metadata(&store_path) {
+            Ok(m) => FileMetaStamp {
+                modified: m.modified().ok(),
+                len: m.len(),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.last_meta = None;
+                self.last_snapshot = None;
+                if self.last_notice != NoticeKind::WaitingForDoc {
+                    let _ = write_notice(
+                        err,
+                        self.options.use_color,
+                        "[minutes] Waiting for active meeting doc... (run `minutes doc init` · Ctrl-C to exit)",
+                    );
+                    self.last_notice = NoticeKind::WaitingForDoc;
+                }
+                return Ok(WatchStep::Continue { frozen: None });
+            }
+            Err(_) => {
+                if self.last_notice != NoticeKind::ReadError {
+                    let _ = write_notice(
+                        err,
+                        self.options.use_color,
+                        "[minutes] Unable to inspect meeting doc store; retrying...",
+                    );
+                    self.last_notice = NoticeKind::ReadError;
+                }
+                return Ok(WatchStep::Continue { frozen: None });
+            }
+        };
+
+        if self.last_meta.as_ref() == Some(&meta)
+            && (self.last_snapshot.is_some() || self.last_notice == NoticeKind::SessionMismatch)
+        {
+            return Ok(WatchStep::Continue {
+                frozen: self.last_snapshot.as_ref().map(|s| s.frozen),
+            });
+        }
+
+        match store.load(session) {
+            Ok(doc) => {
+                self.last_meta = Some(meta);
+                self.last_notice = NoticeKind::None;
+                let snapshot = DocSnapshotId {
+                    session_id: doc.session_id.clone(),
+                    revision: doc.revision,
+                    frozen: doc.frozen,
+                };
+                if self.last_snapshot.as_ref() == Some(&snapshot) {
+                    return Ok(WatchStep::Continue {
+                        frozen: Some(doc.frozen),
+                    });
+                }
+
+                let frame = render_watch_frame(&doc, self.options, self.rendered_frames);
+                if let Err(e) = out.write_all(frame.as_bytes()).and_then(|()| out.flush()) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(WatchStep::Stop);
+                    }
+                    return Err(e.into());
+                }
+                self.rendered_frames += 1;
+                self.last_snapshot = Some(snapshot);
+                Ok(WatchStep::Continue {
+                    frozen: Some(doc.frozen),
+                })
+            }
+            Err(MeetingDocError::NotFound) => {
+                self.last_meta = None;
+                self.last_snapshot = None;
+                if self.last_notice != NoticeKind::WaitingForDoc {
+                    let _ = write_notice(
+                        err,
+                        self.options.use_color,
+                        "[minutes] Waiting for active meeting doc... (run `minutes doc init` · Ctrl-C to exit)",
+                    );
+                    self.last_notice = NoticeKind::WaitingForDoc;
+                }
+                Ok(WatchStep::Continue { frozen: None })
+            }
+            Err(MeetingDocError::SessionMismatch { .. }) => {
+                self.last_meta = Some(meta);
+                self.last_snapshot = None;
+                if self.last_notice != NoticeKind::SessionMismatch {
+                    let _ = write_notice(
+                        err,
+                        self.options.use_color,
+                        "[minutes] Active meeting doc belongs to a different session; waiting...",
+                    );
+                    self.last_notice = NoticeKind::SessionMismatch;
+                }
+                Ok(WatchStep::Continue { frozen: None })
+            }
+            Err(_) => {
+                // Transient parse/IO errors can occur if another tool is racing;
+                // do not cache `last_meta` so the next tick retries cleanly.
+                if self.last_notice != NoticeKind::ReadError {
+                    let _ = write_notice(
+                        err,
+                        self.options.use_color,
+                        "[minutes] Meeting doc is temporarily unreadable; retrying...",
+                    );
+                    self.last_notice = NoticeKind::ReadError;
+                }
+                Ok(WatchStep::Continue { frozen: None })
+            }
+        }
+    }
+}
+
+fn write_notice(err: &mut impl Write, use_color: bool, message: &str) -> io::Result<()> {
+    if use_color {
+        writeln!(err, "\x1b[2m{message}\x1b[0m")?;
+    } else {
+        writeln!(err, "{message}")?;
+    }
+    err.flush()
+}
+
+/// Watch a [`MeetingDocStore`] until `stop` becomes true or stdout closes.
+pub fn watch_doc(
+    store: &MeetingDocStore,
+    session: Option<&str>,
+    options: WatchOptions,
+    stop: &AtomicBool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    mut on_freeze_change: impl FnMut(bool),
+) -> Result<()> {
+    let mut state = DocWatchState::new(options);
+    let mut last_reported_frozen: Option<bool> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        match state.step(store, session, out, err)? {
+            WatchStep::Stop => break,
+            WatchStep::Continue { frozen } => {
+                if let Some(is_frozen) = frozen {
+                    if last_reported_frozen != Some(is_frozen) {
+                        on_freeze_change(is_frozen);
+                        last_reported_frozen = Some(is_frozen);
+                    }
+                }
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut remaining = options.poll_interval;
+        let slice = Duration::from_millis(50);
+        while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+            let nap = remaining.min(slice);
+            std::thread::sleep(nap);
+            remaining = remaining.saturating_sub(nap);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doc_watch(session: Option<&str>, store: &MeetingDocStore, config: &Config) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let _ = ctrlc::set_handler(move || {
+        stop_clone.store(true, Ordering::Relaxed);
+    });
+    // OSC 7577 resume safety: terminal restarts deliver SIGHUP/SIGTERM and
+    // expect the process to die *without* emitting `clear=1`. Only user Ctrl-C
+    // (SIGINT) exits cleanly and drops ResumeGuard.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+    }
+
+    let mut resume_argv: Vec<&str> = vec!["minutes", "doc", "watch"];
+    if let Some(s) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        resume_argv.push("--session");
+        resume_argv.push(s);
+    }
+    let _resume_guard = program_resume::ResumeGuard::register_view(&resume_argv);
+
+    let status = ProgramStatus::from_config(config);
+    status.report(program_status::State::Working, None, "Watching meeting doc");
+
+    let options = WatchOptions::for_cli();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    watch_doc(
+        store,
+        session,
+        options,
+        &stop,
+        &mut stdout,
+        &mut stderr,
+        |is_frozen| {
+            if is_frozen {
+                status.report(program_status::State::Done, None, "Meeting doc frozen");
+            } else {
+                status.report(program_status::State::Working, None, "Watching meeting doc");
+            }
+        },
+    )
 }
 
 fn decide(
@@ -448,5 +889,202 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("--format json"));
+    }
+
+    #[test]
+    fn sanitize_terminal_multiline_strips_ansi_and_bidi_controls_preserving_newlines() {
+        let raw = "# Safe\r\n\x1b[31mred\x07\n\tindented\u{202E}spoof\u{2066}text\u{200F}\n";
+        let clean = sanitize_terminal_multiline(raw);
+        assert_eq!(clean, "# Safe\n[31mred\n  indentedspooftext\n");
+    }
+
+    #[test]
+    fn agenda_progress_formats_covered_and_skipped_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let doc = store
+            .init(
+                "s-1",
+                Some("Review".into()),
+                &["A".into(), "B".into(), "C".into(), "D".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            format_agenda_progress(&doc).as_deref(),
+            Some("Agenda: 0/4 covered [░░░░░░░░░░░░]")
+        );
+
+        std::fs::write(dir.path().join("agents.allow"), "claude: live_doc.agenda\n").unwrap();
+        let out1 = store
+            .apply_agent_agenda_status(AgentAgendaUpdate {
+                session_id: None,
+                item_id: "a1".into(),
+                status: AgendaStatus::Covered,
+                expected_rev: 1,
+                agent_id: "claude".into(),
+                citations: vec![Citation::parse_spec("transcript_final:line-1").unwrap()],
+            })
+            .unwrap();
+        let out2 = store
+            .apply_agent_agenda_status(AgentAgendaUpdate {
+                session_id: None,
+                item_id: "a2".into(),
+                status: AgendaStatus::Skipped,
+                expected_rev: out1.doc.agenda.rev,
+                agent_id: "claude".into(),
+                citations: vec![Citation::parse_spec("transcript_final:line-2").unwrap()],
+            })
+            .unwrap();
+        assert_eq!(
+            format_agenda_progress(&out2.doc).as_deref(),
+            Some("Agenda: 1/4 covered (1 skipped) [███░░░░░░░░░]")
+        );
+    }
+
+    #[test]
+    fn watch_state_waits_renders_deduplicates_updates_and_handles_freeze() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let opts = WatchOptions {
+            poll_interval: Duration::from_millis(10),
+            is_tty: false,
+            use_color: false,
+        };
+        let mut state = DocWatchState::new(opts);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // Waiting notice emitted once while no doc exists.
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Continue { frozen: None }
+        );
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Continue { frozen: None }
+        );
+        let err_str = String::from_utf8(err.clone()).unwrap();
+        assert_eq!(err_str.matches("Waiting for active meeting doc").count(), 1);
+        assert!(out.is_empty());
+
+        // Doc initialized -> first frame rendered.
+        store
+            .init("s-1", Some("Weekly Sync".into()), &["Roadmap".into()])
+            .unwrap();
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Continue {
+                frozen: Some(false)
+            }
+        );
+        let first_len = out.len();
+        let first_out = String::from_utf8(out.clone()).unwrap();
+        assert!(first_out.contains("# Weekly Sync"));
+        assert!(first_out.contains("Agenda: 0/1 covered"));
+
+        // No change -> no redundant write.
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Continue {
+                frozen: Some(false)
+            }
+        );
+        assert_eq!(out.len(), first_len);
+
+        // Agent write with hostile escape/bidi bytes -> rendered sanitized with frame separator.
+        std::fs::write(
+            dir.path().join("agents.allow"),
+            "claude: live_doc.outline\n",
+        )
+        .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("s-1".into()),
+                section: SectionKind::Outline,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "Point \x1b[31m\u{202E}one".into(),
+                citations: vec![Citation::parse_spec("transcript_final:line-4").unwrap()],
+                ttl_secs: None,
+            })
+            .unwrap();
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Continue {
+                frozen: Some(false)
+            }
+        );
+        let after_write = String::from_utf8(out.clone()).unwrap();
+        assert!(after_write.contains("\n---\n"));
+        assert!(!after_write.contains('\x1b'));
+        assert!(!after_write.contains('\u{202E}'));
+        assert!(after_write.contains("Point [31mone"));
+
+        // Freeze -> emits frozen frame and reports frozen = true.
+        store.freeze(None).unwrap();
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Continue { frozen: Some(true) }
+        );
+        let after_freeze = String::from_utf8(out).unwrap();
+        assert!(after_freeze.contains("`frozen`"));
+    }
+
+    #[test]
+    fn watch_state_session_mismatch_waits_without_leaking_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.init("secret-session-42", None, &[]).unwrap();
+
+        let opts = WatchOptions {
+            poll_interval: Duration::from_millis(10),
+            is_tty: false,
+            use_color: false,
+        };
+        let mut state = DocWatchState::new(opts);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        assert_eq!(
+            state
+                .step(&store, Some("other-session"), &mut out, &mut err)
+                .unwrap(),
+            WatchStep::Continue { frozen: None }
+        );
+        assert!(out.is_empty());
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(err_str.contains("belongs to a different session"));
+        assert!(!err_str.contains("secret-session-42"));
+        assert!(!err_str.contains("other-session"));
+    }
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn watch_state_exits_cleanly_on_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.init("s-1", None, &[]).unwrap();
+
+        let opts = WatchOptions {
+            poll_interval: Duration::from_millis(10),
+            is_tty: false,
+            use_color: false,
+        };
+        let mut state = DocWatchState::new(opts);
+        let mut out = BrokenPipeWriter;
+        let mut err = Vec::new();
+        assert_eq!(
+            state.step(&store, None, &mut out, &mut err).unwrap(),
+            WatchStep::Stop
+        );
     }
 }

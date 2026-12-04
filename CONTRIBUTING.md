@@ -91,7 +91,7 @@ doesn't (live recording — no audio hardware in the container).
 # Rust — fast (no whisper model needed)
 cargo test -p minutes-core --no-default-features
 
-# Rust — full (requires: minutes setup --model tiny)
+# Rust — full (requires: minutes setup --model tiny --download-only)
 cargo test
 
 # TypeScript SDK

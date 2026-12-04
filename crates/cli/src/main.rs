@@ -2597,7 +2597,20 @@ fn main() -> Result<()> {
             } else {
                 let plan = setup_plan(model.as_deref(), &config);
                 eprintln!("Setup selection: {}", plan.reason);
-                let select_model = model.is_some() && !download_only;
+                // Choosing the speech model is the user's decision. A CLI run
+                // by an assistant surface (every Minutes MCP server marks its
+                // child processes with MINUTES_CLI_RESTRICTED_POLICY=deny) only
+                // downloads. Old Claude Desktop extensions misread the current
+                // `health --json` and ran `setup --model tiny` on every launch,
+                // silently resetting the user's model to tiny.
+                let assistant_surface = !assistant_policy_allows_restricted_content();
+                let select_model =
+                    setup_selects_model(model.is_some(), download_only, assistant_surface);
+                if model.is_some() && !download_only && assistant_surface {
+                    eprintln!(
+                        "Run by an assistant, so this only downloads the model. Your saved model selection is unchanged."
+                    );
+                }
                 if select_model {
                     eprintln!(
                         "This will set transcription.model = \"{}\". Use --download-only to install it without changing your selection.",
@@ -4997,6 +5010,13 @@ fn record_sensitivity_override(surface: &str, _query: Option<&str>) {
             error
         );
     }
+}
+
+/// Whether `minutes setup --model` should save the model as the user's
+/// selection: only for an explicit model, without `--download-only`, and never
+/// when an assistant surface ran the CLI.
+fn setup_selects_model(model_given: bool, download_only: bool, assistant_surface: bool) -> bool {
+    model_given && !download_only && !assistant_surface
 }
 
 fn restricted_content_policy_allows_override(value: Option<&str>) -> bool {
@@ -10339,6 +10359,15 @@ mod tests {
             size <= 1024,
             "Commands grew to {size} bytes — box the large variant payloads instead of letting the clap enum grow (see #884)"
         );
+    }
+
+    #[test]
+    fn only_a_person_can_change_the_saved_speech_model() {
+        assert!(setup_selects_model(true, false, false));
+        // Old Claude Desktop extensions ran `setup --model tiny` as an assistant.
+        assert!(!setup_selects_model(true, false, true));
+        assert!(!setup_selects_model(true, true, false));
+        assert!(!setup_selects_model(false, false, false));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 cd ~/Sites/minutes
 cargo build                          # Build Rust workspace
 cargo test -p minutes-core --no-default-features  # Fast tests (no whisper model)
-cargo run --bin minutes -- setup --model tiny      # Download whisper model
+cargo run --bin minutes -- setup --model tiny --download-only  # Test model; never changes the user's saved model
 cargo run --bin minutes -- setup --diarization     # Download speaker diarization models (~34MB)
 cargo run --bin minutes -- record    # Start recording
 cargo run --bin minutes -- stop      # Stop and process

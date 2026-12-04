@@ -723,9 +723,6 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
             result.label,
             result.host.as_str()
         );
-        if let Some(session_id) = result.session_id.as_deref() {
-            eprintln!("  Session:   {session_id}");
-        }
         eprintln!("  Workspace: {}", result.workspace_dir);
         eprintln!("  Capture:   start recording in Minutes.app or run `minutes live` / `minutes record` in another pane.");
         if result.host == WorkspaceHost::Rex {

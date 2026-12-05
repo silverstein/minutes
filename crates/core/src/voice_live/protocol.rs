@@ -1215,7 +1215,15 @@ mod tests {
                 "MEDIUM"
             );
         }
+        // Inherited default ("minimal") maps to MEDIUM for 3.8 extended thinking;
+        // truly invalid values still fail validation.
         setup.thinking_level = "minimal".into();
+        assert_eq!(setup.profile().unwrap(), LiveProfile::AsyncReasoning);
+        assert_eq!(
+            setup.to_json()["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MEDIUM"
+        );
+        setup.thinking_level = "invalid".into();
         assert!(setup.profile().is_err());
     }
 

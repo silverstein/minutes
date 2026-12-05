@@ -49,7 +49,7 @@ jobs:
             # The loader adds about 0.1 MiB to the CLI. The isolated runtime is
             # packaged in the sherpa archive below so it does not conflict with
             # diarization's newer ONNX Runtime.
-            features: parakeet,metal,engine-sherpa
+            features: parakeet,metal,engine-sherpa,voice-live
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             binary: minutes.exe

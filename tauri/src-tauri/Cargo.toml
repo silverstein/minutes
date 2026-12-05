@@ -11,7 +11,7 @@ pocketstation-capture = ["minutes-core/pocketstation-capture"]
 vad-ort = ["minutes-core/vad-ort"]
 # Voice Live: the spoken assistant (RFC 0007). Off by default because it pulls
 # native audio and websocket dependencies into a signed, notarized bundle.
-# Build with MINUTES_BUILD_FEATURES=parakeet,metal,voice-live to dogfood it.
+# Opt-in Voice Live (experimental preview enabled on macOS release builds).
 voice-live = ["minutes-core/voice-live"]
 coreml = ["minutes-core/coreml"]
 cuda = ["minutes-core/cuda"]

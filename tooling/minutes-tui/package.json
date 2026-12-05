@@ -6,6 +6,9 @@
   "description": "Labs terminal cockpit for Minutes powered by vercel-labs/tui",
   "scripts": {
     "start": "node --experimental-strip-types src/cockpit.ts",
+    "demo": "node --experimental-strip-types src/cockpit.ts --demo",
+    "demo:stream": "node --experimental-strip-types src/cockpit.ts --demo-stream",
+    "video": "node --experimental-strip-types scripts/render-demo-video.mjs",
     "test": "node --test --experimental-strip-types src/cockpit.test.ts",
     "build": "scriptc build src/cockpit.ts -o dist/minutes-tui"
   },

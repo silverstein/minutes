@@ -81,6 +81,14 @@ export interface MeetingSummary {
   snippet?: string;
 }
 
+export interface ActionCommitment {
+  id: string;
+  owner: string;
+  status: "open" | "done" | "at_risk";
+  text: string;
+  source: string;
+}
+
 export interface PendingProposal {
   section: "decisions" | "questions";
   item: ProposedItem;
@@ -91,6 +99,13 @@ export interface ActionResult {
   message: string;
 }
 
+export interface SpeakerShare {
+  speaker: string;
+  turns: number;
+  words: number;
+  ratio: number;
+}
+
 export interface MinutesDataSource {
   readonly mode: "live" | "demo";
   loadStatus(): CaptureStatus;
@@ -98,6 +113,7 @@ export interface MinutesDataSource {
   readMeetingMarkdown(path: string): string;
   loadLiveDoc(): MeetingDoc | null;
   loadTranscriptTail(maxLines?: number): TranscriptLine[];
+  loadCommitments(): ActionCommitment[];
   addDocNote(text: string): ActionResult;
   addDocAgenda(text: string): ActionResult;
   decideDocProposal(
@@ -105,6 +121,9 @@ export interface MinutesDataSource {
     itemId: string,
     action: "accept" | "dismiss",
   ): ActionResult;
+  /** Optional live-demo beat stepper (used by `--demo-stream` & Space/Beat trigger). */
+  advanceDemoBeat?: () => string | null;
+  hasMoreDemoBeats?: () => boolean;
 }
 
 const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
@@ -128,7 +147,6 @@ export function extractJsonPayload<T>(raw: string): T | null {
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    // Some CLI subcommands may emit leading status lines before the JSON block.
     const arrIdx = trimmed.indexOf("[");
     const objIdx = trimmed.indexOf("{");
     const start =
@@ -187,6 +205,28 @@ export function pendingProposals(doc: MeetingDoc | null): PendingProposal[] {
   return out;
 }
 
+export function speakerStats(lines: readonly TranscriptLine[]): SpeakerShare[] {
+  const counts = new Map<string, { turns: number; words: number }>();
+  let totalWords = 0;
+  for (const line of lines) {
+    const name = sanitizeLine(line.speaker || "Speaker") || "Speaker";
+    const words = line.text.trim().split(/\s+/).filter(Boolean).length;
+    const prev = counts.get(name) ?? { turns: 0, words: 0 };
+    prev.turns += 1;
+    prev.words += words;
+    counts.set(name, prev);
+    totalWords += words;
+  }
+  return [...counts.entries()]
+    .map(([speaker, stat]) => ({
+      speaker,
+      turns: stat.turns,
+      words: stat.words,
+      ratio: totalWords > 0 ? stat.words / totalWords : 0,
+    }))
+    .sort((a, b) => b.words - a.words);
+}
+
 export function formatShortDate(iso: string): string {
   if (!iso) {
     return "---- -- --";
@@ -201,6 +241,21 @@ export function renderMeetingDocMarkdown(doc: MeetingDoc): string {
   const statusTag = doc.frozen ? "FROZEN" : `REV ${doc.revision}`;
   sections.push(`# ${title}`);
   sections.push(`> Session \`${sanitizeLine(doc.session_id)}\` · **${statusTag}**`);
+
+  // Live Advice surfaced near the top when active so contradiction alerts stand out!
+  const activeAdvice = (doc.advice?.cards ?? []).filter((card) => {
+    if (!card.expires_at) return true;
+    const exp = Date.parse(card.expires_at);
+    return Number.isNaN(exp) || exp > Date.now();
+  });
+  if (activeAdvice.length) {
+    sections.push("## Live Copilot Alerts");
+    for (const card of activeAdvice) {
+      sections.push(
+        `> **${sanitizeLine(card.author_agent)}:** ${sanitizeLine(card.text)}`,
+      );
+    }
+  }
 
   // Agenda
   if (doc.agenda?.items?.length) {
@@ -222,21 +277,6 @@ export function renderMeetingDocMarkdown(doc: MeetingDoc): string {
   if (doc.outline?.body?.trim()) {
     sections.push("## Live Outline");
     sections.push(sanitizeTerminalText(doc.outline.body.trim()));
-  }
-
-  // Advice Cards
-  const activeAdvice = (doc.advice?.cards ?? []).filter((card) => {
-    if (!card.expires_at) return true;
-    const exp = Date.parse(card.expires_at);
-    return Number.isNaN(exp) || exp > Date.now();
-  });
-  if (activeAdvice.length) {
-    sections.push("## Live Advice");
-    for (const card of activeAdvice) {
-      sections.push(
-        `- **${sanitizeLine(card.author_agent)}:** ${sanitizeLine(card.text)}`,
-      );
-    }
   }
 
   // Decisions
@@ -381,7 +421,6 @@ export class CliMinutesDataSource implements MinutesDataSource {
         return "_Meeting file not found on disk._";
       }
       const raw = readFileSync(path, "utf8");
-      // Cap at 64 KiB for instant rendering even on multi-hour transcripts.
       const bounded =
         raw.length > 65536
           ? `${raw.slice(0, 65536)}\n\n---\n_Preview truncated at 64 KiB._`
@@ -394,7 +433,6 @@ export class CliMinutesDataSource implements MinutesDataSource {
   }
 
   loadLiveDoc(): MeetingDoc | null {
-    // Fast path: read the canonical JSON store directly if present.
     try {
       if (existsSync(this.docPath)) {
         const raw = readFileSync(this.docPath, "utf8");
@@ -414,7 +452,7 @@ export class CliMinutesDataSource implements MinutesDataSource {
     return extractJsonPayload<MeetingDoc>(res.stdout);
   }
 
-  loadTranscriptTail(maxLines = 40): TranscriptLine[] {
+  loadTranscriptTail(maxLines = 50): TranscriptLine[] {
     const res = this.runCli(
       ["transcript", "--since", "60m", "--format", "json"],
       2000,
@@ -461,6 +499,24 @@ export class CliMinutesDataSource implements MinutesDataSource {
     return parsed.slice(-maxLines);
   }
 
+  loadCommitments(): ActionCommitment[] {
+    const res = this.runCli(["actions", "--format", "json"], 2000);
+    if (!res.ok) {
+      return [];
+    }
+    const items = extractJsonPayload<Array<Record<string, unknown>>>(res.stdout);
+    if (!Array.isArray(items)) {
+      return [];
+    }
+    return items.slice(0, 20).map((item, idx) => ({
+      id: String(item.id ?? `act-${idx + 1}`),
+      owner: sanitizeLine(String(item.assignee ?? item.owner ?? "Unassigned")),
+      status: item.status === "done" ? "done" : "open",
+      text: sanitizeLine(String(item.task ?? item.text ?? "")),
+      source: sanitizeLine(String(item.meeting_title ?? item.source ?? "Meeting")),
+    }));
+  }
+
   addDocNote(text: string): ActionResult {
     const cleaned = sanitizeLine(text);
     if (!cleaned) {
@@ -501,140 +557,298 @@ export class CliMinutesDataSource implements MinutesDataSource {
   }
 }
 
-/** Deterministic in-memory demo source for `--demo` mode and headless tests. */
-export function createDemoDataSource(): MinutesDataSource {
+export interface DemoOptions {
+  /** Start early in the meeting and stream beats on demand via `advanceDemoBeat()`. */
+  streamMode?: boolean;
+}
+
+/** Deterministic in-memory demo source for `--demo`, `--demo-stream`, video capture, and tests. */
+export function createDemoDataSource(options: DemoOptions = {}): MinutesDataSource {
   let noteCounter = 3;
   let agendaCounter = 6;
+  let durationSecs = options.streamMode ? 482 : 1032;
+  let beatIndex = 0;
 
   const doc: MeetingDoc = {
     schema_version: 1,
-    session_id: "live-2026-12-04-cockpit-sync",
-    title: "Minutes v0.36 Architecture & Terminal Cockpit Sync",
-    revision: 7,
+    session_id: "live-2026-12-04-pre-board-sync",
+    title: "Monday Pre-Board Sync · Security & v0.36 Launch",
+    revision: options.streamMode ? 4 : 7,
     frozen: false,
-    created_at: "2026-12-04T18:30:00Z",
-    updated_at: "2026-12-04T18:47:12Z",
+    created_at: "2026-12-04T15:45:00Z",
+    updated_at: "2026-12-04T16:02:12Z",
     notes: {
       rev: 2,
       entries: [
         {
           id: "n1",
-          created_at: "2026-12-04T18:34:10Z",
+          created_at: "2026-12-04T15:49:10Z",
           elapsed: "04:10",
-          text: "Keep capture failure-isolated: terminal cockpit reads CLI/JSON only.",
+          text: "Capture ring buffer stays failure-isolated from copilots & TUI.",
         },
         {
           id: "n2",
-          created_at: "2026-12-04T18:41:22Z",
+          created_at: "2026-12-04T15:56:22Z",
           elapsed: "11:22",
-          text: "Try vercel-labs/tui in tooling/minutes-tui/ as a Labs prototype first.",
+          text: "Double-check Nov 26 security policy before board deck goes out.",
         },
       ],
     },
     agenda: {
       rev: 4,
       items: [
-        { id: "a1", text: "Ship v0.35.2 desktop + CLI patch release", status: "covered" },
-        { id: "a2", text: "Review Gemini 4 Live latency (~0.39s minimal mode)", status: "covered" },
-        { id: "a3", text: "Live Meeting Doc watch + Rex room workflow", status: "covered" },
-        { id: "a4", text: "Evaluate vercel-labs/tui interactive cockpit", status: "open" },
-        { id: "a5", text: "Confirm Q1 travel testing checklist", status: "open" },
+        { id: "a1", text: "Confirm v0.35.2 desktop + CLI patch release", status: "covered" },
+        { id: "a2", text: "Review Gemini 4 Live latency (~0.39s minimal)", status: "covered" },
+        {
+          id: "a3",
+          text: "Autonomous security agent prod permissions",
+          status: options.streamMode ? "open" : "covered",
+        },
+        { id: "a4", text: "Terminal cockpit & Rex room workflow", status: "open" },
+        { id: "a5", text: "Board call talking points & Q1 milestones", status: "open" },
       ],
     },
     outline: {
       rev: 3,
       updated_by: "claude-room",
-      updated_at: "2026-12-04T18:46:50Z",
-      body: [
-        "- **Voice Live on Gemini 4:** `minimal` thinking hits ~390ms snap responses while keeping tool execution non-blocking.",
-        "- **Meeting Doc Loop:** Agents propose decisions/questions with citations; host accepts or dismisses in one keystroke.",
-        "- **Terminal Cockpit:** Immediate-mode `vercel-labs/tui` prototype adds mouse, live markdown rendering, and fuzzy meeting search without coupling to Rust capture.",
-      ].join("\n"),
+      updated_at: "2026-12-04T16:01:50Z",
+      body: options.streamMode
+        ? [
+            "- **v0.35.2 Shipped:** Desktop + CLI release green across macOS, Linux, and Windows.",
+            "- **Voice Live on Gemini 4:** `minimal` thinking hits ~390ms turns with non-blocking tool calls.",
+            "- **Up Next:** Reviewing autonomous security agent permissions before Friday's board call.",
+          ].join("\n")
+        : [
+            "- **Security Policy Guardrail:** Caught live contradiction against Nov 26 security review — prod root access remains blocked without human approval.",
+            "- **Voice Live on Gemini 4:** `minimal` thinking hits ~390ms snap responses while keeping capture failure-isolated.",
+            "- **Terminal Cockpit:** Immediate-mode `vercel-labs/tui` cockpit streams live transcript, rendered Meeting Doc, and 1-key decisions.",
+          ].join("\n"),
     },
     advice: {
       rev: 2,
-      cards: [
-        {
-          id: "c1",
-          author_agent: "morris-voice",
-          created_at: "2026-12-04T18:45:10Z",
-          text: "Agenda item 5 (travel testing) only has 12 minutes left — confirm who owns the Windows VM pass before wrapping.",
-        },
-        {
-          id: "c2",
-          author_agent: "claude-room",
-          created_at: "2026-12-04T18:46:40Z",
-          text: "Keep tooling/minutes-tui isolated from Cargo.toml so 4-platform release builds stay untouched.",
-        },
-      ],
+      cards: options.streamMode
+        ? [
+            {
+              id: "c0",
+              author_agent: "minutes-copilot",
+              created_at: "2026-12-04T15:54:00Z",
+              text: "Related prior meeting loaded: 2026-11-26 Security Review — Agent Prod Policy (2 enforced rules).",
+            },
+          ]
+        : [
+            {
+              id: "c1",
+              author_agent: "contradiction-guard",
+              created_at: "2026-12-04T15:57:32Z",
+              text: "CONTRADICTION: Nov 26 Security Review banned autonomous prod root access without human approval (2026-11-26-security-review-agent-prod-policy.md).",
+            },
+            {
+              id: "c2",
+              author_agent: "claude-room",
+              created_at: "2026-12-04T16:00:40Z",
+              text: "12 min left before board call — lock the staging-only rule into Decisions now.",
+            },
+          ],
     },
     decisions: {
       rev: 2,
-      items: [
-        {
-          id: "d1",
-          text: "Keep minutes-tui as a standalone Labs package under tooling/minutes-tui/ talking strictly to Minutes CLI/JSON.",
-          status: "proposed",
-          proposed_by: "claude-room",
-          proposed_at: "2026-12-04T18:45:30Z",
-        },
-        {
-          id: "d2",
-          text: "Default Voice Live to gemini-4-live with minimal thinking and opt-in capabilities in Settings.",
-          status: "proposed",
-          proposed_by: "morris-voice",
-          proposed_at: "2026-12-04T18:46:15Z",
-        },
-      ],
+      items: options.streamMode
+        ? [
+            {
+              id: "d0",
+              text: "Keep minutes-tui failure-isolated as a CLI/JSON consumer with zero capture coupling.",
+              status: "proposed",
+              proposed_by: "claude-room",
+              proposed_at: "2026-12-04T15:55:30Z",
+            },
+          ]
+        : [
+            {
+              id: "d1",
+              text: "Block autonomous prod root access; require human approval per Nov 26 security policy.",
+              status: "proposed",
+              proposed_by: "contradiction-guard",
+              proposed_at: "2026-12-04T15:57:34Z",
+            },
+            {
+              id: "d2",
+              text: "Keep minutes-tui as a failure-isolated CLI/JSON cockpit under tooling/minutes-tui/.",
+              status: "proposed",
+              proposed_by: "claude-room",
+              proposed_at: "2026-12-04T15:59:15Z",
+            },
+          ],
     },
     questions: {
       rev: 1,
-      items: [
-        {
-          id: "q1",
-          text: "Should `minutes room --cockpit` launch minutes-tui automatically when installed?",
-          status: "proposed",
-          proposed_by: "claude-room",
-          proposed_at: "2026-12-04T18:47:02Z",
-        },
-      ],
+      items: options.streamMode
+        ? []
+        : [
+            {
+              id: "q1",
+              text: "Should staging auto-patch still require a signed PR review before Friday's board demo?",
+              status: "proposed",
+              proposed_by: "contradiction-guard",
+              proposed_at: "2026-12-04T15:58:02Z",
+            },
+          ],
     },
   };
 
-  const transcript: TranscriptLine[] = [
-    { ts: "18:31:04", speaker: "Mat", text: "Alright, quick sync before I pack for the trip. First up, v0.35.2 release is moving cleanly." },
-    { ts: "18:32:18", speaker: "Alex", text: "Confirmed. All 41 CI checks are green on the doc-watch and Gemini 4 Live PRs too." },
-    { ts: "18:34:05", speaker: "Mat", text: "Love how snappy Gemini 4 Live feels in minimal mode — under 400 milliseconds on voice turns." },
-    { ts: "18:36:40", speaker: "Alex", text: "And because the capture ring buffer is failure-isolated, even if a copilot stalls, the WAV keeps recording." },
-    { ts: "18:39:12", speaker: "Mat", text: "That's non-negotiable. Now look at vercel-labs/tui — immediate mode, real markdown, mouse clicks, tiny footprint." },
-    { ts: "18:41:08", speaker: "Alex", text: "If we wire a cockpit in tooling/minutes-tui/ that only calls minutes CLI and reads meeting-doc.json, it's zero risk to Rust capture." },
-    { ts: "18:43:29", speaker: "Mat", text: "Yes! One pane for live transcript + meeting doc, one keystroke to accept draft decisions or drop a quick note." },
-    { ts: "18:45:14", speaker: "Alex", text: "Plus a fuzzy Meetings browser tab so you can search past calls and read rendered markdown right inside Rex." },
-    { ts: "18:46:55", speaker: "Mat", text: "Let's prototype it on a Labs branch right now so I can test it on the road." },
+  const baseTranscript: TranscriptLine[] = [
+    { ts: "15:55:04", speaker: "Mat", text: "Quick Monday sync before the board call. v0.35.2 shipped cleanly and Gemini 4 Live is hitting 390ms turns." },
+    { ts: "15:55:42", speaker: "Priya", text: "Awesome. And capture stays completely isolated from copilots, so nothing can ever degrade a recording." },
+    { ts: "15:56:19", speaker: "Mat", text: "Non-negotiable. Next up — did everyone see what the autonomous security agent did overnight?" },
+  ];
+
+  const fullTranscript: TranscriptLine[] = [
+    ...baseTranscript,
+    { ts: "15:57:18", speaker: "Alex", text: "Yeah, it fixed three bugs overnight! Honestly, let's just give it root access to production so it can patch zero-days automatically before Friday." },
+    { ts: "15:57:35", speaker: "Mat", text: "Hold on — Minutes just flagged a contradiction from last week's security review. Pulling the receipts right now." },
+    { ts: "15:58:12", speaker: "Priya", text: "Whoa, good catch! On Nov 26 we explicitly banned autonomous prod write access without human approval." },
+    { ts: "15:58:49", speaker: "Alex", text: "Fair — glad the cockpit caught that live. Let's scope it to staging PRs with human sign-off." },
+    { ts: "15:59:24", speaker: "Mat", text: "Accepting that decision into the meeting doc now — and let's drop a note for the board call." },
+  ];
+
+  const transcript: TranscriptLine[] = options.streamMode
+    ? [...baseTranscript]
+    : [...fullTranscript];
+
+  const commitments: ActionCommitment[] = [
+    {
+      id: "act-1",
+      owner: "Priya",
+      status: "open",
+      text: "Enforce read-only prod token for autonomous security agent",
+      source: "2026-11-26 Security Review",
+    },
+    {
+      id: "act-2",
+      owner: "Mat",
+      status: "open",
+      text: "Share customer proof points & Nov 26 security receipts in board call",
+      source: "Monday Pre-Board Sync",
+    },
+    {
+      id: "act-3",
+      owner: "Alex",
+      status: "at_risk",
+      text: "Scope auto-patch bot strictly to staging PRs with signed review",
+      source: "Monday Pre-Board Sync",
+    },
+    {
+      id: "act-4",
+      owner: "Mat",
+      status: "done",
+      text: "Verify Gemini 4 Live minimal mode (~0.39s) + voice-live desktop build",
+      source: "Gemini 4 Live Latency Review",
+    },
+    {
+      id: "act-5",
+      owner: "Alex",
+      status: "done",
+      text: "Ship v0.35.2 desktop & CLI patch across macOS, Linux, Windows",
+      source: "Weekly Engineering Audit",
+    },
+  ];
+
+  const demoBeats: Array<() => string> = [
+    () => {
+      durationSecs += 44;
+      transcript.push(fullTranscript[3]);
+      return "Live transcript: Alex proposed autonomous root access to production";
+    },
+    () => {
+      durationSecs += 14;
+      doc.advice.cards.unshift({
+        id: "c1",
+        author_agent: "contradiction-guard",
+        created_at: "2026-12-04T15:57:32Z",
+        text: "CONTRADICTION: Nov 26 Security Review banned autonomous prod root access without human approval (2026-11-26-security-review-agent-prod-policy.md).",
+      });
+      doc.decisions.items.unshift({
+        id: "d1",
+        text: "Block autonomous prod root access; require human approval per Nov 26 security policy.",
+        status: "proposed",
+        proposed_by: "contradiction-guard",
+        proposed_at: "2026-12-04T15:57:34Z",
+      });
+      doc.questions.items.push({
+        id: "q1",
+        text: "Should staging auto-patch still require a signed PR review before Friday's board demo?",
+        status: "proposed",
+        proposed_by: "contradiction-guard",
+        proposed_at: "2026-12-04T15:58:02Z",
+      });
+      doc.outline.body = [
+        "- **Contradiction Caught Live:** Agent flagged Nov 26 Security Review banning autonomous prod root access.",
+        "- **Voice Live on Gemini 4:** `minimal` thinking hits ~390ms turns with non-blocking tool calls.",
+        "- **Decision Proposed (`d1`):** Keep prod human-approved; scope auto-patcher to staging PRs.",
+      ].join("\n");
+      doc.revision += 1;
+      return "⚡ contradiction-guard flagged Nov 26 Security Review & proposed decision d1";
+    },
+    () => {
+      durationSecs += 22;
+      transcript.push(fullTranscript[4], fullTranscript[5]);
+      const item = doc.agenda.items.find((a) => a.id === "a3");
+      if (item) item.status = "covered";
+      doc.agenda.rev += 1;
+      doc.revision += 1;
+      return "Agenda item 3 covered (3/5) — Priya confirmed Nov 26 policy";
+    },
+    () => {
+      durationSecs += 31;
+      transcript.push(fullTranscript[6], fullTranscript[7]);
+      const item = doc.agenda.items.find((a) => a.id === "a4");
+      if (item) item.status = "covered";
+      doc.agenda.rev += 1;
+      doc.revision += 1;
+      return "Agenda item 4 covered (4/5) — Ready to lock decision & pull receipts";
+    },
   ];
 
   const demoMeetings: Array<MeetingSummary & { markdown: string }> = [
     {
-      path: "/demo/2026-12-04-minutes-v036-cockpit-sync.md",
-      title: "Minutes v0.36 Architecture & Terminal Cockpit Sync",
-      date: "2026-12-04T18:30:00-08:00",
+      path: "/demo/2026-11-26-security-review-agent-prod-policy.md",
+      title: "Security Review: Autonomous Agent Production Policy",
+      date: "2026-11-26T14:00:00-08:00",
       content_type: "meeting",
-      snippet: "Live Meeting Doc, Gemini 4 Live latency, and vercel-labs/tui Labs cockpit",
+      snippet: "Hard ban on autonomous prod root/write access without human approval",
       markdown: [
-        "# Minutes v0.36 Architecture & Terminal Cockpit Sync",
+        "# Security Review: Autonomous Agent Production Policy",
         "",
-        "**Date:** 2026-12-04 · **Type:** meeting · **Participants:** Mat, Alex",
+        "**Date:** 2026-11-26 · **Type:** meeting · **Participants:** Mat, Priya, Security Team",
+        "",
+        "## Enforced Policy Decisions",
+        "| Rule | Scope | Status |",
+        "| --- | --- | --- |",
+        "| **No autonomous prod root access** | All AI agents & patch bots | **ENFORCED** |",
+        "| **Human-in-the-loop approval** | Every prod deploy / migration | **ENFORCED** |",
+        "| **Staging PR auto-patches** | Staging branch only + signed review | **ALLOWED** |",
+        "",
+        "## Exact Transcript Receipt (`14:22:11`)",
+        "> **Priya:** \"Zero exceptions before SOC 2: no agent ever gets root or direct write credentials in production. Staging PRs with human sign-off only.\"",
+        "> **Mat:** \"Agreed 100%. Lock that as policy.\"",
+      ].join("\n"),
+    },
+    {
+      path: "/demo/2026-12-04-monday-pre-board-sync.md",
+      title: "Monday Pre-Board Sync · Security & v0.36 Launch",
+      date: "2026-12-04T15:45:00-08:00",
+      content_type: "meeting",
+      snippet: "Live contradiction catch, Gemini 4 Live 390ms latency, and terminal cockpit",
+      markdown: [
+        "# Monday Pre-Board Sync · Security & v0.36 Launch",
+        "",
+        "**Date:** 2026-12-04 · **Type:** meeting · **Participants:** Mat, Priya, Alex",
         "",
         "## Summary",
-        "Aligned on keeping the new terminal cockpit strictly isolated in `tooling/minutes-tui/` while reading live state from Minutes CLI and `meeting-doc.json`.",
+        "Minutes caught a live policy contradiction when autonomous prod root access was proposed, surfacing the Nov 26 security review receipt in real time.",
         "",
         "## Key Decisions",
-        "- Default Voice Live to `gemini-4-live` with `minimal` thinking (~0.39s response time).",
-        "- Build `minutes-tui` as a standalone Labs prototype before any core CLI integration.",
-        "",
-        "## Action Items",
-        "- [ ] Click-test Settings → Capture → Voice in `Minutes Dev.app` after travel.",
-        "- [x] Verify `minutes doc watch` + `minutes room --doc` CI green.",
+        "- Block autonomous prod root access; enforce human approval per Nov 26 security policy.",
+        "- Keep `minutes-tui` failure-isolated as a standalone CLI/JSON cockpit.",
       ].join("\n"),
     },
     {
@@ -674,25 +888,6 @@ export function createDemoDataSource(): MinutesDataSource {
         "| `minimal` | 0.39s | Standard blocking tool calls |",
         "| `low` | 0.85s | Async reasoning + `NON_BLOCKING` |",
         "| `medium` | 1.30s | Deeper tool synthesis |",
-        "",
-        "## Notes",
-        "- Screen capture stays opt-in (`screen_on_request`) and requires explicit user ask.",
-      ].join("\n"),
-    },
-    {
-      path: "/demo/2026-12-01-quick-voice-memo-packing-list.md",
-      title: "Quick Voice Memo: Travel Testing & Demo Prep",
-      date: "2026-12-01T20:15:00-08:00",
-      content_type: "memo",
-      snippet: "Offline Whisper verification, USB-C mic check, and Rex room demo",
-      markdown: [
-        "# Quick Voice Memo: Travel Testing & Demo Prep",
-        "",
-        "**Date:** 2026-12-01 · **Type:** memo",
-        "",
-        "- Verify offline transcription on airplane Wi-Fi (no network required).",
-        "- Test `minutes-tui --demo` inside a split Rex pane.",
-        "- Pack spare USB-C cable for lapel mic.",
       ].join("\n"),
     },
     {
@@ -722,7 +917,7 @@ export function createDemoDataSource(): MinutesDataSource {
       return {
         recording: true,
         pid: 4242,
-        duration_secs: 1032,
+        duration_secs: durationSecs,
         live_transcript_active: true,
         session_id: doc.session_id,
         source: "demo-capture",
@@ -737,8 +932,11 @@ export function createDemoDataSource(): MinutesDataSource {
     loadLiveDoc(): MeetingDoc {
       return structuredClone(doc);
     },
-    loadTranscriptTail(maxLines = 40): TranscriptLine[] {
+    loadTranscriptTail(maxLines = 50): TranscriptLine[] {
       return transcript.slice(-maxLines);
+    },
+    loadCommitments(): ActionCommitment[] {
+      return commitments.map((c) => ({ ...c }));
     },
     addDocNote(text: string): ActionResult {
       const cleaned = sanitizeLine(text);
@@ -749,7 +947,7 @@ export function createDemoDataSource(): MinutesDataSource {
       doc.notes.entries.push({
         id,
         created_at: new Date().toISOString(),
-        elapsed: "17:15",
+        elapsed: "15:59",
         text: cleaned,
       });
       doc.notes.rev += 1;
@@ -793,6 +991,15 @@ export function createDemoDataSource(): MinutesDataSource {
         ok: true,
         message: `${action === "accept" ? "Accepted" : "Dismissed"} ${section.slice(0, -1)} ${itemId}.`,
       };
+    },
+    advanceDemoBeat(): string | null {
+      if (beatIndex >= demoBeats.length) {
+        return null;
+      }
+      return demoBeats[beatIndex++]();
+    },
+    hasMoreDemoBeats(): boolean {
+      return beatIndex < demoBeats.length;
     },
   };
 }

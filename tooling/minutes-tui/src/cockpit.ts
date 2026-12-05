@@ -2,12 +2,15 @@
 import { pathToFileURL } from "node:url";
 import {
   center,
+  createCanvas,
+  createChart,
   createFilter,
   createMarkdown,
   createSpring,
   defaultTheme,
   Dialog,
   drawBox,
+  drawCanvas,
   drawLines,
   drawMatches,
   drawMeter,
@@ -15,17 +18,28 @@ import {
   Input,
   inset,
   Listbox,
+  matchesShortcut,
   mergeStyles,
   paint,
   runApp,
   ScrollArea,
   split,
+  Table,
   Tabs,
   text,
   truncate,
   wrap,
 } from "tui";
-import type { AppOptions, Frame, Key, ListboxItem, Rect, Theme } from "tui";
+import type {
+  AppOptions,
+  Frame,
+  Key,
+  ListboxItem,
+  Rect,
+  TableColumn,
+  TableRow,
+  Theme,
+} from "tui";
 import {
   agendaProgress,
   CliMinutesDataSource,
@@ -34,8 +48,10 @@ import {
   pendingProposals,
   renderMeetingDocMarkdown,
   sanitizeLine,
+  speakerStats,
 } from "./data.ts";
 import type {
+  ActionCommitment,
   CaptureStatus,
   MeetingDoc,
   MeetingSummary,
@@ -44,14 +60,16 @@ import type {
   TranscriptLine,
 } from "./data.ts";
 
-export type CockpitTab = "live" | "meetings" | "doc";
-type DialogMode = null | "note" | "agenda";
+export type CockpitTab = "live" | "meetings" | "doc" | "pulse";
+type DialogMode = null | "note" | "agenda" | "palette";
 
 export interface CockpitOptions {
   liveSource?: MinutesDataSource;
   demoSource?: MinutesDataSource;
   initialMode?: "live" | "demo";
   initialTab?: CockpitTab;
+  /** Enable continuous 60fps Braille waveform animation in interactive terminal runs. */
+  animateWaveform?: boolean;
   onQuit?: () => void;
 }
 
@@ -98,16 +116,23 @@ function typeBadge(contentType: string): string {
 
 function formatProposalItem(proposal: PendingProposal): ListboxItem {
   const kind = proposal.section === "decisions" ? "DECISION" : "QUESTION";
-  // Leading bullet prevents Listbox typeahead from hijacking single-letter hotkeys (a/d/n/g/q).
   return {
     value: `${proposal.section}:${proposal.item.id}`,
     label: `● [${kind}] ${sanitizeLine(proposal.item.text)}`,
   };
 }
 
+interface PaletteCommand {
+  id: string;
+  label: string;
+  shortcut: string;
+  run: (frame: Frame) => void;
+}
+
 export interface CockpitController {
   appOptions: AppOptions;
   refresh: () => void;
+  advanceDemoBeat: () => string | null;
   getMode: () => "live" | "demo";
   getTab: () => CockpitTab;
 }
@@ -115,13 +140,17 @@ export interface CockpitController {
 export function createCockpit(options: CockpitOptions = {}): CockpitController {
   const liveSource = options.liveSource ?? new CliMinutesDataSource();
   const demoSource = options.demoSource ?? createDemoDataSource();
+  const animateWaveform = options.animateWaveform ?? false;
+
   let mode: "live" | "demo" = options.initialMode ?? "live";
   let activeTab: CockpitTab = options.initialTab ?? "live";
   let dialogMode: DialogMode = null;
   let dialogDraft = "";
+  let paletteSelected = "";
   let searchQuery = "";
   let selectedMeetingPath = "";
   let selectedProposalKey = "";
+  let selectedCommitmentId = "";
   let pendingFocus: string | null = null;
   let statusNotice: { text: string; tone: "muted" | "success" | "error" } = {
     text: "",
@@ -137,15 +166,20 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   let liveDoc: MeetingDoc | null = null;
   let transcript: TranscriptLine[] = [];
   let meetings: MeetingSummary[] = [];
+  let commitments: ActionCommitment[] = [];
   let meetingSearchLines: string[] = [];
   const markdownCache = new Map<string, string>();
   let activityHistory: number[] =
     mode === "demo"
-      ? [2, 3, 2, 4, 5, 3, 6, 4, 5, 7, 5, 6]
+      ? [3, 4, 3, 5, 6, 4, 8, 7, 9, 6, 7, 8]
       : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const cadenceSeries: number[] = [72, 88, 95, 112, 134, 128, 152, 146, 138, 124, 131, 142];
+  const copilotSeries: number[] = [18, 22, 20, 35, 92, 86, 64, 58, 72, 68, 75, 81];
 
-  // Spring-animated agenda completion bar
+  // Spring-animated agenda completion bar + Braille canvas + chart
   const progressSpring = createSpring(0, { stiffness: 160, damping: 24 });
+  const waveCanvas = createCanvas("braille");
+  const cadenceChart = createChart();
 
   // Incremental fuzzy filter for meetings
   const filter = createFilter();
@@ -155,6 +189,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   // Markdown renderer (lazily bound to the frame's Styles/Theme)
   let mdRenderer: ReturnType<typeof createMarkdown> | null = null;
   let mdStylesRef: Frame["styles"] | null = null;
+  let lastFrame: Frame | null = null;
 
   function currentSource(): MinutesDataSource {
     return mode === "demo" ? demoSource : liveSource;
@@ -180,6 +215,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     liveDoc = src.loadLiveDoc();
     transcript = src.loadTranscriptTail(50);
     meetings = src.loadMeetings(50);
+    commitments = src.loadCommitments();
     meetingSearchLines = meetings.map(
       (m) => `${formatShortDate(m.date)} ${m.content_type} ${m.title} ${m.snippet ?? ""}`,
     );
@@ -202,13 +238,19 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       selectedProposalKey = "";
     }
 
+    if (
+      commitments.length > 0 &&
+      !commitments.some((c) => c.id === selectedCommitmentId)
+    ) {
+      selectedCommitmentId = commitments[0].id;
+    }
+
     const progress = agendaProgress(liveDoc);
     progressSpring.to(progress.ratio);
 
-    // Push a lightweight cadence tick for the sparkline
     const cadenceSample =
       transcript.length > 0
-        ? Math.min(10, Math.max(1, (transcript.length % 7) + (liveDoc?.revision ?? 0) % 4 + 1))
+        ? Math.min(10, Math.max(2, (transcript.length % 6) + (liveDoc?.revision ?? 0) % 4 + 2))
         : 0;
     activityHistory.push(cadenceSample);
     if (activityHistory.length > 24) {
@@ -226,7 +268,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     }
   }
 
-  // Initial synchronous hydration so frame 1 is immediately rich
   refresh(false);
   progressSpring.set(agendaProgress(liveDoc).ratio);
 
@@ -238,20 +279,40 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     selectedProposalKey = "";
     activityHistory =
       mode === "demo"
-        ? [2, 3, 2, 4, 5, 3, 6, 4, 5, 7, 5, 6]
+        ? [3, 4, 3, 5, 6, 4, 8, 7, 9, 6, 7, 8]
         : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     refresh(false);
     statusNotice = {
       text:
         mode === "demo"
-          ? "Switched to interactive DEMO mode (sample live meeting + meetings archive)."
+          ? "Switched to interactive DEMO mode (sample live meeting + archive)."
           : "Switched to LIVE mode (reading real Minutes CLI & ~/.minutes/live-doc).",
       tone: "success",
     };
   }
 
+  function advanceDemoBeat(): string | null {
+    const src = currentSource();
+    if (!src.advanceDemoBeat) {
+      return null;
+    }
+    const prevCount = pendingProposals(liveDoc).length;
+    const headline = src.advanceDemoBeat();
+    if (!headline) {
+      return null;
+    }
+    refresh(false);
+    const nextProposals = pendingProposals(liveDoc);
+    if (nextProposals.length > prevCount && nextProposals.length > 0) {
+      selectedProposalKey = `${nextProposals[0].section}:${nextProposals[0].item.id}`;
+    }
+    statusNotice = { text: headline, tone: "success" };
+    lastFrame?.redraw();
+    return headline;
+  }
+
   function openDialog(next: Exclude<DialogMode, null>): void {
-    if (!liveDoc) {
+    if ((next === "note" || next === "agenda") && !liveDoc) {
       statusNotice = {
         text: "No active live meeting doc. Start a meeting doc (`minutes doc init`) or press `m` for Demo mode.",
         tone: "error",
@@ -260,6 +321,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     }
     dialogMode = next;
     dialogDraft = "";
+    paletteSelected = "";
     pendingFocus = "dialog-input/field";
   }
 
@@ -268,7 +330,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     const kind = dialogMode;
     dialogMode = null;
     dialogDraft = "";
-    if (!kind || !trimmed) {
+    if (!kind || kind === "palette" || !trimmed) {
       statusNotice = { text: "Canceled.", tone: "muted" };
       return;
     }
@@ -305,6 +367,99 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     return true;
   }
 
+  function copyContext(frame: Frame): void {
+    if (activeTab === "meetings" && selectedMeetingPath) {
+      frame.copy(selectedMeetingPath);
+      statusNotice = {
+        text: `Copied meeting path to clipboard: ${selectedMeetingPath}`,
+        tone: "success",
+      };
+      return;
+    }
+    if (liveDoc) {
+      frame.copy(renderMeetingDocMarkdown(liveDoc));
+      statusNotice = {
+        text: "Copied rendered Meeting Doc markdown to clipboard.",
+        tone: "success",
+      };
+      return;
+    }
+    statusNotice = { text: "Nothing selected to copy.", tone: "muted" };
+  }
+
+  function paletteCommands(): PaletteCommand[] {
+    const cmds: PaletteCommand[] = [
+      {
+        id: "add-note",
+        label: "Add Note to Live Meeting Doc",
+        shortcut: "n",
+        run: () => openDialog("note"),
+      },
+      {
+        id: "add-agenda",
+        label: "Add Agenda Item to Live Meeting Doc",
+        shortcut: "g",
+        run: () => openDialog("agenda"),
+      },
+      {
+        id: "accept-proposal",
+        label: "Accept Highlighted Agent Proposal",
+        shortcut: "a",
+        run: () => {
+          handleProposalDecision("accept");
+        },
+      },
+      {
+        id: "dismiss-proposal",
+        label: "Dismiss Highlighted Agent Proposal",
+        shortcut: "d",
+        run: () => {
+          handleProposalDecision("dismiss");
+        },
+      },
+      {
+        id: "search-meetings",
+        label: "Search Meetings Archive",
+        shortcut: "/",
+        run: () => {
+          activeTab = "meetings";
+          pendingFocus = "search-input/field";
+        },
+      },
+      {
+        id: "open-pulse",
+        label: "Open Pulse, Speaker Balance & Commitments",
+        shortcut: "4",
+        run: () => {
+          activeTab = "pulse";
+        },
+      },
+      {
+        id: "copy-doc",
+        label: "Copy Meeting Doc Markdown / Path (OSC 52)",
+        shortcut: "c",
+        run: (frame) => copyContext(frame),
+      },
+      {
+        id: "toggle-mode",
+        label: mode === "demo" ? "Switch to Live Minutes Data" : "Switch to Interactive Demo Mode",
+        shortcut: "m",
+        run: () => setMode(mode === "demo" ? "live" : "demo"),
+      },
+    ];
+    if (currentSource().hasMoreDemoBeats?.()) {
+      cmds.unshift({
+        id: "next-beat",
+        label: "Advance Live Demo Beat (Contradiction & Proposals)",
+        shortcut: "Space",
+        run: () => {
+          advanceDemoBeat();
+        },
+      });
+    }
+    return cmds;
+  }
+
   function ensureMarkdown(frame: Frame) {
     if (!mdRenderer || mdStylesRef !== frame.styles) {
       mdRenderer = createMarkdown(frame.styles, frame.theme);
@@ -336,7 +491,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   function drawHeader(frame: Frame, rect: Rect): void {
     const [topRow, tabRow, ruleRow] = split(rect, "rows", [1, 1, 1]);
 
-    // Row 0: brand + status badge + doc rev + sparkline + agenda meter
     let x = topRow.x;
     x = text(
       frame,
@@ -349,11 +503,12 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     x += 1;
 
     if (mode === "demo") {
+      const dur = formatDuration(captureStatus.duration_secs);
       x = text(
         frame,
         x,
         topRow.y,
-        " ◆ DEMO ",
+        dur ? ` ● REC ${dur} · DEMO ` : " ◆ DEMO ",
         { fg: "#0f172a", bg: "#38bdf8", bold: true },
         topRow,
       );
@@ -393,20 +548,19 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       const docState = liveDoc.frozen ? "FROZEN" : `rev ${liveDoc.revision}`;
       const proposalsCount = pendingProposals(liveDoc).length;
       const proposalBadge =
-        proposalsCount > 0 ? ` · ${proposalsCount} pending` : "";
+        proposalsCount > 0 ? ` · ⚡ ${proposalsCount} pending` : " · ✓ synced";
       x = text(
         frame,
         x,
         topRow.y,
         `doc ${docState}${proposalBadge}`,
-        proposalsCount > 0 ? frame.theme.primary : frame.theme.muted,
+        proposalsCount > 0 ? frame.theme.primary : frame.theme.success,
         topRow,
       );
     } else {
       x = text(frame, x, topRow.y, "no live doc", frame.theme.muted, topRow);
     }
 
-    // Right side of header: sparkline + spring-animated agenda meter
     const progress = agendaProgress(liveDoc);
     const springVal = progressSpring.update(frame);
     const meterWidth = 12;
@@ -441,11 +595,11 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       );
     }
 
-    // Row 1: Interactive Tabs
     const tabItems: ListboxItem[] = [
       { value: "live", label: "[1] Live Cockpit" },
       { value: "meetings", label: `[2] Meetings (${meetings.length})` },
       { value: "doc", label: "[3] Meeting Doc" },
+      { value: "pulse", label: `[4] Pulse & Actions (${commitments.length})` },
     ];
     Tabs.Root(
       frame,
@@ -463,7 +617,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       },
     );
 
-    // Row 2: Subtle divider rule
     text(
       frame,
       ruleRow.x,
@@ -472,6 +625,54 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       frame.theme.border,
       ruleRow,
     );
+  }
+
+  function drawWaveformStrip(frame: Frame, rect: Rect): void {
+    const active = captureStatus.recording || captureStatus.live_transcript_active;
+    const title = active
+      ? "Audio & Copilot Stream · 16kHz PCM · Capture Isolated"
+      : "Audio Monitor · Idle";
+    const inner = drawPanel(frame, rect, title, false);
+    if (inner.columns < 6 || inner.rows < 1) return;
+
+    waveCanvas.resize(inner.columns, inner.rows);
+    waveCanvas.clear();
+    const w = waveCanvas.width;
+    const h = waveCanvas.height;
+    const mid = Math.floor(h / 2);
+
+    if (!active) {
+      waveCanvas.line(0, mid, Math.max(0, w - 1), mid, 0x475569);
+      drawCanvas(frame, inner, waveCanvas);
+      return;
+    }
+
+    if (animateWaveform) {
+      frame.animate();
+    }
+    const t = frame.time / 1000;
+    const amp = Math.max(2, h * 0.42);
+    let prevY1 = mid;
+    let prevY2 = mid;
+    for (let x = 0; x < w; x++) {
+      const nx = x / Math.max(1, w);
+      const envelope = Math.sin(nx * Math.PI);
+      const wave1 =
+        Math.sin(nx * 16 - t * 6.5) * 0.6 +
+        Math.sin(nx * 31 + t * 11.0) * 0.4;
+      const wave2 =
+        Math.cos(nx * 11 - t * 4.2) * 0.55 +
+        Math.sin(nx * 23 - t * 8.0) * 0.45;
+      const y1 = Math.max(0, Math.min(h - 1, Math.round(mid + wave1 * amp * envelope)));
+      const y2 = Math.max(0, Math.min(h - 1, Math.round(mid + wave2 * amp * 0.72 * envelope)));
+      if (x > 0) {
+        waveCanvas.line(x - 1, prevY2, x, y2, 0x38bdf8);
+        waveCanvas.line(x - 1, prevY1, x, y1, 0xf59e0b);
+      }
+      prevY1 = y1;
+      prevY2 = y2;
+    }
+    drawCanvas(frame, inner, waveCanvas);
   }
 
   function drawTranscriptPane(frame: Frame, rect: Rect): void {
@@ -504,7 +705,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       return;
     }
 
-    // Pre-wrap transcript turns into styled display rows
     const contentWidth = Math.max(8, inner.columns - 1);
     const displayRows: Array<{
       ts: string;
@@ -643,7 +843,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
         inner.x,
         inner.y,
         truncate(
-          "All agent-proposed decisions & questions resolved. Press `n` to add a note or `g` for agenda.",
+          "All agent proposals resolved. Press `n` to add a note, `g` for agenda, or `Ctrl+K` for commands.",
           inner.columns,
         ),
         frame.theme.muted,
@@ -677,11 +877,18 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
 
   function drawLiveTab(frame: Frame, rect: Rect): void {
     const proposals = pendingProposals(liveDoc);
-    const proposalHeight = proposals.length > 0 ? Math.min(7, proposals.length + 2) : 3;
+    const proposalHeight = proposals.length > 0 ? Math.min(6, proposals.length + 2) : 3;
+    const waveHeight = rect.rows >= 20 ? 4 : 0;
 
     if (rect.columns >= 90) {
       const [leftCol, rightCol] = split(rect, "columns", [-5, -6], 1);
-      drawTranscriptPane(frame, leftCol);
+      if (waveHeight > 0) {
+        const [txRect, waveRect] = split(leftCol, "rows", [-1, waveHeight]);
+        drawTranscriptPane(frame, txRect);
+        drawWaveformStrip(frame, waveRect);
+      } else {
+        drawTranscriptPane(frame, leftCol);
+      }
       const [docRect, propRect] = split(rightCol, "rows", [-1, proposalHeight]);
       drawDocPane(frame, docRect, "doc-scroll-live");
       drawProposalsPane(frame, propRect);
@@ -694,7 +901,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   }
 
   function drawMeetingsTab(frame: Frame, rect: Rect): void {
-    // Re-sync filter if the underlying meetings list changed
     if (lastFilteredVersion !== filterSourceVersion) {
       filter.update(meetingSearchLines, "", 16);
       lastFilteredVersion = filterSourceVersion;
@@ -717,7 +923,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
 
     const [searchRect, bodyRect] = split(rect, "rows", [3, -1]);
 
-    // Search Bar
     const searchFocused = frame.focused === "search-input/field";
     const searchInner = drawPanel(
       frame,
@@ -749,7 +954,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
         ? split(bodyRect, "columns", [-4, -6], 1)
         : split(bodyRect, "rows", [-4, -6]);
 
-    // Left: Filtered Meetings Listbox with match highlighting
     const listFocused = frame.focused === "meetings-list/content";
     const listInner = drawPanel(
       frame,
@@ -775,7 +979,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     } else {
       const listItems: ListboxItem[] = matchedMeetings.map((m) => ({
         value: m.path,
-        // Leading dot keeps single-key shortcuts free from typeahead
         label: `· ${formatShortDate(m.date)} [${typeBadge(m.content_type)}] ${m.title}`,
       }));
       Listbox.Root(
@@ -801,7 +1004,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
               0,
               matchedMeetings.findIndex((m) => m.path === currentVal),
             );
-            // Keep highlighted item scrolled into view
             if (currentIdx < content.state.offset) {
               content.state.offset = currentIdx;
             } else if (currentIdx >= content.state.offset + content.rect.rows) {
@@ -887,7 +1089,6 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       );
     }
 
-    // Right: Rendered Markdown Preview
     const selectedMeeting = matchedMeetings.find((m) => m.path === selectedMeetingPath);
     const previewFocused = frame.focused === "meeting-preview/viewport";
     const previewTitle = selectedMeeting
@@ -926,15 +1127,278 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     }
   }
 
+  function drawPulseTab(frame: Frame, rect: Rect): void {
+    const topHeight = Math.min(11, Math.max(7, Math.floor(rect.rows * 0.42)));
+    const [topRect, tableRect] = split(rect, "rows", [topHeight, -1]);
+
+    const [chartRect, speakersRect] =
+      topRect.columns >= 84
+        ? split(topRect, "columns", [-6, -5], 1)
+        : split(topRect, "rows", [-1, -1]);
+
+    // Top-left: Braille multi-series cadence chart
+    const chartInner = drawPanel(
+      frame,
+      chartRect,
+      "Conversation Pace (wpm) & Copilot Signal",
+      false,
+    );
+    if (chartInner.columns >= 12 && chartInner.rows >= 3) {
+      const [legendRow, plotRect] = split(chartInner, "rows", [1, -1]);
+      let lx = text(frame, legendRow.x, legendRow.y, "● Speech wpm  ", frame.theme.primary, legendRow);
+      text(frame, lx, legendRow.y, "● Copilot alerts", frame.theme.code, legendRow);
+      cadenceChart.draw(frame, plotRect, {
+        min: 0,
+        max: 160,
+        format: (v) => `${Math.round(v)}`,
+        series: [
+          { values: cadenceSeries, style: frame.theme.primary },
+          { values: copilotSeries, style: frame.theme.code },
+        ],
+      });
+    }
+
+    // Top-right: Speaker Talk Balance meters
+    const stats = speakerStats(transcript);
+    const spkInner = drawPanel(
+      frame,
+      speakersRect,
+      `Speaker Balance (${stats.length})`,
+      false,
+    );
+    if (spkInner.columns >= 14 && spkInner.rows >= 1) {
+      if (stats.length === 0) {
+        text(
+          frame,
+          spkInner.x,
+          spkInner.y,
+          truncate("No live speaker turns recorded yet.", spkInner.columns),
+          frame.theme.muted,
+          spkInner,
+        );
+      } else {
+        for (let i = 0; i < stats.length && i < spkInner.rows; i++) {
+          const s = stats[i];
+          const y = spkInner.y + i;
+          const pct = `${Math.round(s.ratio * 100)}%`.padStart(4, " ");
+          const nameCol = s.speaker.slice(0, 9).padEnd(9, " ");
+          const turnsLabel = ` ${pct} (${s.turns}t)`;
+          const cx = text(
+            frame,
+            spkInner.x,
+            y,
+            nameCol,
+            { fg: speakerColor(s.speaker), bold: true },
+            spkInner,
+          );
+          const barW = Math.max(4, spkInner.columns - nameCol.length - turnsLabel.length - 1);
+          drawMeter(
+            frame,
+            { x: cx + 1, y, columns: barW, rows: 1 },
+            s.ratio,
+            { style: { fg: speakerColor(s.speaker) }, track: frame.theme.muted },
+          );
+          text(
+            frame,
+            cx + 1 + barW,
+            y,
+            turnsLabel,
+            frame.theme.muted,
+            spkInner,
+          );
+        }
+      }
+    }
+
+    // Bottom: Interactive Commitments & Actions Table
+    const tableFocused = frame.focused === "commitments-table/content";
+    const tableInner = drawPanel(
+      frame,
+      tableRect,
+      `Commitments & Open Actions (${commitments.length})`,
+      tableFocused,
+    );
+    if (tableInner.columns < 12 || tableInner.rows < 2) return;
+
+    if (commitments.length === 0) {
+      text(
+        frame,
+        tableInner.x,
+        tableInner.y,
+        truncate(
+          "No open action items returned by `minutes actions`. Press `m` to inspect Demo commitments.",
+          tableInner.columns,
+        ),
+        frame.theme.muted,
+        tableInner,
+      );
+      return;
+    }
+
+    const columns: TableColumn[] = [
+      { label: "Owner", width: 10 },
+      { label: "State", width: 9 },
+      { label: "Commitment" },
+      { label: "Source", width: Math.min(28, Math.max(14, Math.floor(tableInner.columns * 0.25))) },
+    ];
+    const rows: TableRow[] = commitments.map((c) => ({
+      value: c.id,
+      cells: [
+        `· ${c.owner}`,
+        c.status === "done" ? "✓ DONE" : c.status === "at_risk" ? "⚠ RISK" : "○ OPEN",
+        c.text,
+        c.source,
+      ],
+    }));
+
+    Table.Root(
+      frame,
+      {
+        id: "commitments-table",
+        label: "Commitments",
+        columns,
+        rows,
+        value: selectedCommitmentId || rows[0].value,
+        highlighted: selectedCommitmentId || rows[0].value,
+        onHighlight: (val) => {
+          selectedCommitmentId = val;
+        },
+        onValueChange: (val) => {
+          selectedCommitmentId = val;
+        },
+      },
+      (tbl) => {
+        Table.Content(tbl, tableInner);
+      },
+    );
+  }
+
   function drawDialogs(frame: Frame): void {
     if (dialogMode === null) return;
+
+    if (dialogMode === "palette") {
+      const commands = paletteCommands();
+      const q = dialogDraft.trim().toLowerCase();
+      const filtered = q
+        ? commands.filter(
+            (c) =>
+              c.label.toLowerCase().includes(q) ||
+              c.shortcut.toLowerCase().includes(q),
+          )
+        : commands;
+      if (
+        filtered.length > 0 &&
+        !filtered.some((c) => c.id === paletteSelected)
+      ) {
+        paletteSelected = filtered[0].id;
+      }
+
+      const width = Math.min(68, Math.max(36, frame.rect.columns - 6));
+      const height = Math.min(15, Math.max(8, filtered.length + 6));
+      const modalRect = center(frame.rect, width, height);
+
+      Dialog.Root(
+        frame,
+        {
+          id: "palette-dialog",
+          label: "Command Palette",
+          open: true,
+          title: "Command Palette · Ctrl+K",
+          onOpenChange: (open) => {
+            if (!open) {
+              dialogMode = null;
+              dialogDraft = "";
+            }
+          },
+        },
+        (dlg) => {
+          Dialog.Content(dlg, modalRect, (content) => {
+            const inner = inset(content.rect, [1, 1]);
+            if (inner.rows < 4 || inner.columns < 12) return;
+            const [inputRow, listRow, hintRow] = split(inner, "rows", [1, -1, 1]);
+            paint(frame, inputRow, { bg: "#1e293b", fg: "#f8fafc" });
+            Input.Root(
+              frame,
+              {
+                id: "dialog-input",
+                label: "Command Filter",
+                value: dialogDraft,
+                placeholder: "Type a command (Enter to run, Esc to close)…",
+                onValueChange: (val) => {
+                  dialogDraft = val;
+                },
+                onSubmit: () => {
+                  const chosen =
+                    filtered.find((c) => c.id === paletteSelected) ?? filtered[0];
+                  dialogMode = null;
+                  dialogDraft = "";
+                  if (chosen) {
+                    chosen.run(frame);
+                  }
+                },
+              },
+              (inp) => {
+                Input.Field(inp, inputRow);
+              },
+            );
+
+            const items: ListboxItem[] = filtered.map((c) => ({
+              value: c.id,
+              label: `▸ ${c.label}  [${c.shortcut}]`,
+            }));
+            if (items.length === 0) {
+              text(
+                frame,
+                listRow.x,
+                listRow.y,
+                "No matching commands.",
+                frame.theme.muted,
+                listRow,
+              );
+            } else {
+              Listbox.Root(
+                frame,
+                {
+                  id: "palette-list",
+                  label: "Commands",
+                  items,
+                  activation: "automatic",
+                  value: paletteSelected || items[0].value,
+                  highlighted: paletteSelected || items[0].value,
+                  onHighlight: (val) => {
+                    paletteSelected = val;
+                  },
+                  onValueChange: (val) => {
+                    paletteSelected = val;
+                  },
+                },
+                (lb) => {
+                  Listbox.Content(lb, listRow);
+                },
+              );
+            }
+
+            text(
+              frame,
+              hintRow.x,
+              hintRow.y,
+              "Enter run · Tab select · Esc close",
+              frame.theme.muted,
+              hintRow,
+            );
+          });
+        },
+      );
+      return;
+    }
+
     const width = Math.min(70, Math.max(30, frame.rect.columns - 4));
     const height = 7;
     const modalRect = center(frame.rect, width, height);
     const title =
       dialogMode === "note"
-        ? " Add Note to Live Meeting Doc "
-        : " Add Agenda Item ";
+        ? "Add Note to Live Meeting Doc"
+        : "Add Agenda Item";
     const placeholder =
       dialogMode === "note"
         ? "Type a note for the live meeting doc…"
@@ -944,7 +1408,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       frame,
       {
         id: "action-dialog",
-        label: title.trim(),
+        label: title,
         open: true,
         title,
         onOpenChange: (open) => {
@@ -1004,10 +1468,11 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   function drawFooter(frame: Frame, rect: Rect): void {
     const [noticeRow, helpRow] = split(rect, "rows", [1, 1]);
 
-    // Status/toast line
     const fallbackStatus =
       mode === "demo"
-        ? `DEMO · interactive sample workspace · press m for live data · refreshed ${lastRefreshLabel}`
+        ? currentSource().hasMoreDemoBeats?.()
+          ? `DEMO · press Space for next live beat · press m for real data · refreshed ${lastRefreshLabel}`
+          : `DEMO · interactive workspace · press m for real Minutes data · refreshed ${lastRefreshLabel}`
         : `LIVE · failure-isolated CLI/JSON cockpit · refreshed ${lastRefreshLabel}`;
     const msg = statusNotice.text || fallbackStatus;
     const msgStyle =
@@ -1025,12 +1490,11 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       noticeRow,
     );
 
-    // Contextual keybinding bar
     paint(frame, helpRow, { bg: "#0f172a", fg: "#cbd5e1" });
     const shortcuts =
       activeTab === "meetings"
-        ? " 1-3 tabs · Tab focus · / filter · ↑/↓ browse · c copy path · r refresh · m demo/live · q quit "
-        : " 1-3 tabs · Tab focus · n note · g agenda · a accept · d dismiss · c copy doc · / search · r refresh · m demo/live · q quit ";
+        ? " 1-4 tabs · / filter · ↑/↓ browse · c copy path · Ctrl+K commands · m demo/live · q quit "
+        : " 1-4 tabs · n note · g agenda · a accept · d dismiss · / search · Ctrl+K commands · c copy · m demo/live · q quit ";
     text(
       frame,
       helpRow.x,
@@ -1042,6 +1506,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   }
 
   function view(frame: Frame): void {
+    lastFrame = frame;
     if (pendingFocus) {
       frame.focused = pendingFocus;
       pendingFocus = null;
@@ -1059,8 +1524,10 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       drawLiveTab(frame, mainRect);
     } else if (activeTab === "meetings") {
       drawMeetingsTab(frame, mainRect);
-    } else {
+    } else if (activeTab === "doc") {
       drawDocTab(frame, mainRect);
+    } else {
+      drawPulseTab(frame, mainRect);
     }
 
     drawFooter(frame, footerRect);
@@ -1068,11 +1535,20 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   }
 
   function keys(key: Key, frame: Frame): boolean {
+    if (matchesShortcut(key, "ctrl+k")) {
+      if (dialogMode === "palette") {
+        dialogMode = null;
+        dialogDraft = "";
+      } else {
+        openDialog("palette");
+      }
+      return true;
+    }
+
     if (dialogMode !== null) {
       return false;
     }
 
-    // If the user is typing in the Meetings search box, let Esc or Down jump to the list.
     if (frame.focused === "search-input/field") {
       if (key.name === "escape" || key.name === "down") {
         frame.focused = "meetings-list/content";
@@ -1095,6 +1571,9 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       case "3":
         activeTab = "doc";
         return true;
+      case "4":
+        activeTab = "pulse";
+        return true;
       case "/":
         activeTab = "meetings";
         pendingFocus = "search-input/field";
@@ -1110,24 +1589,14 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       case "d":
         return handleProposalDecision("dismiss");
       case "c":
-        if (activeTab === "meetings" && selectedMeetingPath) {
-          frame.copy(selectedMeetingPath);
-          statusNotice = {
-            text: `Copied meeting path to clipboard: ${selectedMeetingPath}`,
-            tone: "success",
-          };
-          return true;
-        }
-        if (liveDoc) {
-          frame.copy(renderMeetingDocMarkdown(liveDoc));
-          statusNotice = {
-            text: "Copied rendered Meeting Doc markdown to clipboard.",
-            tone: "success",
-          };
-          return true;
-        }
-        statusNotice = { text: "Nothing selected to copy.", tone: "muted" };
+        copyContext(frame);
         return true;
+      case " ":
+        if (mode === "demo" && currentSource().hasMoreDemoBeats?.()) {
+          advanceDemoBeat();
+          return true;
+        }
+        return false;
       case "r":
         refresh(true);
         return true;
@@ -1153,6 +1622,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       theme: minutesTheme,
     },
     refresh: () => refresh(false),
+    advanceDemoBeat,
     getMode: () => mode,
     getTab: () => activeTab,
   };
@@ -1161,10 +1631,12 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
 function parseCliArgs(argv: string[]): {
   help: boolean;
   demo: boolean;
+  demoStream: boolean;
   tab: CockpitTab;
 } {
   let help = false;
   let demo = false;
+  let demoStream = false;
   let tab: CockpitTab = "live";
 
   for (let i = 0; i < argv.length; i++) {
@@ -1173,14 +1645,17 @@ function parseCliArgs(argv: string[]): {
       help = true;
     } else if (arg === "--demo") {
       demo = true;
+    } else if (arg === "--demo-stream") {
+      demo = true;
+      demoStream = true;
     } else if (arg === "--tab" && argv[i + 1]) {
       const next = argv[++i];
-      if (next === "live" || next === "meetings" || next === "doc") {
+      if (next === "live" || next === "meetings" || next === "doc" || next === "pulse") {
         tab = next;
       }
     }
   }
-  return { help, demo, tab };
+  return { help, demo, demoStream, tab };
 }
 
 function printHelp(): void {
@@ -1189,17 +1664,20 @@ function printHelp(): void {
       "minutes-tui — Interactive terminal cockpit for Minutes (Labs prototype)",
       "",
       "Usage:",
-      "  npm start                  Launch connected to live Minutes CLI & ~/.minutes/live-doc",
-      "  npm start -- --demo        Launch with interactive demo meeting, proposals & archive",
-      "  npm start -- --tab meetings  Start on a specific tab (live | meetings | doc)",
+      "  npm start                    Launch connected to live Minutes CLI & ~/.minutes/live-doc",
+      "  npm start -- --demo          Launch with interactive demo meeting, proposals & archive",
+      "  npm start -- --demo-stream   Launch live streaming contradiction-catch demo (Space advances beats)",
+      "  npm start -- --tab meetings  Start on a specific tab (live | meetings | doc | pulse)",
       "",
       "Keys:",
-      "  1 / 2 / 3   Switch tabs (Live Cockpit / Meetings / Meeting Doc)",
+      "  1-4         Switch tabs (Live Cockpit / Meetings / Meeting Doc / Pulse & Actions)",
+      "  Ctrl+K      Open Command Palette",
       "  Tab         Move focus between panes",
       "  /           Fuzzy-filter Meetings archive",
       "  n / g       Add Note / Agenda item to live meeting doc",
       "  a / d       Accept / Dismiss highlighted agent proposal",
       "  c           Copy rendered Meeting Doc or selected meeting path (OSC 52)",
+      "  Space       Advance next live demo beat (in --demo-stream mode)",
       "  r           Refresh live state",
       "  m           Toggle Demo / Live data mode",
       "  q / Ctrl+C  Quit",
@@ -1220,9 +1698,12 @@ if (isMain) {
   }
 
   let stopApp: (() => void) | null = null;
+  const demoSource = createDemoDataSource({ streamMode: args.demoStream });
   const controller = createCockpit({
+    demoSource,
     initialMode: args.demo ? "demo" : "live",
     initialTab: args.tab,
+    animateWaveform: true,
     onQuit: () => stopApp?.(),
   });
 
@@ -1232,7 +1713,6 @@ if (isMain) {
     app.stop();
   };
 
-  // Gentle 2s background poll so live transcripts & agent writes stream in automatically.
   const timer = setInterval(() => {
     controller.refresh();
     app.redraw();

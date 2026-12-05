@@ -29,6 +29,7 @@ Minutes install uses a custom path you don't have to repeat it.
 |---|---|---|
 | [Mem0](https://mem0.ai) | `mem0/` | Meeting summaries, decisions, and action items landing as Mem0 memories under a single user/agent pair. Useful for drop-in conversational memory for an agent already using Mem0. |
 | [Graphiti](https://github.com/getzep/graphiti) | `graphiti/` | Meetings as temporal episodes with structured JSON bodies. Graphiti's LLM extractor infers entities and facts from each episode; the adapter seeds the raw structure but doesn't pre-declare nodes. Useful when you want temporal reasoning over a corpus. |
+| [Vercel Eve / AI SDK](https://github.com/vercel/eve) | `eve-meeting-chief-of-staff/` | Filesystem-first Meeting Chief-of-Staff workspace (`AGENT.md`, privacy policy, pre/post-call workflow, and `minutes-sdk` JSON-Schema tool bridge) with strict restricted-meeting exclusion and HITL approval boundaries. |
 
 ## What a reference adapter is (and isn't)
 

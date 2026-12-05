@@ -22137,7 +22137,9 @@ pub fn cmd_start_voice(
             };
 
             let start_result: Result<voice_live::VoiceLiveSession, String> = (|| {
-                let config = Config::load();
+                let mut config = Config::load();
+                config.voice_live.voice_name =
+                    crate::voice_settings::desktop_voice_name(&config.voice_live.voice_name).into();
                 // Hydrate before preflight: preflight checks for the key, and an
                 // app launched from Finder has no shell environment to inherit it.
                 let env_var = crate::secret_store::voice_api_key_env(&config)?;
@@ -25668,6 +25670,10 @@ pub fn cmd_set_shortcut(
                     config.dictation.hotkey_enabled = false;
                 }
             }
+            ShortcutSlot::Voice => {
+                config.voice_live.shortcut_enabled = true;
+                config.voice_live.shortcut = status.shortcut.clone();
+            }
             ShortcutSlot::QuickThought => {
                 config.global_hotkey.shortcut_enabled = true;
                 config.global_hotkey.shortcut = status.shortcut.clone();
@@ -25700,6 +25706,12 @@ pub fn cmd_set_shortcut(
                     } else {
                         config.dictation.shortcut = shortcut;
                     }
+                }
+            }
+            ShortcutSlot::Voice => {
+                config.voice_live.shortcut_enabled = false;
+                if !shortcut.is_empty() {
+                    config.voice_live.shortcut = shortcut;
                 }
             }
             ShortcutSlot::QuickThought => {

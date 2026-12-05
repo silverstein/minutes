@@ -13,12 +13,46 @@ use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, String>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewDismissal {
+    Rejected,
+    Expired,
+    Replaced { replaced_by: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewInvalidation {
+    pub proposal_id: u64,
+    pub operation: String,
+    pub reason: ReviewDismissal,
+}
+
+impl ReviewInvalidation {
+    pub fn context_update(&self) -> String {
+        match self.reason {
+            ReviewDismissal::Rejected => format!(
+                "Host review state: proposal {} ({}) was rejected and cleared. Nothing was executed, and no local review is pending for proposal {}. Do not ask the user to check or approve proposal {}. This is state, not a new request.",
+                self.proposal_id, self.operation, self.proposal_id, self.proposal_id
+            ),
+            ReviewDismissal::Expired => format!(
+                "Host review state: proposal {} ({}) expired after 120 seconds without approval and was cleared. Nothing was executed, and no local review is pending for proposal {}. Do not ask the user to check or approve proposal {}. This is state, not a new request.",
+                self.proposal_id, self.operation, self.proposal_id, self.proposal_id
+            ),
+            ReviewDismissal::Replaced { replaced_by } => format!(
+                "Host review state: proposal {} ({}) was replaced by proposal {} in the single pending review slot. Proposal {} is no longer active or approvable; only proposal {} is pending. This is state, not a new request.",
+                self.proposal_id, self.operation, replaced_by, self.proposal_id, replaced_by
+            ),
+        }
+    }
+}
+
 pub struct Continuity {
     gate: ApprovalGate,
     epoch: Instant,
     root: PathBuf,
     active: Option<WorkCapsule>,
     voice_active: Option<WorkCapsule>,
+    review_updates: Vec<ReviewInvalidation>,
 }
 
 /// Offline local-work host. Construction and commands never open audio, a
@@ -70,6 +104,7 @@ impl Continuity {
             root,
             active: None,
             voice_active: None,
+            review_updates: Vec::new(),
         }
     }
     fn now(&self) -> u64 {
@@ -183,7 +218,38 @@ impl Continuity {
         self.gate.pending_review()
     }
     pub fn reject(&mut self) {
-        self.gate.reject_from_host();
+        let now = self.now();
+        if let Some(old) = self.gate.reject_pending_unapproved() {
+            let reason = if now >= old.expires_at_ms {
+                ReviewDismissal::Expired
+            } else {
+                ReviewDismissal::Rejected
+            };
+            self.review_updates.push(ReviewInvalidation {
+                proposal_id: old.id,
+                operation: old.action.operation,
+                reason,
+            });
+        }
+    }
+
+    pub fn poll_expired_review(&mut self) {
+        let now = self.now();
+        self.poll_expired_review_at(now);
+    }
+
+    pub(crate) fn poll_expired_review_at(&mut self, now_ms: u64) {
+        if let Some(old) = self.gate.expire_if_stale(now_ms) {
+            self.review_updates.push(ReviewInvalidation {
+                proposal_id: old.id,
+                operation: old.action.operation,
+                reason: ReviewDismissal::Expired,
+            });
+        }
+    }
+
+    pub fn take_review_updates(&mut self) -> Vec<ReviewInvalidation> {
+        std::mem::take(&mut self.review_updates)
     }
 
     pub fn propose(&mut self, operation: &str, args: &Value) -> Result<Value> {
@@ -200,6 +266,8 @@ impl Continuity {
         } else {
             args.to_string()
         };
+        let now = self.now();
+        let prior = self.gate.pending_unapproved();
         let proposal = self.gate.propose(Action {
             operation: operation.into(),
             account: if operation == "ask_agent" {
@@ -209,9 +277,26 @@ impl Continuity {
                 .or_else(|| args.get("url")).and_then(Value::as_str)
                 .unwrap_or("see exact payload").into(),
             payload,
-        }, self.now(), 120_000, 0)?;
-        Ok(json!({"needs_host_approval":true,"proposal_id":proposal.id,
-            "note": format!("Nothing executed or saved. Tell Mat to review the terminal block and type /approve {} in this same Terminal to run these exact details, or /reject to refuse. Voice approval or a model token cannot release it.", proposal.id)}))
+        }, now, 120_000, 0)?;
+        if let Some(old) = prior {
+            let reason = if now >= old.expires_at_ms {
+                ReviewDismissal::Expired
+            } else {
+                ReviewDismissal::Replaced {
+                    replaced_by: proposal.id,
+                }
+            };
+            self.review_updates.push(ReviewInvalidation {
+                proposal_id: old.id,
+                operation: old.action.operation,
+                reason,
+            });
+        }
+        let mut receipt = json!({"needs_host_approval":true,"proposal_id":proposal.id});
+        if operation != "ask_agent" {
+            receipt["note"] = json!(format!("Nothing executed or saved. Tell Mat to review the terminal block and type /approve {} in this same Terminal to run these exact details, or /reject to refuse. Voice approval or a model token cannot release it.", proposal.id));
+        }
+        Ok(receipt)
     }
 
     /// Called at dequeue, not when approval is merely queued. Stop/reject and
@@ -637,5 +722,84 @@ mod tests {
             .command("/work show")
             .unwrap()
             .contains("Offline example"));
+    }
+
+    #[test]
+    fn reject_emits_model_context_update_for_cleared_proposal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = Continuity::new(temp.path().join("capsules"));
+        let receipt = host
+            .propose("ask_agent", &json!({"task": "check repo status"}))
+            .unwrap();
+        let id = receipt["proposal_id"].as_u64().unwrap();
+        assert!(host.take_review_updates().is_empty());
+
+        host.host_command("/reject").unwrap().unwrap();
+        let updates = host.take_review_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].proposal_id, id);
+        assert_eq!(updates[0].operation, "ask_agent");
+        assert_eq!(updates[0].reason, ReviewDismissal::Rejected);
+        let note = updates[0].context_update();
+        assert!(note.contains("rejected"));
+        assert!(note.contains(&format!("proposal {id}")));
+        assert!(host.take_review_updates().is_empty());
+    }
+
+    #[test]
+    fn expired_proposal_clears_slot_and_emits_context_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = Continuity::new(temp.path().join("capsules"));
+        let receipt = host
+            .propose("ask_agent", &json!({"task": "run checks"}))
+            .unwrap();
+        let id = receipt["proposal_id"].as_u64().unwrap();
+        let expires_at = host.review().unwrap().expires_at_ms;
+
+        // Before the 120s deadline, nothing expires.
+        host.poll_expired_review_at(expires_at.saturating_sub(1));
+        assert!(host.review().is_some());
+        assert!(host.take_review_updates().is_empty());
+
+        // At/after the 120s deadline, the pending slot clears and queues an update.
+        host.poll_expired_review_at(expires_at);
+        assert!(host.review().is_none());
+        let updates = host.take_review_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].proposal_id, id);
+        assert_eq!(updates[0].reason, ReviewDismissal::Expired);
+        let note = updates[0].context_update();
+        assert!(note.contains("expired"));
+        assert!(note.contains(&format!("proposal {id}")));
+    }
+
+    #[test]
+    fn replacing_single_pending_slot_emits_context_update_for_superseded_proposal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = Continuity::new(temp.path().join("capsules"));
+        let first = host
+            .propose("ask_agent", &json!({"task": "first task"}))
+            .unwrap();
+        let first_id = first["proposal_id"].as_u64().unwrap();
+
+        let second = host
+            .propose("ask_agent", &json!({"task": "second task"}))
+            .unwrap();
+        let second_id = second["proposal_id"].as_u64().unwrap();
+        assert_ne!(first_id, second_id);
+
+        let updates = host.take_review_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].proposal_id, first_id);
+        assert_eq!(
+            updates[0].reason,
+            ReviewDismissal::Replaced {
+                replaced_by: second_id
+            }
+        );
+        let note = updates[0].context_update();
+        assert!(note.contains("replaced"));
+        assert!(note.contains(&format!("proposal {first_id}")));
+        assert!(note.contains(&format!("proposal {second_id}")));
     }
 }

@@ -220,6 +220,12 @@
       voiceActive = (await invoke('cmd_voice_status')).active;
       showEntry();
     } catch (error) {
+      try {
+        voiceActive = (await invoke('cmd_voice_status')).active;
+      } catch {
+        voiceActive = false;
+      }
+      showEntry();
       window.dispatchEvent(new CustomEvent('minutes:voice-error', { detail: String(error) }));
     } finally {
       for (const entry of entries) entry.disabled = false;
@@ -229,8 +235,16 @@
 
   events.listen('voice:event', ({ payload }) => {
     if (payload.type === 'state' || payload.type === 'closed') {
-      voiceActive = payload.type !== 'closed' && payload.state !== 'closed';
+      voiceActive = payload.type !== 'closed' && payload.state !== 'closed' && payload.state !== 'error';
       showEntry();
+    }
+  });
+  events.listen('minutes:voice-error', ({ payload }) => {
+    voiceActive = false;
+    showEntry();
+    const detail = String(payload || '').trim();
+    if (detail) {
+      window.dispatchEvent(new CustomEvent('minutes:voice-error', { detail }));
     }
   });
   // Discoverability only. Keychain status is read when Capture Settings opens.

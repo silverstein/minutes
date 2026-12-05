@@ -6071,6 +6071,12 @@
     .voice-meet-card p + p { margin-top: 5px; }
     #settings-voice-key-mask[hidden], #settings-voice-key-editor[hidden] { display: none; }
     #settings-voice-section .btn { text-transform: none; letter-spacing: normal; }
+    .voice-key-link {
+      background: transparent; border: none; padding: 0; font: inherit;
+      color: var(--accent); text-decoration: underline; cursor: pointer;
+    }
+    .voice-key-link:hover { opacity: 0.85; }
+    .voice-key-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 
     .settings-secret-row {
       display: grid;
@@ -7354,13 +7360,14 @@
         <div class="about-controls">
           <div class="about-controls-group">
             <div class="about-controls-copy" id="settings-voice-key-label">Gemini API key</div>
+            <div class="about-controls-meta">Stored securely in your system keychain — never written to config.toml. <button class="voice-key-link" id="settings-voice-key-get" type="button">Get a key in Google AI Studio ↗</button></div>
             <div class="voice-key-mask" id="settings-voice-key-mask" hidden>
               <div class="about-controls-meta" id="settings-voice-key-status" role="status"></div>
               <button class="btn btn-secondary btn-sm" id="settings-voice-key-replace" type="button">Replace</button>
               <button class="btn btn-secondary btn-sm" id="settings-voice-key-clear" type="button">Remove</button>
             </div>
             <div class="settings-secret-row" id="settings-voice-key-editor" hidden>
-              <input id="settings-voice-key" class="settings-field" type="password" aria-labelledby="settings-voice-key-label" autocomplete="off" spellcheck="false">
+              <input id="settings-voice-key" class="settings-field" type="password" placeholder="AIza..." aria-labelledby="settings-voice-key-label" autocomplete="off" spellcheck="false">
               <button class="btn btn-secondary btn-sm" id="settings-voice-key-save" type="button">Save</button>
               <button class="btn btn-secondary btn-sm" id="settings-voice-key-cancel" type="button" hidden>Cancel</button>
             </div>
@@ -7375,6 +7382,7 @@
                 <option value="Charon">Charon · Informative</option>
                 <option value="Kore">Kore · Firm</option>
                 <option value="Puck">Puck · Upbeat</option>
+                <option value="Sulafat">Sulafat · Warm</option>
                 <option value="Zephyr">Zephyr · Bright</option>
               </select>
               <button class="btn btn-secondary btn-sm" id="settings-voice-test" type="button" disabled>Test voice</button>
@@ -7382,6 +7390,79 @@
             <div class="about-controls-meta" id="settings-voice-status" role="status"></div>
           </div>
         </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <label class="about-controls-copy" for="settings-voice-model-mode">Model &amp; speed</label>
+            <select class="settings-field" id="settings-voice-model-mode">
+              <option value="gemini-4-live:minimal">Gemini 4 Live · Fast (~0.39s, default)</option>
+              <option value="gemini-4-live:low">Gemini 4 Live · Thinking (Low)</option>
+              <option value="gemini-4-live:medium">Gemini 4 Live · Thinking (Medium)</option>
+              <option value="gemini-4-live:high">Gemini 4 Live · Thinking (High)</option>
+              <option value="gemini-3.8-live:minimal">Gemini 3.8 Live (legacy)</option>
+            </select>
+            <div class="about-controls-meta">Fast mode answers immediately and uses deep thinking on demand. Thinking modes reason in the background while tools run.</div>
+          </div>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <label class="about-controls-copy" for="settings-voice-persona">Personality</label>
+            <select class="settings-field" id="settings-voice-persona">
+              <option value="">Default (Minutes)</option>
+              <option value="morris">Morris · Dry chief of staff</option>
+            </select>
+            <div class="about-controls-meta">Tone preference only. Every privacy, tool, and approval rule stays the same.</div>
+          </div>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Second brain</div>
+            <div class="about-controls-meta" id="settings-voice-brain-meta">Search and read notes from your Knowledge folder.</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-brain" data-voice-cap="brainSearch" type="button" role="switch" aria-label="Voice second brain access" aria-checked="true">ON</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Look at screen on request</div>
+            <div class="about-controls-meta">Captures one frame only when you ask (“look at my screen”). Sends that image to Google.</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-screen" data-voice-cap="screenOnRequest" type="button" role="switch" aria-label="Look at screen on request" aria-checked="false">OFF</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Ask coding agent</div>
+            <div class="about-controls-meta">Delegate questions to Claude or Codex. Asks for your approval in the Voice HUD first.</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-agent" data-voice-cap="askAgent" type="button" role="switch" aria-label="Ask coding agent" aria-checked="false">OFF</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Prototypes &amp; Decision Boards</div>
+            <div class="about-controls-meta">Build local sandboxed HTML previews and Decision Boards on request.</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-prototypes" data-voice-cap="htmlPrototypes" type="button" role="switch" aria-label="Prototypes and Decision Boards" aria-checked="false">OFF</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Local Mac actions</div>
+            <div class="about-controls-meta">Open apps or links, control playback, and add reminders (safe local verbs only).</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-desktop" data-voice-cap="desktopControl" type="button" role="switch" aria-label="Local Mac actions" aria-checked="false">OFF</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Clipboard on request</div>
+            <div class="about-controls-meta">Read or copy clipboard text when you explicitly ask.</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-clipboard" data-voice-cap="clipboard" type="button" role="switch" aria-label="Clipboard on request" aria-checked="false">OFF</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
+            <div class="about-controls-copy">Labs: Lyria music</div>
+            <div class="about-controls-meta">Generate hold music or tracks steered by your meetings (Lyria 3.5).</div>
+          </div>
+          <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-cap-music" data-voice-cap="music" type="button" role="switch" aria-label="Labs: Lyria music" aria-checked="false">OFF</button>
+        </div>
+        <div class="about-controls-meta">Meeting memory, calendar, preps, and live meeting doc reads are always available. Meeting doc edits and agent delegation require your click to approve in the Voice HUD.</div>
         <dialog class="voice-consent-dialog" id="settings-voice-consent" aria-labelledby="settings-voice-consent-title" aria-describedby="settings-voice-consent-description">
           <div class="voice-consent-card">
             <h2 id="settings-voice-consent-title">Turn on Voice?</h2>

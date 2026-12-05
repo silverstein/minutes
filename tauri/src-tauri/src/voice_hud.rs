@@ -8,7 +8,16 @@ use tauri::Manager;
 pub(crate) const LABEL: &str = "voice-hud";
 pub(crate) const SIZE: (f64, f64) = (320.0, 52.0);
 const PREVIEW_HEIGHT: f64 = 94.0;
+const REVIEW_HEIGHT: f64 = 152.0;
 const EXPANDED_HEIGHT: f64 = 244.0;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingReview {
+    id: u64,
+    title: String,
+    summary: String,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +31,7 @@ pub(crate) struct Snapshot {
     tool_started_ms: Option<i64>,
     output_device: Option<String>,
     virtual_output: bool,
+    pending_review: Option<PendingReview>,
 }
 
 impl Default for Snapshot {
@@ -36,6 +46,7 @@ impl Default for Snapshot {
             tool_started_ms: None,
             output_device: None,
             virtual_output: false,
+            pending_review: None,
         }
     }
 }
@@ -208,9 +219,14 @@ pub(crate) fn event(
             .into();
             session.snapshot.tool_started_ms = Some(chrono::Utc::now().timestamp_millis());
         }
-        Event::ToolResult { .. } | Event::Review { .. } => {
+        Event::ToolResult { .. } => {
             session.snapshot.detail.clear();
             session.snapshot.tool_started_ms = None;
+        }
+        Event::Review { proposal } => {
+            session.snapshot.detail.clear();
+            session.snapshot.tool_started_ms = None;
+            session.snapshot.pending_review = Some(format_pending_review(proposal));
         }
         _ => return true,
     }
@@ -337,12 +353,104 @@ pub(crate) fn cmd_voice_hud_ready(hud: tauri::State<VoiceHud>) -> Snapshot {
         .clone()
 }
 
+#[cfg(feature = "voice-live")]
+fn format_pending_review(
+    proposal: &minutes_core::interaction::authority::Proposal,
+) -> PendingReview {
+    let op = proposal.action.operation.as_str();
+    let title = match op {
+        "add_meeting_doc_note" => "Add note to meeting doc?",
+        "add_meeting_doc_agenda" => "Add agenda item?",
+        "decide_meeting_doc_item" => "Update meeting doc decision?",
+        "add_note" => "Save meeting note?",
+        "ask_agent" => "Ask coding agent?",
+        _ => "Approve Voice action?",
+    }
+    .to_string();
+    let extracted = serde_json::from_str::<serde_json::Value>(&proposal.action.payload)
+        .ok()
+        .and_then(|v| {
+            v.get("text")
+                .or_else(|| v.get("question"))
+                .or_else(|| v.get("approved_question"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    let action = v.get("action").and_then(serde_json::Value::as_str)?;
+                    let item_id = v.get("item_id").and_then(serde_json::Value::as_str)?;
+                    let section = v
+                        .get("section")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("decisions");
+                    Some(format!("{action} {item_id} in {section}"))
+                })
+        })
+        .unwrap_or_else(|| proposal.action.payload.clone());
+    let summary: String = extracted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect();
+    PendingReview {
+        id: proposal.id,
+        title,
+        summary,
+    }
+}
+
+#[tauri::command]
+pub(crate) fn cmd_resolve_voice_review(
+    app: tauri::AppHandle,
+    state: tauri::State<crate::commands::AppState>,
+    proposal_id: u64,
+    approve: bool,
+) -> Result<(), String> {
+    #[cfg(feature = "voice-live")]
+    {
+        let cmd = if approve {
+            format!("/approve {proposal_id}")
+        } else {
+            "/reject".to_string()
+        };
+        let slot = state
+            .voice_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = slot.as_ref() {
+            session.send_text(&cmd);
+        } else {
+            return Err("No active Voice session.".into());
+        }
+        drop(slot);
+        let hud = app.state::<VoiceHud>();
+        let mut session = hud.0.lock().unwrap_or_else(|e| e.into_inner());
+        if session
+            .snapshot
+            .pending_review
+            .as_ref()
+            .is_some_and(|r| r.id == proposal_id)
+        {
+            session.snapshot.pending_review = None;
+            publish(&app, &mut session.snapshot);
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "voice-live"))]
+    {
+        let _ = (app, state, proposal_id, approve);
+        Err("Desktop Voice is unavailable in this build.".into())
+    }
+}
+
 #[tauri::command]
 pub(crate) fn cmd_voice_hud_resize(app: tauri::AppHandle, layout: &str) -> Result<(), String> {
     let window = app.get_webview_window(LABEL).ok_or("Voice HUD is closed")?;
     let height = match layout {
         "compact" => SIZE.1,
         "preview" => PREVIEW_HEIGHT,
+        "review" => REVIEW_HEIGHT,
         "expanded" => EXPANDED_HEIGHT,
         _ => return Err("Unknown Voice HUD layout".into()),
     };
@@ -386,5 +494,47 @@ mod tests {
         assert_eq!(text, "Good morning.");
         transcript(&mut text, &"字".repeat(1201), true, false);
         assert_eq!(text.chars().count(), 1200);
+    }
+
+    #[test]
+    fn format_pending_review_extracts_title_and_summary() {
+        use minutes_core::interaction::authority::{Action, Proposal};
+
+        let make = |id: u64, op: &str, payload: &str| Proposal {
+            id,
+            action: Action {
+                operation: op.into(),
+                account: "local".into(),
+                recipient_or_target: "meeting-doc".into(),
+                payload: payload.into(),
+            },
+            expires_at_ms: 120_000,
+            policy_generation: 1,
+        };
+
+        let note = format_pending_review(&make(
+            7,
+            "add_meeting_doc_note",
+            r#"{"text":"Ship   v0.36\nnext week"}"#,
+        ));
+        assert_eq!(note.id, 7);
+        assert_eq!(note.title, "Add note to meeting doc?");
+        assert_eq!(note.summary, "Ship v0.36 next week");
+
+        let decision = format_pending_review(&make(
+            8,
+            "decide_meeting_doc_item",
+            r#"{"action":"accept","item_id":"d2","section":"decisions"}"#,
+        ));
+        assert_eq!(decision.title, "Update meeting doc decision?");
+        assert_eq!(decision.summary, "accept d2 in decisions");
+
+        let agent = format_pending_review(&make(
+            9,
+            "ask_agent",
+            r#"{"question":"Check why CI failed"}"#,
+        ));
+        assert_eq!(agent.title, "Ask coding agent?");
+        assert_eq!(agent.summary, "Check why CI failed");
     }
 }

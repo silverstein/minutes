@@ -71,6 +71,26 @@ Setup: [Codex, Gemini CLI, and Claude Desktop](docs/integration/clients.md#any-m
 Claude Code · Codex · Cursor · OpenCode · Pi · Gemini CLI · Claude Desktop ·
 Mistral Vibe · Cowork · Dispatch · Obsidian · Logseq · any MCP client
 
+## Live Terminal Cockpit & Meeting Room
+
+Watch live transcripts, approve agent-proposed decisions in one keystroke, and search your meeting memory without leaving the terminal.
+
+<p align="center">
+  <img src="docs/assets/minutes-cockpit-live.png" alt="minutes-tui live terminal cockpit showing live transcript, Braille audio stream, live Markdown meeting doc with contradiction alert, agenda meter, and one-keystroke agent proposals" width="820">
+</p>
+
+- **Interactive Terminal Cockpit (`tooling/minutes-tui/`, Labs):** Built on [`vercel-labs/tui`](https://github.com/vercel-labs/tui) — split live transcript + Braille audio waveform, rendered Markdown Live Meeting Doc, 1-keystroke `a`/`d` proposal accept/dismiss, fuzzy Meetings archive (`/`), Pulse & Commitments tab (`4`), and `Ctrl+K` Command Palette. Strictly failure-isolated: reads only `~/.minutes/live-doc/meeting-doc.json` and CLI/JSON output.
+- **Meeting Room (`minutes room --doc` & `minutes doc watch`):** Opens a read-only live transcript pane, a live Meeting Doc pane (user-owned `notes` and `agenda`, citation-backed agent `outline`, `advice`, `questions`, and `decisions`), and your agent pane in [Rex](docs/integration/rex.md) or herdr.
+
+```bash
+# Try the interactive terminal cockpit right now (Node 24+)
+cd tooling/minutes-tui && npm install
+npm run demo          # Interactive demo (or `npm start` for your real local meetings)
+
+# Or open a live transcript + meeting doc + agent workspace in Rex/herdr
+minutes room --doc
+```
+
 ## How it compares
 
 | Workflow | Granola | Otter.ai | Anarlog (formerly Hyprnote) | Minutes |
@@ -96,8 +116,9 @@ quality. See the full [persona notes](docs/personas.md).
 
 | Surface | What it provides | Docs |
 |---|---|---|
-| Desktop app | Menu bar capture, dictation, Recall, documents, and Coach. | [Install](docs/install.md#desktop-app) |
-| CLI (60 commands) | Local recording, processing, search, import, and automation. | [Commands](docs/features.md) |
+| Desktop app | Menu bar capture, dictation, protected Voice HUD, Recall, documents, and Coach. | [Install](docs/install.md#desktop-app) |
+| Terminal cockpit (Labs) | Interactive `vercel-labs/tui` live transcript, Meeting Doc, fuzzy archive, and commitments. | [Cockpit README](tooling/minutes-tui/README.md) |
+| CLI (60 commands) | Local recording, processing, live Meeting Doc (`minutes doc`), `minutes room`, search, and automation. | [Commands](docs/features.md) |
 | MCP server (34 tools) | Local meeting tools and resources for any MCP client. | [MCP reference](docs/integration/agent-integrations.md) |
 | Claude Code plugin (23 skills) | Prep, capture, live help, debrief, and memory workflows. | [Client setup](docs/integration/clients.md#claude-code-plugin) |
 | SDK | TypeScript access to meeting files without MCP. | [Agent architecture](docs/architecture/README.md#building-your-own-agent-on-minutes) |
@@ -110,10 +131,9 @@ See [dictation behavior and evaluation boundaries](docs/design/dictation-experie
 
 ## Voice Live
 
-Voice Live's optional local-agent handoff prepares bounded recent dialogue and
-already-shared evidence while you talk. The exact context is included in the
-existing local review before dispatch. It uses your configured agent CLI and
-authentication; context preparation needs no OpenAI API key or model request.
+Talk directly to your meeting memory, calendar, and live Meeting Doc with **Gemini 4 Live** (default `minimal` mode for ~0.39s turns, or `low`/`medium`/`high` async reasoning) from either `minutes talk` in the terminal or the protected **Desktop Voice HUD** (with Settings, consent gate, and global shortcut).
+
+Voice Live can read your live Meeting Doc, propose notes/agenda/decision updates behind local host review, and optionally hand off bounded recent dialogue and already-shared evidence to your local coding agent (`claude`/`codex`) with exact host approval before dispatch. Context preparation uses your configured local agent CLI and needs no extra OpenAI key.
 See [voice delegation context](docs/architecture/voice-continuity-integration.md#voice-delegation-context)
 for disclosure, truncation, and verification boundaries.
 
@@ -154,6 +174,8 @@ See the [security documentation](docs/security/) and
 ## Docs
 
 - [Features and commands](docs/features.md)
+- [Live Terminal Cockpit (Labs)](tooling/minutes-tui/README.md)
+- [Rex & terminal meeting rooms](docs/integration/rex.md)
 - [Install, setup, updating, and troubleshooting](docs/install.md)
 - [Agent and MCP client integrations](docs/integration/clients.md)
 - [Phone voice memo pipeline](docs/phone-voice-memo-pipeline.md)

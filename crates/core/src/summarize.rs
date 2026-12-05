@@ -996,6 +996,7 @@ pub fn speaker_mapping_model_hint(config: &Config) -> String {
 //   "gemini"   → `gemini -p -` (Gemini CLI)
 //   "opencode" → `opencode run --file <prompt-file> ...` (OpenCode CLI)
 //   "pi"       → `pi --no-session --no-tools -p @<prompt-file>` (Pi coding agent)
+//   "fx"       → `fx ask --no-save` (Vercel Labs fx CLI, prompt on stdin)
 //   "agent"    → `agent -p --mode ask --output-format text --trust <prompt>` (Cursor Agent CLI)
 //   Any other → treated as a command that accepts a prompt on stdin
 //
@@ -1052,6 +1053,7 @@ pub(crate) fn resolve_agent_path(cmd: &str) -> String {
         home.join(".cargo/bin"),
         home.join(".local/bin"),
         home.join(".opencode/bin"),
+        home.join(".fx/bin"),
         home.join(".npm-global/bin"),
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
@@ -1814,6 +1816,20 @@ fn prepare_agent_invocation(
             ],
             stdin_payload: None,
             cleanup_path: Some(prompt_path),
+        });
+    }
+
+    // Vercel Labs `fx` CLI: non-interactive `fx ask --no-save` reads the prompt
+    // from stdin and keeps fx's fail-closed permission engine intact (never
+    // passes `--full-access` or `--yolo`, so untrusted transcripts cannot
+    // trigger write/shell tools). `--no-save` keeps one-off summarization turns
+    // out of the user's persistent fx session history.
+    if matches_agent_binary(agent_cmd, "fx") {
+        return Ok(AgentInvocation {
+            cmd: agent_cmd.to_string(),
+            args: vec!["ask".into(), "--no-save".into()],
+            stdin_payload: Some(prompt.as_bytes().to_vec()),
+            cleanup_path: None,
         });
     }
 
@@ -4933,6 +4949,32 @@ PARTICIPANTS:
             .any(|w| w[0] == "--mode" && w[1] == "ask"));
         assert!(lean.args.iter().any(|a| a == "--trust"));
         assert!(!lean.args.iter().any(|a| a == "--force" || a == "--yolo"));
+    }
+
+    #[test]
+    fn prepare_agent_invocation_for_fx_uses_ask_no_save_without_full_access() {
+        let invocation =
+            prepare_agent_invocation("fx", "summarize this meeting", &[], false).unwrap();
+        assert_eq!(invocation.cmd, "fx");
+        assert_eq!(invocation.args, vec!["ask", "--no-save"]);
+        assert_eq!(
+            invocation.stdin_payload.as_deref(),
+            Some(b"summarize this meeting".as_slice())
+        );
+        assert!(invocation.cleanup_path.is_none());
+        assert!(!invocation
+            .args
+            .iter()
+            .any(|a| a == "--full-access" || a == "--yolo" || a == "--auto"));
+
+        let via_path =
+            prepare_agent_invocation("/Users/example/.fx/bin/fx", "lean prompt", &[], true)
+                .unwrap();
+        assert_eq!(via_path.cmd, "/Users/example/.fx/bin/fx");
+        assert_eq!(via_path.args, vec!["ask", "--no-save"]);
+
+        let exe_case = prepare_agent_invocation("FX.EXE", "win prompt", &[], false).unwrap();
+        assert_eq!(exe_case.args, vec!["ask", "--no-save"]);
     }
 
     #[test]

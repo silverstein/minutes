@@ -210,6 +210,35 @@ fn standard_profile_retains_scheduling_and_unknown_models_are_explicit() {
 }
 
 #[test]
+fn gemini_4_live_selects_profile_by_thinking_level_on_v1beta() {
+    assert_eq!(
+        LiveProfile::gemini("gemini-4-live").unwrap(),
+        LiveProfile::Standard
+    );
+    assert_eq!(
+        LiveProfile::gemini_with_thinking("models/gemini-4-live", "minimal").unwrap(),
+        LiveProfile::Standard
+    );
+    for level in ["low", "medium", "high"] {
+        assert_eq!(
+            LiveProfile::gemini_with_thinking("gemini-4-live", level).unwrap(),
+            LiveProfile::AsyncReasoning
+        );
+    }
+    assert!(LiveProfile::gemini_with_thinking("gemini-4-live", "turbo").is_err());
+    assert!(!LiveProfile::gemini_uses_v1alpha("gemini-4-live"));
+    assert!(LiveProfile::gemini_uses_v1alpha(
+        "gemini-3.8-live-extended-thinking"
+    ));
+    assert!(LiveProfile::gemini_supports_thinking_config(
+        "gemini-4-live"
+    ));
+    assert!(!LiveProfile::gemini_supports_thinking_config(
+        "gemini-3.8-live"
+    ));
+}
+
+#[test]
 fn reasoning_is_not_idle_after_turn_complete_or_playback_stop() {
     let mut activity = LiveActivity::new(LiveProfile::AsyncReasoning);
     activity.user_input_started();

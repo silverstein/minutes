@@ -1211,10 +1211,13 @@ pub struct VoiceLiveConfig {
     pub shortcut: String,
     /// Realtime provider. Phase 1 supports only "gemini".
     pub provider: String,
-    /// Model id, e.g. "gemini-3.8-live".
+    /// Model id, e.g. "gemini-4-live" (unified fast + background thinking) or
+    /// "gemini-3.8-live".
     pub model: String,
-    /// Reasoning depth for the extended-thinking Live model: low, medium, high.
-    /// Ignored for the standard Live model, which does not accept this field.
+    /// Reasoning depth for Live models that support `thinkingConfig`:
+    /// "minimal" (default on gemini-4-live for ~0.39s snap responses),
+    /// or "low", "medium", "high" for native background reasoning.
+    /// Ignored for `gemini-3.8-live`.
     pub thinking_level: String,
     /// Name of the environment variable holding the provider API key.
     pub api_key_env: String,
@@ -1350,8 +1353,8 @@ impl Default for VoiceLiveConfig {
             shortcut_enabled: false,
             shortcut: "CmdOrCtrl+Alt+Shift+V".into(),
             provider: "gemini".into(),
-            model: "gemini-3.8-live".into(),
-            thinking_level: "medium".into(),
+            model: "gemini-4-live".into(),
+            thinking_level: "minimal".into(),
             api_key_env: "GEMINI_API_KEY".into(),
             language: "en-US".into(),
             allow_cloud: false,

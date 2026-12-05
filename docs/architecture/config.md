@@ -406,7 +406,8 @@ Push-to-talk conversation with a realtime speech model over your meeting memory,
 | `enabled` | `false` | Master switch for the CLI command and, later, the desktop shortcut |
 | `allow_cloud` | `false` | Explicit acknowledgement that microphone audio and tool results go to the provider |
 | `provider` | `"gemini"` | Realtime provider. Only `"gemini"` today |
-| `model` | `"gemini-3.8-live"` | Model id |
+| `model` | `"gemini-4-live"` | Model id (`"gemini-4-live"`, `"gemini-3.8-live"`, or `"gemini-3.8-live-extended-thinking"`) |
+| `thinking_level` | `"minimal"` | Reasoning depth for models that support `thinkingConfig`: `"minimal"` (default fast snap-response on `gemini-4-live`), `"low"`, `"medium"`, or `"high"` |
 | `api_key_env` | `"GEMINI_API_KEY"` | Name of the environment variable holding the API key. The key itself is never stored in config |
 | `language` | `"en-US"` | BCP-47 language for transcription and speech |
 | `tool_scheduling` | `"when_idle"` | Deliver async tool results after the model finishes speaking (`"when_idle"`) or immediately (`"interrupt"`) |

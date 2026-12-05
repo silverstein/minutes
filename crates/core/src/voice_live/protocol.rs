@@ -82,13 +82,28 @@ pub struct SessionSetup {
 }
 
 impl SessionSetup {
+    fn effective_thinking_level(&self) -> String {
+        let model = self
+            .model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(self.model.trim());
+        let level = self.thinking_level.trim().to_ascii_lowercase();
+        if model.eq_ignore_ascii_case("gemini-3.8-live-extended-thinking")
+            && (level.is_empty() || level == "minimal")
+        {
+            "medium".into()
+        } else {
+            level
+        }
+    }
+
     pub fn profile(&self) -> Result<LiveProfile, VoiceLiveError> {
-        let profile = LiveProfile::gemini(&self.model).map_err(VoiceLiveError::Connect)?;
+        let level = self.effective_thinking_level();
+        let profile = LiveProfile::gemini_with_thinking(&self.model, &level)
+            .map_err(VoiceLiveError::Connect)?;
         if profile == LiveProfile::AsyncReasoning
-            && !matches!(
-                self.thinking_level.to_ascii_lowercase().as_str(),
-                "low" | "medium" | "high"
-            )
+            && !matches!(level.as_str(), "low" | "medium" | "high")
         {
             return Err(VoiceLiveError::Connect(
                 "thinking_level must be low, medium or high".into(),
@@ -130,9 +145,11 @@ impl SessionSetup {
         if !self.function_declarations.is_empty() {
             setup["tools"] = json!([{ "functionDeclarations": declarations }]);
         }
-        if profile == LiveProfile::AsyncReasoning {
-            setup["generationConfig"]["thinkingConfig"] =
-                json!({"thinkingLevel": self.thinking_level.to_ascii_uppercase()});
+        if LiveProfile::gemini_supports_thinking_config(&self.model) {
+            let level = self.effective_thinking_level().to_ascii_uppercase();
+            if profile == LiveProfile::AsyncReasoning || level == "MINIMAL" {
+                setup["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": level});
+            }
         }
         if self.manual_activity {
             setup["realtimeInputConfig"] =
@@ -182,7 +199,7 @@ impl LiveClient {
                 .function_declaration(declaration.clone())
                 .map_err(VoiceLiveError::Connect)?;
         }
-        let endpoint = if profile == LiveProfile::AsyncReasoning {
+        let endpoint = if LiveProfile::gemini_uses_v1alpha(&setup.model) {
             THINKING_WS_BASE
         } else {
             LIVE_WS_BASE
@@ -1198,7 +1215,15 @@ mod tests {
                 "MEDIUM"
             );
         }
+        // Inherited default ("minimal") maps to MEDIUM for 3.8 extended thinking;
+        // truly invalid values still fail validation.
         setup.thinking_level = "minimal".into();
+        assert_eq!(setup.profile().unwrap(), LiveProfile::AsyncReasoning);
+        assert_eq!(
+            setup.to_json()["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MEDIUM"
+        );
+        setup.thinking_level = "invalid".into();
         assert!(setup.profile().is_err());
     }
 
@@ -1455,6 +1480,113 @@ mod tests {
             "missing facts or attribution: {answer}"
         );
         println!("input={input:?} before_result={before_result:?} answer={answer:?}");
+    }
+
+    #[test]
+    fn gemini_4_live_setup_switches_cleanly_between_minimal_and_thinking() {
+        let mut setup = SessionSetup {
+            model: "gemini-4-live".into(),
+            api_key: "fixture-never-used".into(),
+            thinking_level: "minimal".into(),
+            system_instruction: String::new(),
+            function_declarations: vec![
+                json!({"name":"lookup","behavior":"NON_BLOCKING","parameters":{"type":"object"}}),
+            ],
+            language: "en-US".into(),
+            manual_activity: true,
+            voice_name: "Charon".into(),
+            proactive_audio: false,
+            start_sensitivity: String::new(),
+            end_sensitivity: String::new(),
+            resume_handle: None,
+        };
+        assert_eq!(setup.profile().unwrap(), LiveProfile::Standard);
+        let fast = setup.to_json();
+        assert_eq!(fast["setup"]["model"], "models/gemini-4-live");
+        assert_eq!(
+            fast["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MINIMAL"
+        );
+        assert!(fast["setup"].get("proactivity").is_none());
+
+        setup.thinking_level = "low".into();
+        assert_eq!(setup.profile().unwrap(), LiveProfile::AsyncReasoning);
+        let thinking = setup.to_json();
+        assert_eq!(
+            thinking["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+        assert_eq!(
+            thinking["setup"]["tools"][0]["functionDeclarations"][0]["behavior"],
+            "NON_BLOCKING"
+        );
+        assert_eq!(thinking["setup"]["proactivity"]["proactiveAudio"], true);
+
+        setup.thinking_level = "bogus".into();
+        assert!(setup.profile().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires GEMINI_API_KEY and makes two small Gemini 4 Live requests"]
+    fn live_gemini_4_fast_and_thinking_smoke() {
+        let key = std::env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY");
+        for (level, expect_idle_status) in [("minimal", false), ("low", true)] {
+            let setup = SessionSetup {
+                model: "gemini-4-live".into(),
+                thinking_level: level.into(),
+                api_key: key.clone(),
+                system_instruction: "Reply in under eight words.".into(),
+                function_declarations: Vec::new(),
+                language: "en-US".into(),
+                voice_name: String::new(),
+                manual_activity: true,
+                proactive_audio: false,
+                start_sensitivity: String::new(),
+                end_sensitivity: String::new(),
+                resume_handle: None,
+            };
+            let client = LiveClient::connect(&setup).expect("connect gemini-4-live");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut sent = false;
+            let mut out = String::new();
+            let mut saw_idle = false;
+            let mut saw_audio = false;
+            while std::time::Instant::now() < deadline {
+                match client.inbox.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ServerEvent::SetupComplete) if !sent => {
+                        client
+                            .send_text_turn("Say hello from Gemini 4 Live.")
+                            .unwrap();
+                        sent = true;
+                    }
+                    Ok(ServerEvent::Audio(bytes)) if !bytes.is_empty() => saw_audio = true,
+                    Ok(ServerEvent::OutputTranscript(t)) => out.push_str(&t),
+                    Ok(ServerEvent::InteractionStatus(ProviderActivity::Idle)) if sent => {
+                        saw_idle = true;
+                        break;
+                    }
+                    Ok(ServerEvent::TurnComplete) if sent && !expect_idle_status && saw_audio => {
+                        break;
+                    }
+                    Ok(ServerEvent::Error(e) | ServerEvent::Closed(e)) => {
+                        panic!("gemini-4-live ({level}) failed: {e}");
+                    }
+                    _ => {}
+                }
+            }
+            client.close();
+            assert!(saw_audio, "gemini-4-live ({level}) produced no audio");
+            assert!(
+                !out.trim().is_empty(),
+                "gemini-4-live ({level}) produced no output transcript"
+            );
+            if expect_idle_status {
+                assert!(
+                    saw_idle,
+                    "gemini-4-live ({level}) did not emit interactionStatus=IDLE"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2114,5 +2246,48 @@ mod tests {
             decode_events(r#"{"interaction_status":"IDLE"}"#)[0],
             ServerEvent::InteractionStatus(ProviderActivity::Idle)
         ));
+    }
+
+    #[test]
+    fn extended_thinking_3_8_maps_missing_or_minimal_level_to_medium() {
+        for raw_level in ["", "minimal", "MINIMAL"] {
+            let setup = SessionSetup {
+                model: "gemini-3.8-live-extended-thinking".into(),
+                thinking_level: raw_level.into(),
+                api_key: "test".into(),
+                system_instruction: "be brief".into(),
+                function_declarations: vec![],
+                language: "en-US".into(),
+                voice_name: "Sulafat".into(),
+                manual_activity: false,
+                proactive_audio: false,
+                start_sensitivity: String::new(),
+                end_sensitivity: String::new(),
+                resume_handle: None,
+            };
+            assert_eq!(setup.profile().unwrap(), LiveProfile::AsyncReasoning);
+            let json = setup.to_json();
+            assert_eq!(
+                json["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "MEDIUM"
+            );
+        }
+
+        // Invalid explicit levels must still fail validation.
+        let invalid = SessionSetup {
+            model: "gemini-3.8-live-extended-thinking".into(),
+            thinking_level: "bogus".into(),
+            api_key: "test".into(),
+            system_instruction: "be brief".into(),
+            function_declarations: vec![],
+            language: "en-US".into(),
+            voice_name: "Sulafat".into(),
+            manual_activity: false,
+            proactive_audio: false,
+            start_sensitivity: String::new(),
+            end_sensitivity: String::new(),
+            resume_handle: None,
+        };
+        assert!(invalid.profile().is_err());
     }
 }

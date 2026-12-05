@@ -104,8 +104,11 @@ pub fn preflight(config: &Config) -> Result<(), VoiceLiveError> {
             provider: config.voice_live.provider.clone(),
         });
     }
-    crate::interaction::live::LiveProfile::gemini(&config.voice_live.model)
-        .map_err(VoiceLiveError::Connect)?;
+    crate::interaction::live::LiveProfile::gemini_with_thinking(
+        &config.voice_live.model,
+        &config.voice_live.thinking_level,
+    )
+    .map_err(VoiceLiveError::Connect)?;
     api_key(config)?;
     refuse_if_microphone_busy()
 }
@@ -187,6 +190,7 @@ pub fn system_prompt(config: &Config, names: &NameIndex, brain: bool) -> String 
         p.push_str("Artifact references. prototype_id identifies the artifact; job_id and call_id identify tool execution and are never interchangeable. If a receipt was interrupted or the ID is uncertain, call list_prototypes. A reference error returns available artifacts for recovery: inspect the matching exact ID, then set the freshly observed control. Do not claim a slider is unsupported, rebuild it, or switch to app controls merely because an artifact ID was wrong. Never invent an app window_id; inspect the named app without one first.\n\n");
     }
     p.push_str("Note destinations. add_note writes a Minutes meeting annotation, not Apple Notes. When explicitly asked for a new Apple Notes document, use create_apple_note if available. Do not silently substitute a different destination. A receipt with AwaitingApproval is only a proposal, not a saved note.\n\n");
+    p.push_str("Live meeting doc. Use read_meeting_doc to inspect the active or frozen meeting doc (notes, agenda, outline, advice, proposed questions, and draft decisions). On explicit request, use add_meeting_doc_note, add_meeting_doc_agenda, or decide_meeting_doc_item with exact item IDs from read_meeting_doc; those writes require local host review before taking effect.\n\n");
     if config.voice_live.ask_agent {
         p.push_str("Personal review queue. For 'PRs waiting for my review', call read_pull_requests with review_requested=true now. Omit repository unless Mat named one. The host resolves the authenticated user, so no GitHub username or repository clarification is needed. Do not send PR filters through the repository-name query field or substitute Minutes' open PR list.\n\n");
     }
@@ -202,7 +206,10 @@ pub fn system_prompt(config: &Config, names: &NameIndex, brain: bool) -> String 
         p.push_str("Spoken acknowledgment for slow generation. For EVERY new request that will call make_music or build_prototype, first SPEAK one brief acknowledgment of that specific request, then call the tool in the same turn. This applies equally to a second request while another job is pending: a tool call or terminal status is not an audible answer. For example, when asked for hold music while a board is building, say 'Yes, I'll make the hold music while the board builds,' then call make_music immediately. Do not silently call the tool and wait for its result, wait for the other job, ask for another confirmation, or claim either job has finished. Acknowledge each request only once; do not narrate repeated progress ticks. If the user interrupts, answer the new request without replaying the old acknowledgment.\n\n");
     }
     let native_thinking = matches!(
-        crate::interaction::live::LiveProfile::gemini(&config.voice_live.model),
+        crate::interaction::live::LiveProfile::gemini_with_thinking(
+            &config.voice_live.model,
+            &config.voice_live.thinking_level,
+        ),
         Ok(crate::interaction::live::LiveProfile::AsyncReasoning)
     );
     if native_thinking {
@@ -552,7 +559,23 @@ mod tests {
         assert!(!c.voice_live.allow_cloud);
         assert!(c.voice_live.voice_name.is_empty());
         assert!(c.voice_live.persona.is_empty());
-        assert_eq!(c.voice_live.model, "gemini-3.8-live");
+        assert_eq!(c.voice_live.model, "gemini-4-live");
+        assert_eq!(c.voice_live.thinking_level, "minimal");
         assert_eq!(c.voice_live.api_key_env, "GEMINI_API_KEY");
+    }
+
+    #[test]
+    fn gemini_4_live_prompt_reflects_fast_vs_native_thinking_modes() {
+        let mut config = Config::default();
+        let names = NameIndex::default();
+        // Default gemini-4-live + minimal uses fast Standard mode with think_deeply available.
+        let fast_prompt = system_prompt(&config, &names, false);
+        assert!(fast_prompt.contains("active voice model is gemini-4-live."));
+        assert!(fast_prompt.contains("Extended thinking is available through think_deeply"));
+
+        // Setting thinking_level = "low" enables native background reasoning on gemini-4-live.
+        config.voice_live.thinking_level = "low".into();
+        let thinking_prompt = system_prompt(&config, &names, false);
+        assert!(thinking_prompt.contains("native background reasoning at low depth"));
     }
 }

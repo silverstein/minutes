@@ -748,7 +748,7 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
     let label = validate_label(&args.label)?;
     if let Some(ref s) = args.doc_session {
         if s.chars().any(|c| c.is_control()) {
-            bail!("--session cannot contain control characters");
+            bail!("--doc-session cannot contain control characters");
         }
     }
     let env = HostEnv::detect();

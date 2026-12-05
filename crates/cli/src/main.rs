@@ -2864,7 +2864,7 @@ fn main() -> Result<()> {
                 agent: args.agent,
                 no_agent: args.no_agent,
                 with_doc: args.doc,
-                doc_session: args.session,
+                doc_session: args.doc_session,
                 cwd: args.cwd,
                 print_resume_rule: args.print_resume_rule,
                 dry_run: args.dry_run,
@@ -10549,7 +10549,7 @@ mod tests {
                 assert_eq!(args.label, "meeting");
                 assert!(!args.no_agent);
                 assert!(!args.doc);
-                assert!(args.session.is_none());
+                assert!(args.doc_session.is_none());
                 assert!(!args.print_resume_rule);
                 assert!(!args.dry_run);
             }
@@ -10568,7 +10568,7 @@ mod tests {
             "--agent",
             "claude --model sonnet",
             "--doc",
-            "--session",
+            "--doc-session",
             "capture-7",
             "--dry-run",
             "--json",
@@ -10581,7 +10581,7 @@ mod tests {
                 assert_eq!(args.label, "standup");
                 assert_eq!(args.agent.as_deref(), Some("claude --model sonnet"));
                 assert!(args.doc);
-                assert_eq!(args.session.as_deref(), Some("capture-7"));
+                assert_eq!(args.doc_session.as_deref(), Some("capture-7"));
                 assert!(args.dry_run);
                 assert!(args.json);
             }
@@ -20766,7 +20766,7 @@ struct RoomCliArgs {
 
     /// Capture session ID to pass to `minutes doc watch` when `--doc` is enabled
     #[arg(long)]
-    session: Option<String>,
+    doc_session: Option<String>,
 
     /// Working directory for the agent pane (defaults to Minutes' managed room context directory)
     #[arg(long)]

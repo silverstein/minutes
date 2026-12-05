@@ -489,6 +489,17 @@ enum NoticeKind {
     ReadError,
 }
 
+/// High-level doc watcher status reported to terminal workspaces (OSC 7501).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchDocStatus {
+    /// Waiting for an active meeting doc (not created yet, deleted, or different session).
+    Waiting,
+    /// Actively watching an unfrozen meeting doc.
+    Live,
+    /// Watching a frozen meeting doc.
+    Frozen,
+}
+
 /// Outcome of one [`DocWatchState::step`] poll tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchStep {
@@ -557,7 +568,9 @@ impl DocWatchState {
                     );
                     self.last_notice = NoticeKind::ReadError;
                 }
-                return Ok(WatchStep::Continue { frozen: None });
+                return Ok(WatchStep::Continue {
+                    frozen: self.last_snapshot.as_ref().map(|s| s.frozen),
+                });
             }
         };
 
@@ -634,7 +647,9 @@ impl DocWatchState {
                     );
                     self.last_notice = NoticeKind::ReadError;
                 }
-                Ok(WatchStep::Continue { frozen: None })
+                Ok(WatchStep::Continue {
+                    frozen: self.last_snapshot.as_ref().map(|s| s.frozen),
+                })
             }
         }
     }
@@ -657,20 +672,23 @@ pub fn watch_doc(
     stop: &AtomicBool,
     out: &mut impl Write,
     err: &mut impl Write,
-    mut on_freeze_change: impl FnMut(bool),
+    mut on_status_change: impl FnMut(WatchDocStatus),
 ) -> Result<()> {
     let mut state = DocWatchState::new(options);
-    let mut last_reported_frozen: Option<bool> = None;
+    let mut last_reported: Option<WatchDocStatus> = None;
 
     while !stop.load(Ordering::Relaxed) {
         match state.step(store, session, out, err)? {
             WatchStep::Stop => break,
             WatchStep::Continue { frozen } => {
-                if let Some(is_frozen) = frozen {
-                    if last_reported_frozen != Some(is_frozen) {
-                        on_freeze_change(is_frozen);
-                        last_reported_frozen = Some(is_frozen);
-                    }
+                let next_status = match frozen {
+                    Some(true) => WatchDocStatus::Frozen,
+                    Some(false) => WatchDocStatus::Live,
+                    None => WatchDocStatus::Waiting,
+                };
+                if last_reported != Some(next_status) {
+                    on_status_change(next_status);
+                    last_reported = Some(next_status);
                 }
             }
         }
@@ -723,11 +741,19 @@ fn cmd_doc_watch(session: Option<&str>, store: &MeetingDocStore, config: &Config
         &stop,
         &mut stdout,
         &mut stderr,
-        |is_frozen| {
-            if is_frozen {
+        |doc_status| match doc_status {
+            WatchDocStatus::Frozen => {
                 status.report(program_status::State::Done, None, "Meeting doc frozen");
-            } else {
+            }
+            WatchDocStatus::Live => {
                 status.report(program_status::State::Working, None, "Watching meeting doc");
+            }
+            WatchDocStatus::Waiting => {
+                status.report(
+                    program_status::State::Working,
+                    None,
+                    "Waiting for meeting doc",
+                );
             }
         },
     )
@@ -1086,5 +1112,49 @@ mod tests {
             state.step(&store, None, &mut out, &mut err).unwrap(),
             WatchStep::Stop
         );
+    }
+
+    #[test]
+    fn watch_doc_resets_status_when_frozen_doc_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.init("s-1", Some("Weekly".into()), &[]).unwrap();
+
+        let opts = WatchOptions {
+            poll_interval: Duration::from_millis(5),
+            is_tty: false,
+            use_color: false,
+        };
+        let stop = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut transitions = Vec::new();
+
+        watch_doc(&store, None, opts, &stop, &mut out, &mut err, |status| {
+            transitions.push(status);
+            match status {
+                WatchDocStatus::Live => {
+                    store.freeze(None).unwrap();
+                }
+                WatchDocStatus::Frozen => {
+                    std::fs::remove_file(store.store_path()).unwrap();
+                }
+                WatchDocStatus::Waiting => {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            transitions,
+            vec![
+                WatchDocStatus::Live,
+                WatchDocStatus::Frozen,
+                WatchDocStatus::Waiting,
+            ]
+        );
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(err_str.contains("Waiting for active meeting doc"));
     }
 }

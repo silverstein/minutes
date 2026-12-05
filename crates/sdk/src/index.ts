@@ -68,3 +68,4 @@ export * from "./evidence.js";
 export * from "./decision-history.js";
 export * from "./identity.js";
 export * from "./hybrid-ranking.js";
+export * from "./ai-tools.js";

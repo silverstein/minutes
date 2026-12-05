@@ -50,6 +50,13 @@ impl ApprovalGate {
         self.pending.as_ref().map(|p| p.proposal.clone())
     }
 
+    pub fn pending_unapproved(&self) -> Option<Proposal> {
+        self.pending
+            .as_ref()
+            .filter(|p| !p.approved)
+            .map(|p| p.proposal.clone())
+    }
+
     pub fn propose(
         &mut self,
         action: Action,
@@ -97,6 +104,29 @@ impl ApprovalGate {
 
     pub fn reject_from_host(&mut self) {
         self.pending = None;
+    }
+
+    /// Reject any pending review and return it when it was still awaiting host
+    /// approval so the session can tell the model that proposal is gone.
+    pub fn reject_pending_unapproved(&mut self) -> Option<Proposal> {
+        self.pending
+            .take()
+            .filter(|p| !p.approved)
+            .map(|p| p.proposal)
+    }
+
+    /// Clear an unapproved proposal whose TTL has elapsed and return it so the
+    /// session can notify the model that the pending review expired.
+    pub fn expire_if_stale(&mut self, now_ms: u64) -> Option<Proposal> {
+        let expired = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !p.approved && now_ms >= p.proposal.expires_at_ms);
+        if expired {
+            self.pending.take().map(|p| p.proposal)
+        } else {
+            None
+        }
     }
 
     /// Moves the stored action out exactly once. Execute THESE bytes, not

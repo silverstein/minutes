@@ -362,6 +362,106 @@ signups get monthly.`}</code>
           </div>
         </Section>
 
+        <Section id="cockpit">
+          <SectionHeading
+            title="Live terminal cockpit & Voice Live."
+            muted="Watch the call, approve decisions, talk to your memory."
+          />
+          <p className="mt-6 max-w-[700px] text-[16px] leading-8 text-[var(--text-secondary)]">
+            Minutes stays out of your audio path while giving you live surfaces
+            built on plain CLI and JSON contracts: an interactive{" "}
+            <span className="font-mono text-[14px] text-[var(--text)]">vercel-labs/tui</span>{" "}
+            cockpit, multi-pane{" "}
+            <span className="font-mono text-[14px] text-[var(--text)]">minutes room --doc</span>{" "}
+            workspaces in Rex or herdr, and real-time Voice Live backed by Gemini 4 Live.
+          </p>
+          <div className="mt-10">
+            <Panel title="minutes-tui · vercel-labs/tui" meta="CLI/JSON · failure-isolated from capture">
+              <img
+                src="/images/minutes-cockpit-live.png"
+                alt="Minutes interactive terminal cockpit showing live speaker-colored transcript, Braille audio stream, rendered Markdown meeting doc with contradiction alert, agenda meter, and one-keystroke agent proposals"
+                className="w-full rounded-[8px] border border-[color:var(--border)]"
+              />
+            </Panel>
+          </div>
+          <div className="mt-6 grid gap-4 md:grid-cols-3">
+            <a
+              href="/resources/terminal-meeting-cockpit-and-live-notes"
+              className="group rounded-[12px] border border-[color:var(--border)] bg-[var(--bg-elevated)] p-6 hover:border-[color:var(--border-mid)]"
+            >
+              <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--accent)]">
+                Terminal cockpit (Labs)
+              </p>
+              <p className="mt-2 text-[17px] font-semibold text-[var(--text)]">
+                Live transcript, Braille audio, and fuzzy archive
+              </p>
+              <p className="mt-3 text-[14px] leading-7 text-[var(--text-secondary)]">
+                Mouse + keyboard immediate-mode TUI reading live JSON and CLI
+                output. Never touches capture or WAV buffers.
+              </p>
+              <p className="mt-4 text-[14px] text-[var(--text)]">
+                How the cockpit works{" "}
+                <span aria-hidden="true" className="inline-block group-hover:translate-x-0.5">
+                  →
+                </span>
+              </p>
+            </a>
+            <a
+              href="/resources/ai-meeting-notes-with-human-approval"
+              className="group rounded-[12px] border border-[color:var(--border)] bg-[var(--bg-elevated)] p-6 hover:border-[color:var(--border-mid)]"
+            >
+              <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--accent)]">
+                Live Meeting Docs
+              </p>
+              <p className="mt-2 text-[17px] font-semibold text-[var(--text)]">
+                Agents propose with citations; you accept or dismiss
+              </p>
+              <p className="mt-3 text-[14px] leading-7 text-[var(--text-secondary)]">
+                User-owned notes and agenda stay yours. Allowlisted agents write
+                outlines, advice, questions, and draft decisions behind one-keystroke review.
+              </p>
+              <p className="mt-4 text-[14px] text-[var(--text)]">
+                Read the ownership model{" "}
+                <span aria-hidden="true" className="inline-block group-hover:translate-x-0.5">
+                  →
+                </span>
+              </p>
+            </a>
+            <a
+              href="/resources/voice-ai-assistant-for-meetings"
+              className="group rounded-[12px] border border-[color:var(--border)] bg-[var(--bg-elevated)] p-6 hover:border-[color:var(--border-mid)]"
+            >
+              <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--accent)]">
+                Voice Live · Opt-in
+              </p>
+              <p className="mt-2 text-[17px] font-semibold text-[var(--text)]">
+                Talk to your meeting memory on Gemini 4 Live
+              </p>
+              <p className="mt-3 text-[14px] leading-7 text-[var(--text-secondary)]">
+                Protected Desktop Voice HUD or terminal{" "}
+                <span className="font-mono text-[13px] text-[var(--text)]">minutes talk</span>{" "}
+                with Meeting Doc tools and reviewed local-agent handoff.
+              </p>
+              <p className="mt-4 text-[14px] text-[var(--text)]">
+                Voice Live & privacy boundaries{" "}
+                <span aria-hidden="true" className="inline-block group-hover:translate-x-0.5">
+                  →
+                </span>
+              </p>
+            </a>
+          </div>
+          <div className="mt-8 flex flex-wrap items-center gap-3">
+            <CopyButton
+              label="Try the terminal cockpit demo"
+              cmd="cd tooling/minutes-tui && npm install && npm run demo"
+            />
+            <CopyButton
+              label="Open a live room in Rex/herdr"
+              cmd="minutes room --doc"
+            />
+          </div>
+        </Section>
+
         <Section id="local">
           <SectionHeading
             title="Recording and transcription run on your machine."

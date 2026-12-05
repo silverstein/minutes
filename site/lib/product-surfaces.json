@@ -14,6 +14,13 @@
     "activation": "Best for local operator workflows and scripting."
   },
   {
+    "name": "Terminal cockpit (Labs)",
+    "when": "User wants an interactive terminal UI for live transcripts, rendered Markdown Meeting Docs, one-keystroke proposal approval, fuzzy archive search, and commitments.",
+    "install": "cd tooling/minutes-tui && npm install && npm run demo",
+    "note": "Standalone Node 24+ package built on vercel-labs/tui. Reads ~/.minutes/live-doc/meeting-doc.json and Minutes CLI JSON output only; failure-isolated from audio capture and never queries restricted meetings.",
+    "activation": "Best for live terminal rooms alongside Claude Code, Codex, or Rex."
+  },
+  {
     "name": "Claude Code plugin",
     "when": "User works in Claude Code and wants meeting lifecycle skills and proactive hooks.",
     "install": "claude plugin marketplace add silverstein/minutes",

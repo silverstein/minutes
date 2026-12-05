@@ -2,7 +2,7 @@
 
 > Generated file. Do not edit by hand.
 > Source: manifest.json + crates/mcp/src/index.ts + site/lib/skills-catalog.json
-> Last generated: 2026-12-04
+> Last generated: 2026-12-05
 
 ## Product
 
@@ -40,6 +40,11 @@ Either way the extension always starts and lists its tools, so if something is m
   - Install: `brew tap silverstein/tap && brew install minutes`
   - Best for: Best for local operator workflows and scripting.
   - Notes: Also available via cargo install minutes-cli. Requires Rust + cmake for source builds. Linux needs libasound2-dev and libpipewire-0.3-dev.
+- Terminal cockpit (Labs)
+  - When: User wants an interactive terminal UI for live transcripts, rendered Markdown Meeting Docs, one-keystroke proposal approval, fuzzy archive search, and commitments.
+  - Install: `cd tooling/minutes-tui && npm install && npm run demo`
+  - Best for: Best for live terminal rooms alongside Claude Code, Codex, or Rex.
+  - Notes: Standalone Node 24+ package built on vercel-labs/tui. Reads ~/.minutes/live-doc/meeting-doc.json and Minutes CLI JSON output only; failure-isolated from audio capture and never queries restricted meetings.
 - Claude Code plugin
   - When: User works in Claude Code and wants meeting lifecycle skills and proactive hooks.
   - Install: `claude plugin marketplace add silverstein/minutes`

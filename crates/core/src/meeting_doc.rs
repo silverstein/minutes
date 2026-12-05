@@ -471,6 +471,97 @@ impl MeetingDoc {
             .collect()
     }
 
+    /// Return only the user-accepted open questions eligible for promotion
+    /// into canonical meeting notes.
+    pub fn accepted_questions(&self) -> Vec<&ProposedItem> {
+        self.questions
+            .items
+            .iter()
+            .filter(|item| item.status == ProposalStatus::Accepted)
+            .collect()
+    }
+
+    /// Render a human-approved summary block suitable for idempotent promotion
+    /// into a saved meeting markdown file.
+    ///
+    /// Includes ONLY user-authored `notes`, user-owned `agenda` items, and
+    /// explicitly accepted `decisions` and `questions` with their citations.
+    /// Unaccepted (`Proposed`) and `Dismissed` proposals, agent `outline`, and
+    /// ephemeral `advice` cards are never promoted.
+    pub fn render_approved_record_markdown(&self) -> Option<String> {
+        let decisions = self.accepted_decisions();
+        let questions = self.accepted_questions();
+        if self.notes.entries.is_empty()
+            && self.agenda.items.is_empty()
+            && decisions.is_empty()
+            && questions.is_empty()
+        {
+            return None;
+        }
+
+        let safe_session: String = self
+            .session_id
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"' && *c != '-')
+            .collect();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "<!-- minutes:approved-doc:start session=\"{safe_session}\" -->\n"
+        ));
+        out.push_str("## Live Meeting Doc (Human-Approved)\n\n");
+
+        if !self.notes.entries.is_empty() {
+            out.push_str("### Notes\n\n");
+            for entry in &self.notes.entries {
+                if let Some(elapsed) = &entry.elapsed {
+                    out.push_str(&format!("- {elapsed} {}\n", entry.text));
+                } else {
+                    out.push_str(&format!("- {}\n", entry.text));
+                }
+            }
+            out.push('\n');
+        }
+
+        if !self.agenda.items.is_empty() {
+            out.push_str("### Agenda\n\n");
+            for item in &self.agenda.items {
+                let mark = match item.status {
+                    AgendaStatus::Open => " ",
+                    AgendaStatus::Covered => "x",
+                    AgendaStatus::Skipped => "-",
+                };
+                let cite_suffix = format_citations_suffix(&item.citations);
+                out.push_str(&format!(
+                    "- [{mark}] {} ({}){cite_suffix}\n",
+                    item.text,
+                    item.status.as_str()
+                ));
+            }
+            out.push('\n');
+        }
+
+        if !decisions.is_empty() {
+            out.push_str("### Approved Decisions\n\n");
+            for item in decisions {
+                let cite_suffix = format_citations_suffix(&item.citations);
+                out.push_str(&format!("- {}{cite_suffix}\n", item.text));
+            }
+            out.push('\n');
+        }
+
+        if !questions.is_empty() {
+            out.push_str("### Approved Questions\n\n");
+            for item in questions {
+                let cite_suffix = format_citations_suffix(&item.citations);
+                out.push_str(&format!("- {}{cite_suffix}\n", item.text));
+            }
+            out.push('\n');
+        }
+
+        out.push_str("<!-- minutes:approved-doc:end -->");
+        Some(out)
+    }
+
     /// Return non-expired advice cards as of `now`.
     pub fn active_advice(&self, now: DateTime<Utc>) -> Vec<&AdviceCard> {
         self.advice
@@ -832,6 +923,207 @@ pub struct WriteOutcome {
     /// True if a direct out-of-band edit to `meeting-doc.md` was detected and
     /// overwritten from the authoritative store.
     pub projection_tamper_detected: bool,
+}
+
+/// Result of promoting human-approved Meeting Doc sections into a saved meeting.
+#[derive(Debug, Clone)]
+pub struct PromoteOutcome {
+    pub promoted_notes: usize,
+    pub promoted_agenda: usize,
+    pub promoted_decisions: usize,
+    pub promoted_questions: usize,
+    pub wrote: bool,
+    pub rendered: Option<String>,
+}
+
+/// One policy-authorized local memory item prepared for a live meeting doc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryPrepCard {
+    /// Human-readable prep line (for example an open commitment or contradiction).
+    pub text: String,
+    /// Mandatory provenance citations pointing to policy-authorized meeting artifacts.
+    pub citations: Vec<Citation>,
+    /// When true, also propose this item in `questions` so the user can accept
+    /// or dismiss it during the call.
+    pub propose_question: bool,
+}
+
+/// Result of seeding a live meeting doc with policy-authorized local memory.
+#[derive(Debug, Clone)]
+pub struct MemoryPrepOutcome {
+    pub outcome: WriteOutcome,
+    pub advice_added: usize,
+    pub questions_proposed: usize,
+    pub skipped_duplicates: usize,
+}
+
+const APPROVED_DOC_START_PREFIX: &str = "<!-- minutes:approved-doc:start";
+const APPROVED_DOC_END_MARKER: &str = "<!-- minutes:approved-doc:end -->";
+const MEMORY_PREP_AGENT_ID: &str = "minutes-memory";
+
+/// Idempotently merge a rendered human-approved meeting doc block into an
+/// existing meeting markdown file without altering frontmatter, summary, or
+/// transcript bytes outside the managed marker range.
+pub fn merge_approved_doc_into_markdown(existing: &str, approved_block: &str) -> String {
+    if let Some(start_idx) = existing.find(APPROVED_DOC_START_PREFIX) {
+        if let Some(end_rel) = existing[start_idx..].find(APPROVED_DOC_END_MARKER) {
+            let end_idx = start_idx + end_rel + APPROVED_DOC_END_MARKER.len();
+            let mut merged = String::with_capacity(existing.len() + approved_block.len());
+            merged.push_str(&existing[..start_idx]);
+            merged.push_str(approved_block);
+            merged.push_str(&existing[end_idx..]);
+            if !merged.ends_with('\n') {
+                merged.push('\n');
+            }
+            return merged;
+        }
+    }
+
+    let trimmed = existing.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        format!("{approved_block}\n")
+    } else {
+        format!("{trimmed}\n\n{approved_block}\n")
+    }
+}
+
+/// Build cited pre-call memory cards from policy-authorized meetings in
+/// `config.output_dir`.
+///
+/// Never reads `sensitivity: restricted` meetings: delegates exclusively to
+/// [`crate::search::consistency_report`], [`crate::search::find_open_actions`]
+/// with `include_restricted = false`, and [`crate::search::search`].
+pub fn build_memory_prep_cards(
+    config: &Config,
+    topic: Option<&str>,
+    person: Option<&str>,
+    limit: usize,
+) -> Result<Vec<MemoryPrepCard>, crate::error::SearchError> {
+    let cap = limit.clamp(1, 20);
+    let topic_clean = topic.map(str::trim).filter(|s| !s.is_empty());
+    let topic_lower = topic_clean.map(|s| s.to_ascii_lowercase());
+    let person_clean = person.map(str::trim).filter(|s| !s.is_empty());
+    let mut cards: Vec<MemoryPrepCard> = Vec::new();
+
+    if !config.output_dir.exists() {
+        return Ok(cards);
+    }
+
+    let artifact_citation = |path: &Path| -> Citation {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("meeting");
+        Citation {
+            source_kind: CitationSourceKind::MeetingArtifact,
+            event_id: stem.to_string(),
+        }
+    };
+
+    // 1. Unresolved decision contradictions -> advice card + proposed question.
+    if let Ok(report) = crate::search::consistency_report(config, person_clean, 14) {
+        for conflict in report.decision_conflicts {
+            if cards.len() >= cap {
+                break;
+            }
+            if conflict.resolution.is_some() {
+                continue;
+            }
+            if let Some(ref needle) = topic_lower {
+                let hay = format!(
+                    "{} {} {}",
+                    conflict.topic, conflict.latest.what, conflict.latest.title
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(needle) {
+                    continue;
+                }
+            }
+            let mut citations = vec![artifact_citation(&conflict.latest.path)];
+            if let Some(prev) = conflict.previous.first() {
+                let prev_cite = artifact_citation(&prev.path);
+                if prev_cite != citations[0] {
+                    citations.push(prev_cite);
+                }
+            }
+            let prev_note = conflict
+                .previous
+                .first()
+                .map(|p| format!(" vs earlier ({}): {}", p.date, p.what))
+                .unwrap_or_default();
+            cards.push(MemoryPrepCard {
+                text: format!(
+                    "Unresolved decision conflict on '{}': latest ({}) {}{}",
+                    conflict.topic, conflict.latest.date, conflict.latest.what, prev_note
+                ),
+                citations,
+                propose_question: true,
+            });
+        }
+    }
+
+    // 2. Open commitments (strictly non-restricted: include_restricted = false).
+    if cards.len() < cap {
+        if let Ok(actions) = crate::search::find_open_actions(config, person_clean, false) {
+            for action in actions {
+                if cards.len() >= cap {
+                    break;
+                }
+                if let Some(ref needle) = topic_lower {
+                    let hay =
+                        format!("{} {}", action.task, action.meeting_title).to_ascii_lowercase();
+                    if !hay.contains(needle) {
+                        continue;
+                    }
+                }
+                let due_suffix = action
+                    .due
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| format!(" (due {d})"))
+                    .unwrap_or_default();
+                cards.push(MemoryPrepCard {
+                    text: format!(
+                        "Open commitment ({}): {}{due_suffix}",
+                        action.assignee, action.task
+                    ),
+                    citations: vec![artifact_citation(&action.meeting_path)],
+                    propose_question: false,
+                });
+            }
+        }
+    }
+
+    // 3. Prior meeting context when a topic query was supplied.
+    if cards.len() < cap {
+        if let Some(query) = topic_clean {
+            let filters = crate::search::SearchFilters {
+                attendee: person_clean.map(str::to_string),
+                ..Default::default()
+            };
+            if let Ok(hits) = crate::search::search(query, config, &filters) {
+                for hit in hits {
+                    if cards.len() >= cap {
+                        break;
+                    }
+                    let cite = artifact_citation(&hit.path);
+                    if cards.iter().any(|c| c.citations.contains(&cite)) {
+                        continue;
+                    }
+                    let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let clipped: String = snippet.chars().take(120).collect();
+                    cards.push(MemoryPrepCard {
+                        text: format!("Prior meeting ({} · {}): {}", hit.date, hit.title, clipped),
+                        citations: vec![cite],
+                        propose_question: false,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(cards)
 }
 
 /// Filesystem-backed store for the active live meeting doc.
@@ -1196,6 +1488,142 @@ impl MeetingDocStore {
         Ok(())
     }
 
+    /// Seed the live meeting doc with cited local-memory prep cards (explicit
+    /// human CLI action: `minutes doc prep`).
+    ///
+    /// Refuses if the doc is frozen, validates every citation, never writes to
+    /// `notes`, and deduplicates against existing `advice` and `questions`.
+    pub fn apply_memory_prep(
+        &self,
+        session_id: Option<&str>,
+        cards: &[MemoryPrepCard],
+    ) -> Result<MemoryPrepOutcome, MeetingDocError> {
+        let mut doc = self.load(session_id)?;
+        if doc.frozen {
+            return Err(MeetingDocError::Frozen {
+                section: SectionKind::Advice.as_str().into(),
+            });
+        }
+        let now = Utc::now();
+        let mut advice_added = 0usize;
+        let mut questions_proposed = 0usize;
+        let mut skipped_duplicates = 0usize;
+
+        for card in cards {
+            let text = card.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            validate_citations(&card.citations)?;
+            let exists_advice = doc.advice.cards.iter().any(|c| c.text == text);
+            let exists_question = doc.questions.items.iter().any(|q| q.text == text);
+            if exists_advice && (!card.propose_question || exists_question) {
+                skipped_duplicates += 1;
+                continue;
+            }
+            if !exists_advice {
+                let id = format!("adv{}", doc.advice.cards.len() + 1);
+                doc.advice.cards.push(AdviceCard {
+                    id,
+                    text: text.to_string(),
+                    author_agent: MEMORY_PREP_AGENT_ID.into(),
+                    created_at: now,
+                    expires_at: None,
+                    citations: card.citations.clone(),
+                });
+                if doc.advice.cards.len() > MAX_ADVICE_CARDS {
+                    let excess = doc.advice.cards.len() - MAX_ADVICE_CARDS;
+                    doc.advice.cards.drain(0..excess);
+                }
+                doc.advice.rev += 1;
+                advice_added += 1;
+            }
+            if card.propose_question && !exists_question {
+                let id = format!("q{}", doc.questions.items.len() + 1);
+                doc.questions.items.push(ProposedItem {
+                    id,
+                    text: text.to_string(),
+                    status: ProposalStatus::Proposed,
+                    proposed_by: MEMORY_PREP_AGENT_ID.into(),
+                    proposed_at: now,
+                    decided_at: None,
+                    citations: card.citations.clone(),
+                });
+                doc.questions.rev += 1;
+                questions_proposed += 1;
+            }
+        }
+
+        if advice_added > 0 || questions_proposed > 0 {
+            doc.revision += 1;
+            doc.updated_at = now;
+        }
+        let outcome = self.save_and_project(doc, false)?;
+        Ok(MemoryPrepOutcome {
+            outcome,
+            advice_added,
+            questions_proposed,
+            skipped_duplicates,
+        })
+    }
+
+    /// Promote ONLY human-authored `notes`, `agenda`, and explicitly accepted
+    /// `decisions` and `questions` into a saved meeting markdown file.
+    pub fn promote_into_meeting_file(
+        &self,
+        session_id: Option<&str>,
+        meeting_path: &Path,
+        dry_run: bool,
+    ) -> Result<PromoteOutcome, MeetingDocError> {
+        let doc = self.load(session_id)?;
+        let promoted_notes = doc.notes.entries.len();
+        let promoted_agenda = doc.agenda.items.len();
+        let promoted_decisions = doc.accepted_decisions().len();
+        let promoted_questions = doc.accepted_questions().len();
+        let rendered = doc.render_approved_record_markdown();
+        let Some(ref block) = rendered else {
+            return Ok(PromoteOutcome {
+                promoted_notes: 0,
+                promoted_agenda: 0,
+                promoted_decisions: 0,
+                promoted_questions: 0,
+                wrote: false,
+                rendered: None,
+            });
+        };
+
+        if dry_run {
+            return Ok(PromoteOutcome {
+                promoted_notes,
+                promoted_agenda,
+                promoted_decisions,
+                promoted_questions,
+                wrote: false,
+                rendered,
+            });
+        }
+
+        let meta = fs::symlink_metadata(meeting_path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(MeetingDocError::InvalidInput(format!(
+                "refusing to promote into non-regular or symlink path: {}",
+                meeting_path.display()
+            )));
+        }
+        let existing = fs::read_to_string(meeting_path)?;
+        let merged = merge_approved_doc_into_markdown(&existing, block);
+        write_atomic_preserve_mode(meeting_path, merged.as_bytes())?;
+
+        Ok(PromoteOutcome {
+            promoted_notes,
+            promoted_agenda,
+            promoted_decisions,
+            promoted_questions,
+            wrote: true,
+            rendered,
+        })
+    }
+
     fn save_and_project(
         &self,
         mut doc: MeetingDoc,
@@ -1308,6 +1736,21 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     set_file_permissions_0600(&tmp_path);
     fs::rename(&tmp_path, path)?;
     set_file_permissions_0600(path);
+    Ok(())
+}
+
+fn write_atomic_preserve_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let mut file = fs::File::create(&tmp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
+    }
+    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -1576,5 +2019,193 @@ mod tests {
         assert!(Citation::parse_spec("missing_colon").is_err());
         assert!(Citation::parse_spec("bogus:line-1").is_err());
         assert!(Citation::parse_spec("transcript_final:").is_err());
+    }
+
+    #[test]
+    fn promote_includes_only_user_notes_agenda_and_accepted_proposals_idempotently() {
+        let (dir, store) = test_store(Some(
+            "claude: live_doc.outline, live_doc.advice, live_doc.questions, live_doc.decisions\n",
+        ));
+        store
+            .init(
+                "sess-42",
+                Some("Pricing".into()),
+                &["Enterprise tier".into()],
+            )
+            .unwrap();
+        store
+            .append_user_note(Some("sess-42"), "Customer wants annual billing", None)
+            .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-42".into()),
+                section: SectionKind::Outline,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "UNAPPROVED OUTLINE BODY".into(),
+                citations: cite("line-1"),
+                ttl_secs: None,
+            })
+            .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-42".into()),
+                section: SectionKind::Advice,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "EPHEMERAL ADVICE CARD".into(),
+                citations: cite("line-2"),
+                ttl_secs: None,
+            })
+            .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-42".into()),
+                section: SectionKind::Decisions,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "Keep enterprise at $49/seat".into(),
+                citations: cite("line-3"),
+                ttl_secs: None,
+            })
+            .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-42".into()),
+                section: SectionKind::Decisions,
+                expected_rev: 1,
+                agent_id: "claude".into(),
+                content: "UNACCEPTED DRAFT DECISION".into(),
+                citations: cite("line-4"),
+                ttl_secs: None,
+            })
+            .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-42".into()),
+                section: SectionKind::Questions,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "Confirm SOC2 renewal date".into(),
+                citations: cite("line-5"),
+                ttl_secs: None,
+            })
+            .unwrap();
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-42".into()),
+                section: SectionKind::Questions,
+                expected_rev: 1,
+                agent_id: "claude".into(),
+                content: "DISMISSED QUESTION".into(),
+                citations: cite("line-6"),
+                ttl_secs: None,
+            })
+            .unwrap();
+
+        store
+            .decide_proposal(
+                Some("sess-42"),
+                SectionKind::Decisions,
+                "d1",
+                UserDecisionAction::Accept,
+            )
+            .unwrap();
+        store
+            .decide_proposal(
+                Some("sess-42"),
+                SectionKind::Questions,
+                "q1",
+                UserDecisionAction::Accept,
+            )
+            .unwrap();
+        store
+            .decide_proposal(
+                Some("sess-42"),
+                SectionKind::Questions,
+                "q2",
+                UserDecisionAction::Dismiss,
+            )
+            .unwrap();
+
+        let meeting_path = dir.path().join("2026-12-05-pricing.md");
+        let original = "---\ntitle: Pricing\n---\n\n## Transcript\n\n[00:01] Hello.\n";
+        fs::write(&meeting_path, original).unwrap();
+
+        let first = store
+            .promote_into_meeting_file(Some("sess-42"), &meeting_path, false)
+            .unwrap();
+        assert!(first.wrote);
+        assert_eq!(first.promoted_notes, 1);
+        assert_eq!(first.promoted_agenda, 1);
+        assert_eq!(first.promoted_decisions, 1);
+        assert_eq!(first.promoted_questions, 1);
+
+        let after_first = fs::read_to_string(&meeting_path).unwrap();
+        assert!(after_first.starts_with(original.trim_end()));
+        assert!(after_first.contains("Customer wants annual billing"));
+        assert!(after_first.contains("Keep enterprise at $49/seat"));
+        assert!(after_first.contains("Confirm SOC2 renewal date"));
+        assert!(!after_first.contains("UNAPPROVED OUTLINE BODY"));
+        assert!(!after_first.contains("EPHEMERAL ADVICE CARD"));
+        assert!(!after_first.contains("UNACCEPTED DRAFT DECISION"));
+        assert!(!after_first.contains("DISMISSED QUESTION"));
+
+        store
+            .append_user_note(Some("sess-42"), "Second note after freeze", None)
+            .unwrap();
+        store
+            .promote_into_meeting_file(Some("sess-42"), &meeting_path, false)
+            .unwrap();
+        let after_second = fs::read_to_string(&meeting_path).unwrap();
+        assert_eq!(after_second.matches(APPROVED_DOC_START_PREFIX).count(), 1);
+        assert_eq!(after_second.matches(APPROVED_DOC_END_MARKER).count(), 1);
+        assert!(after_second.contains("Second note after freeze"));
+        assert!(after_second.contains("[00:01] Hello."));
+    }
+
+    #[test]
+    fn memory_prep_excludes_restricted_meetings_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        fs::create_dir_all(&meetings_dir).unwrap();
+
+        fs::write(
+            meetings_dir.join("2026-11-24-pricing-public.md"),
+            "---\ntitle: Public Pricing Sync\ntype: meeting\ndate: 2026-11-24T10:00:00\naction_items:\n  - assignee: Sarah\n    task: Send updated pricing sheet\n    status: open\n---\n\nWe agreed enterprise stays at $49/seat.\n",
+        )
+        .unwrap();
+        fs::write(
+            meetings_dir.join("2026-11-25-pricing-secret.md"),
+            "---\ntitle: Secret M&A Pricing\ntype: meeting\ndate: 2026-11-25T10:00:00\nsensitivity: restricted\naction_items:\n  - assignee: Sarah\n    task: TOP_SECRET_RESTRICTED_COMMITMENT\n    status: open\n---\n\nTOP_SECRET_RESTRICTED_BODY.\n",
+        )
+        .unwrap();
+
+        let config = Config {
+            output_dir: meetings_dir,
+            ..Config::default()
+        };
+        let cards = build_memory_prep_cards(&config, Some("pricing"), Some("Sarah"), 5).unwrap();
+        assert!(!cards.is_empty());
+        assert!(cards
+            .iter()
+            .any(|c| c.text.contains("Send updated pricing sheet")));
+        assert!(!cards
+            .iter()
+            .any(|c| c.text.contains("TOP_SECRET_RESTRICTED")));
+        assert!(cards.iter().all(|c| !c.citations.is_empty()
+            && c.citations[0].source_kind == CitationSourceKind::MeetingArtifact));
+
+        let (_store_dir, store) = test_store(None);
+        store
+            .init("sess-prep", Some("Pricing".into()), &[])
+            .unwrap();
+        let first = store.apply_memory_prep(Some("sess-prep"), &cards).unwrap();
+        assert!(first.advice_added >= 1);
+        assert_eq!(first.skipped_duplicates, 0);
+
+        let second = store.apply_memory_prep(Some("sess-prep"), &cards).unwrap();
+        assert_eq!(second.advice_added, 0);
+        assert_eq!(second.skipped_duplicates, cards.len());
     }
 }

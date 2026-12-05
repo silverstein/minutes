@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 // These whole-file hashes prevent dead/comment-only duplicate code from
 // satisfying the structural checks below.
 const EXPECTED_SOURCE_SHA256 = {
-  release: "3e0985fb85f28e53c7fbbd48abd8e7313790f1a613dba4f0f43f154ab4c89cb1",
+  release: "0135298ae444f5f8cce1c5e3e7ef6bac4e0ee7b556fedca31539669c1b4471e6",
   acceptance: "16340f6b0a1aa4002e3c9f449c40b7212f4122f94a57c4174a58f756f671a217",
   build: "e2ddf66202732e75f907b0f7a9bef308cd060de24b96df814cbca50e4cea32ff",
   dev: "9333ca97723d63c26433da91a8d799bbd7222757ed410ffad3a53efc3b171e83",

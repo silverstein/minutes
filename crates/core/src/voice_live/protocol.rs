@@ -82,14 +82,28 @@ pub struct SessionSetup {
 }
 
 impl SessionSetup {
+    fn effective_thinking_level(&self) -> String {
+        let model = self
+            .model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(self.model.trim());
+        let level = self.thinking_level.trim().to_ascii_lowercase();
+        if model.eq_ignore_ascii_case("gemini-3.8-live-extended-thinking")
+            && (level.is_empty() || level == "minimal")
+        {
+            "medium".into()
+        } else {
+            level
+        }
+    }
+
     pub fn profile(&self) -> Result<LiveProfile, VoiceLiveError> {
-        let profile = LiveProfile::gemini_with_thinking(&self.model, &self.thinking_level)
+        let level = self.effective_thinking_level();
+        let profile = LiveProfile::gemini_with_thinking(&self.model, &level)
             .map_err(VoiceLiveError::Connect)?;
         if profile == LiveProfile::AsyncReasoning
-            && !matches!(
-                self.thinking_level.trim().to_ascii_lowercase().as_str(),
-                "low" | "medium" | "high"
-            )
+            && !matches!(level.as_str(), "low" | "medium" | "high")
         {
             return Err(VoiceLiveError::Connect(
                 "thinking_level must be low, medium or high".into(),
@@ -132,7 +146,7 @@ impl SessionSetup {
             setup["tools"] = json!([{ "functionDeclarations": declarations }]);
         }
         if LiveProfile::gemini_supports_thinking_config(&self.model) {
-            let level = self.thinking_level.trim().to_ascii_uppercase();
+            let level = self.effective_thinking_level().to_ascii_uppercase();
             if profile == LiveProfile::AsyncReasoning || level == "MINIMAL" {
                 setup["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": level});
             }
@@ -2224,5 +2238,48 @@ mod tests {
             decode_events(r#"{"interaction_status":"IDLE"}"#)[0],
             ServerEvent::InteractionStatus(ProviderActivity::Idle)
         ));
+    }
+
+    #[test]
+    fn extended_thinking_3_8_maps_missing_or_minimal_level_to_medium() {
+        for raw_level in ["", "minimal", "MINIMAL"] {
+            let setup = SessionSetup {
+                model: "gemini-3.8-live-extended-thinking".into(),
+                thinking_level: raw_level.into(),
+                api_key: "test".into(),
+                system_instruction: "be brief".into(),
+                function_declarations: vec![],
+                language: "en-US".into(),
+                voice_name: "Sulafat".into(),
+                manual_activity: false,
+                proactive_audio: false,
+                start_sensitivity: String::new(),
+                end_sensitivity: String::new(),
+                resume_handle: None,
+            };
+            assert_eq!(setup.profile().unwrap(), LiveProfile::AsyncReasoning);
+            let json = setup.to_json();
+            assert_eq!(
+                json["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "MEDIUM"
+            );
+        }
+
+        // Invalid explicit levels must still fail validation.
+        let invalid = SessionSetup {
+            model: "gemini-3.8-live-extended-thinking".into(),
+            thinking_level: "bogus".into(),
+            api_key: "test".into(),
+            system_instruction: "be brief".into(),
+            function_declarations: vec![],
+            language: "en-US".into(),
+            voice_name: "Sulafat".into(),
+            manual_activity: false,
+            proactive_audio: false,
+            start_sensitivity: String::new(),
+            end_sensitivity: String::new(),
+            resume_handle: None,
+        };
+        assert!(invalid.profile().is_err());
     }
 }

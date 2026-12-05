@@ -174,6 +174,31 @@ const groups = [
       },
     ],
   },
+  {
+    label: "Live cockpit, Meeting Docs, and Voice Live",
+    intro:
+      "Terminal-native live workflows: watching transcripts alongside your coding agent, enforcing human approval on AI decisions, and talking to your local meeting memory.",
+    pages: [
+      {
+        title: "Terminal meeting cockpit and live meeting notes in the CLI",
+        href: "/resources/terminal-meeting-cockpit-and-live-notes",
+        blurb:
+          "Interactive vercel-labs/tui cockpit, `minutes room --doc`, and why capture stays failure-isolated outside the TUI.",
+      },
+      {
+        title: "AI meeting notes with human approval and citations",
+        href: "/resources/ai-meeting-notes-with-human-approval",
+        blurb:
+          "The six-section Live Meeting Doc contract: user-owned notes and agenda separated from citation-backed agent proposals.",
+      },
+      {
+        title: "Voice AI assistant for meetings and local meeting memory",
+        href: "/resources/voice-ai-assistant-for-meetings",
+        blurb:
+          "Talking directly to your meeting archive and Live Meeting Doc on Gemini 4 Live with explicit cloud consent and host review.",
+      },
+    ],
+  },
 ] as const;
 
 export default function ResourcesHubPage() {

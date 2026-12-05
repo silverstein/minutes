@@ -34,6 +34,12 @@ Guides to the questions people bring to a recorded conversation: how to get a bo
 - [Best meeting tools for Claude Code and Codex](/resources/best-meeting-tools-for-claude-code-and-codex)
 - [Meeting minutes templates](/resources/meeting-minutes-template)
 
+## Live cockpit, Meeting Docs, and Voice Live
+
+- [Terminal meeting cockpit and live meeting notes in the CLI](/resources/terminal-meeting-cockpit-and-live-notes)
+- [AI meeting notes with human approval and citations](/resources/ai-meeting-notes-with-human-approval)
+- [Voice AI assistant for meetings and local meeting memory](/resources/voice-ai-assistant-for-meetings)
+
 ## Notes
 
 - Each page has a markdown twin at the same path with `.md` appended.

@@ -49,6 +49,9 @@ const FF_TEAMS = "Remove Fireflies AI from Microsoft Teams";
 const FF_ZOOM = "Remove Fireflies AI from Zoom";
 const FF_SAFE = "Is Fireflies AI safe?";
 const FF_CANCEL = "How to cancel Fireflies AI";
+const TERMINAL_COCKPIT = "Terminal meeting cockpit and live notes";
+const HUMAN_APPROVAL = "AI meeting notes with human approval";
+const VOICE_LIVE = "Voice AI assistant for meetings";
 
 export const RELATED: Record<string, RelatedLink[]> = {
   // Removing notetaker bots.
@@ -183,15 +186,33 @@ export const RELATED: Record<string, RelatedLink[]> = {
   ],
   "best-mcp-meeting-memory-tools": [
     R("best-meeting-tools-for-claude-code-and-codex", AGENT_TOOLS, "The same question from the coding-agent side."),
+    R("voice-ai-assistant-for-meetings", VOICE_LIVE, "Querying those local notes by voice instead of typing a prompt."),
     R("open-source-alternatives-to-granola-ai", OSS_GRANOLA, "Where the meeting notes come from."),
     R("best-local-speech-to-text", LOCAL_STT, "The transcription layer underneath."),
-    R("meeting-minutes-template", TEMPLATE, "The file format an assistant reads best."),
   ],
   "best-meeting-tools-for-claude-code-and-codex": [
+    R("terminal-meeting-cockpit-and-live-notes", TERMINAL_COCKPIT, "Watch live transcripts, docs, and agent proposals from your terminal."),
+    R("ai-meeting-notes-with-human-approval", HUMAN_APPROVAL, "How live Meeting Doc edits stay behind explicit accept/dismiss approval."),
     R("best-mcp-meeting-memory-tools", MCP_TOOLS, "The broader MCP comparison."),
     R("local-dictation-macos", DICTATION, "Talking notes into a session instead of typing them."),
-    R("open-source-alternatives-to-granola-ai", OSS_GRANOLA, "Capture options that leave files an agent can read."),
-    R("meeting-minutes-template", TEMPLATE, "A markdown structure agents parse reliably."),
+  ],
+  "terminal-meeting-cockpit-and-live-notes": [
+    R("ai-meeting-notes-with-human-approval", HUMAN_APPROVAL, "How the live Meeting Doc keeps agent proposals behind explicit human approval."),
+    R("voice-ai-assistant-for-meetings", VOICE_LIVE, "Hands-free voice Q&A and proposal reviews alongside the cockpit."),
+    R("best-meeting-tools-for-claude-code-and-codex", AGENT_TOOLS, "How local meeting files and MCP tools plug into Claude Code and Codex."),
+    R("best-local-speech-to-text", LOCAL_STT, "The on-device transcription engines feeding the live stream."),
+  ],
+  "ai-meeting-notes-with-human-approval": [
+    R("terminal-meeting-cockpit-and-live-notes", TERMINAL_COCKPIT, "Watch the Meeting Doc and accept or dismiss proposals from the terminal."),
+    R("voice-ai-assistant-for-meetings", VOICE_LIVE, "Speak to ask questions or propose Meeting Doc entries without touching the keyboard."),
+    R("open-source-alternatives-to-granola-ai", OSS_GRANOLA, "Open-source local meeting recorders that keep raw notes under your control."),
+    R("meeting-minutes-template", TEMPLATE, "The plain Markdown structure finished minutes land in."),
+  ],
+  "voice-ai-assistant-for-meetings": [
+    R("ai-meeting-notes-with-human-approval", HUMAN_APPROVAL, "Why voice-triggered actions and doc writes pause for your approval first."),
+    R("terminal-meeting-cockpit-and-live-notes", TERMINAL_COCKPIT, "See the live transcript, proposals, and agenda meter side by side in your terminal."),
+    R("local-dictation-macos", DICTATION, "Offline speech-to-text when you do not want audio leaving your Mac."),
+    R("best-mcp-meeting-memory-tools", MCP_TOOLS, "Querying past meetings over MCP when you do not need live voice."),
   ],
   "meeting-minutes-template": [
     R("is-it-legal-to-record-a-meeting", LEGAL_RECORD, "Whether you may record the meeting you are minuting."),

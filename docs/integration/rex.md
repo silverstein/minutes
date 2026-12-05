@@ -86,9 +86,27 @@ Switch to another tab and the Minutes tab keeps showing "Recording · N min" or
 `minutes stop`. See [live assistance](../live-assistance.md) for how agents
 read the live transcript and what they may and may not do with it.
 
+## Meeting room and live meeting doc
+
+`minutes room` opens a ready-made layout in Rex (or herdr) with a live
+transcript pane (`minutes transcript --follow`) beside your configured agent
+pane, without starting or resuming capture inside the workspace panes:
+
+```bash
+minutes room --host rex --doc
+```
+
+Pass `--doc` to add a live `minutes doc watch` pane beneath the transcript
+pane. To let Rex auto-resume read-only transcript and meeting-doc view panes
+after a restart, print the opt-in `init.lua` trust snippet with:
+
+```bash
+minutes room --print-resume-rule
+```
+
 ## What is planned
 
-[RFC 0008](../rfcs/0008-live-meeting-doc-and-workspace-hosts.md) proposes a
-shared live meeting doc that agents in other panes can write to, and a
-`minutes room` command that sets up the panes for you in Rex or herdr. Neither
-exists yet. The status reports described here are phase 1 of that RFC.
+[RFC 0008](../rfcs/0008-live-meeting-doc-and-workspace-hosts.md) tracks the
+remaining workspace-host slices: MCP tools for the live meeting doc, automatic
+capture-lifecycle doc creation and post-meeting linking, Kitty graphics strips
+in `minutes doc watch`, and generated views.

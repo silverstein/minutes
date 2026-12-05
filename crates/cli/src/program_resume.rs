@@ -253,17 +253,25 @@ impl Drop for ResumeGuard {
     }
 }
 
-/// Opt-in Rex `init.lua` rule trusting only read-only `minutes transcript`
-/// follow panes. Minutes prints this for users and never edits `init.lua`.
+/// Opt-in Rex `init.lua` rules trusting only read-only view panes
+/// (`minutes transcript --follow` and `minutes doc watch`).
+/// Minutes prints this for users and never edits `init.lua`.
 pub fn rex_trust_rule_snippet() -> &'static str {
-    r#"-- Optional: add to ~/.config/rex/init.lua to auto-resume Minutes transcript panes after a Rex restart.
--- Only read-only `minutes transcript --follow` panes are trusted; capture is never auto-resumed.
+    r#"-- Optional: add to ~/.config/rex/init.lua to auto-resume Minutes view panes after a Rex restart.
+-- Only read-only view panes are trusted; capture (`record`/`live`) is never auto-resumed.
 rex.set("resume.trust.minutes-transcript", {
   command = { "minutes", "transcript" },
   flags = {
     ["--follow"] = "keep",
     ["-f"] = "keep",
     ["--format"] = { "keep", values = 1 },
+  },
+})
+
+rex.set("resume.trust.minutes-doc-watch", {
+  command = { "minutes", "doc", "watch" },
+  flags = {
+    ["--session"] = { "keep", values = 1 },
   },
 })"#
 }
@@ -346,10 +354,12 @@ mod tests {
     }
 
     #[test]
-    fn trust_rule_snippet_only_trusts_transcript_follow_never_capture() {
+    fn trust_rule_snippet_only_trusts_view_panes_never_capture() {
         let snippet = rex_trust_rule_snippet();
         assert!(snippet.contains("resume.trust.minutes-transcript"));
         assert!(snippet.contains("\"minutes\", \"transcript\""));
+        assert!(snippet.contains("resume.trust.minutes-doc-watch"));
+        assert!(snippet.contains("\"minutes\", \"doc\", \"watch\""));
         assert!(!snippet.contains("\"record\""));
         assert!(!snippet.contains("\"live\""));
     }

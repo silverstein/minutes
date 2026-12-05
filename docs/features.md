@@ -127,6 +127,7 @@ minutes doc init --title "Pricing review" --agenda "Q1 pricing" --agenda "Hiring
 minutes doc note "Ask Dana about churn first"   # your notes; agents can never write these
 minutes doc show                                # the read-only markdown view
 minutes doc show --format json --section outline   # with the section revision agents need
+minutes doc watch                               # live terminal view (re-renders on changes until Ctrl-C)
 minutes doc accept --section decisions --item d1   # promote an agent's draft decision
 minutes doc freeze                                 # capture stopped: agent sections lock
 ```

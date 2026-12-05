@@ -17,6 +17,7 @@
   const capSwitches = Array.from(document.querySelectorAll('[data-voice-cap]'));
   const key = find('key');
   const keyGet = find('key-get');
+  const feedbackLink = find('feedback');
   const keyMask = find('key-mask');
   const keyEditor = find('key-editor');
   const replace = find('key-replace');
@@ -187,17 +188,22 @@
   });
 
   const AI_STUDIO_KEY_URL = 'https://aistudio.google.com/apikey';
-  if (keyGet) {
-    keyGet.addEventListener('click', () => {
-      const openPromise = window.__TAURI__.shell?.open
-        ? window.__TAURI__.shell.open(AI_STUDIO_KEY_URL)
-        : Promise.reject(new Error('shell.open unavailable'));
-      Promise.resolve(openPromise).catch(() => {
-        invoke('cmd_open_file', { path: AI_STUDIO_KEY_URL }).catch(error => {
-          statusText(String(error), true);
-        });
+  const VOICE_FEEDBACK_URL = 'https://github.com/silverstein/minutes/discussions';
+  function openExternalUrl(url) {
+    const openPromise = window.__TAURI__.shell?.open
+      ? window.__TAURI__.shell.open(url)
+      : Promise.reject(new Error('shell.open unavailable'));
+    Promise.resolve(openPromise).catch(() => {
+      invoke('cmd_open_file', { path: url }).catch(error => {
+        statusText(String(error), true);
       });
     });
+  }
+  if (keyGet) {
+    keyGet.addEventListener('click', () => openExternalUrl(AI_STUDIO_KEY_URL));
+  }
+  if (feedbackLink) {
+    feedbackLink.addEventListener('click', () => openExternalUrl(VOICE_FEEDBACK_URL));
   }
 
   function submitKey() {

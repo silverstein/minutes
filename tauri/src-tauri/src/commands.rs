@@ -14409,19 +14409,23 @@ pub fn cmd_get_settings() -> serde_json::Value {
 /// error, because this is the call a settings pane makes on open and the user
 /// needs to be told what is wrong, not handed an empty pane.
 #[tauri::command]
-pub fn cmd_voice_secret_status() -> serde_json::Value {
-    match crate::secret_store::voice_api_key_env(&Config::load()) {
-        Ok(env_var) => {
-            serde_json::to_value(crate::secret_store::hydrate_voice_api_key_env(&env_var))
-                .unwrap_or_else(|_| serde_json::json!({ "keySet": false }))
+pub async fn cmd_voice_secret_status() -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        match crate::secret_store::voice_api_key_env(&Config::load()) {
+            Ok(env_var) => {
+                serde_json::to_value(crate::secret_store::hydrate_voice_api_key_env(&env_var))
+                    .unwrap_or_else(|_| serde_json::json!({ "keySet": false }))
+            }
+            Err(message) => serde_json::json!({
+                "supported": false,
+                "keySet": false,
+                "storedKeySet": false,
+                "message": message,
+            }),
         }
-        Err(message) => serde_json::json!({
-            "supported": false,
-            "keySet": false,
-            "storedKeySet": false,
-            "message": message,
-        }),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({ "keySet": false }))
 }
 
 /// Store the voice key in the Keychain and make it usable immediately, so the
@@ -22039,6 +22043,52 @@ mod tests {
 /// Open a voice session. Idempotent: starting while one runs is an error, not
 /// a second session.
 #[cfg(feature = "voice-live")]
+fn report_voice_start_failure(
+    app: &tauri::AppHandle,
+    voice_active: &Arc<AtomicBool>,
+    hud_generation: u64,
+    msg: &str,
+) {
+    if crate::voice_hud::fail_if_generation(app, hud_generation, msg) {
+        voice_active.store(false, Ordering::SeqCst);
+        let _ = app.emit(
+            "voice:event",
+            &minutes_core::voice_live::VoiceLiveEvent::Closed {
+                reason: msg.to_string(),
+            },
+        );
+        let _ = app.emit("minutes:voice-error", msg);
+        let syncing = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            crate::sync_tray_state(&syncing);
+        });
+        show_user_notification(app, "Voice", msg);
+    }
+}
+
+#[cfg(feature = "voice-live")]
+struct VoiceStartGuard {
+    app: tauri::AppHandle,
+    voice_active: Arc<AtomicBool>,
+    hud_generation: u64,
+    armed: bool,
+}
+
+#[cfg(feature = "voice-live")]
+impl Drop for VoiceStartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            report_voice_start_failure(
+                &self.app,
+                &self.voice_active,
+                self.hud_generation,
+                "Voice stopped unexpectedly while starting.",
+            );
+        }
+    }
+}
+
+#[cfg(feature = "voice-live")]
 #[tauri::command]
 pub fn cmd_start_voice(
     app: tauri::AppHandle,
@@ -22046,44 +22096,15 @@ pub fn cmd_start_voice(
 ) -> Result<String, String> {
     use minutes_core::voice_live;
 
-    let config = Config::load();
-    // Before preflight, not after: preflight is what checks for the key, and
-    // an app launched from Finder has no shell environment to have inherited
-    // it from.
-    let _ = crate::secret_store::hydrate_voice_api_key_env(
-        &crate::secret_store::voice_api_key_env(&config)?,
-    );
-
-    // Retire a previous session before preflight, not after. A session that
+    // Retire a previous session before acquiring a new one. A session that
     // ended by itself clears `voice_active` the moment it emits Closed, but
     // holds `voice.pid` until teardown finishes, and preflight checks that
-    // file. Retiring afterwards means the retirement can never run in the one
-    // case it exists for: preflight would reject the start first, and the tray
-    // would be stuck offering a Voice toggle that always fails.
+    // file. Retiring first avoids rejecting the start with a stale `voice.pid`.
     if !retire_stale_voice_session(&state) {
         // Do not queue or block: the old session still owns the microphone and
         // `voice.pid`, and how long it needs depends on a tool call nobody here
         // can bound. Say so and let the user press it again.
         return Err("The previous voice session is still closing. Try again in a moment.".into());
-    }
-
-    voice_live::preflight(&config).map_err(|e| e.to_string())?;
-
-    // The tray has no talk control. In push-to-talk the session discards every
-    // microphone chunk until a PttStart it will never receive, so starting one
-    // here opens a session that cannot hear the user and holds the microphone
-    // while doing it. Refuse instead of pretending. A talk control arrives with
-    // the HUD; until then the desktop surface needs an open mic, and an open
-    // mic is only trustworthy with echo cancellation, or the assistant hears
-    // itself and interrupts itself forever.
-    let mode = voice_live::default_talk_mode(&config);
-    if mode != voice_live::TalkMode::OpenMic {
-        return Err(
-            "Voice needs echo cancellation to run from the menu bar. Set [voice_live] \
-             echo_cancellation = true, or use `minutes talk` in a terminal, which has \
-             push-to-talk."
-                .into(),
-        );
     }
 
     try_acquire_voice(&state)?;
@@ -22098,66 +22119,103 @@ pub fn cmd_start_voice(
     };
     crate::sync_tray_state(&app);
 
-    // `voice_live::start` loads the known-people graph projection, opens the
-    // TLS/WebSocket connection to Google, and initializes macOS CoreAudio
-    // VoiceProcessingIO. Running it off the main thread lets the HUD paint
-    // "Connecting" immediately without beachballing the desktop app.
+    // Keychain access (`hydrate_voice_api_key_env`), preflight, known-people
+    // loading, TLS/WebSocket setup, and CoreAudio VoiceProcessingIO all run off
+    // the main thread so the HUD paints "Connecting" immediately and a macOS
+    // Keychain permission prompt never beachballs the desktop app.
     let app_bg = app.clone();
     let voice_active = Arc::clone(&state.voice_active);
     let voice_session = Arc::clone(&state.voice_session);
     let spawn = std::thread::Builder::new()
         .name("voice-session-start".into())
         .spawn(move || {
-            let emitter = app_bg.clone();
-            let closed_active = Arc::clone(&voice_active);
-            let started = voice_live::start(
-                &config,
-                voice_live::SessionOptions {
-                    mode,
-                    // The tray has no key to hold, so a silent fall back to plain
-                    // capture is not something this surface can ride out.
-                    require_open_mic: true,
-                    ..voice_live::SessionOptions::default()
-                },
-                move |event| {
-                    // Two terminal signals, because the Closed *event* does not
-                    // cover every way a session ends: several provider failures
-                    // just break out of the loop without emitting it. Teardown
-                    // always sets the Closed *state*, so that is the reliable one;
-                    // the event is kept because it carries the reason and arrives
-                    // first.
-                    let ending = matches!(
-                        event,
-                        minutes_core::voice_live::VoiceLiveEvent::Closed { .. }
-                            | minutes_core::voice_live::VoiceLiveEvent::State {
-                                state: minutes_core::voice_live::VoiceLiveState::Closed
-                            }
-                    );
-                    // Emit first, so a HUD sees why it closed before it sees the
-                    // tray go idle.
-                    let current_hud = crate::voice_hud::event(&emitter, hud_generation, &event);
-                    let _ = emitter.emit("voice:event", &event);
-                    if ending && current_hud {
-                        closed_active.store(false, Ordering::SeqCst);
-                        // Post the tray sync to the main thread rather than doing it
-                        // here. Tray menu setters dispatch to the main thread and
-                        // wait, and the main thread may be inside `session.stop()`
-                        // joining this very thread. Calling it inline deadlocks the
-                        // two against each other. `run_on_main_thread` returns
-                        // immediately, so this thread can always finish and be
-                        // joined; the sync runs when the main thread is free.
-                        let syncing = emitter.clone();
-                        let _ = emitter.run_on_main_thread(move || {
-                            crate::sync_tray_state(&syncing);
-                        });
-                        // Deliberately not touching `voice_session` here: the handle
-                        // it would take owns the join handle for this thread. The
-                        // next start retires it instead.
-                    }
-                },
-            );
+            let mut guard = VoiceStartGuard {
+                app: app_bg.clone(),
+                voice_active: Arc::clone(&voice_active),
+                hud_generation,
+                armed: true,
+            };
 
-            match started {
+            let start_result: Result<voice_live::VoiceLiveSession, String> = (|| {
+                let config = Config::load();
+                // Hydrate before preflight: preflight checks for the key, and an
+                // app launched from Finder has no shell environment to inherit it.
+                let env_var = crate::secret_store::voice_api_key_env(&config)?;
+                let _ = crate::secret_store::hydrate_voice_api_key_env(&env_var);
+
+                voice_live::preflight(&config).map_err(|e| e.to_string())?;
+
+                // The desktop HUD has no push-to-talk key, so require open mic
+                // with echo cancellation instead of opening a deaf session.
+                let mode = voice_live::default_talk_mode(&config);
+                if mode != voice_live::TalkMode::OpenMic {
+                    return Err(
+                        "Voice needs echo cancellation to run from the menu bar. Set [voice_live] \
+                         echo_cancellation = true, or use `minutes talk` in a terminal, which has \
+                         push-to-talk."
+                            .into(),
+                    );
+                }
+
+                // Bail out before opening the socket/audio if the user already
+                // dismissed the HUD while Keychain or preflight was running.
+                if !voice_active.load(Ordering::SeqCst)
+                    || !crate::voice_hud::is_active_generation(&app_bg, hud_generation)
+                {
+                    return Err(String::new());
+                }
+
+                let emitter = app_bg.clone();
+                let closed_active = Arc::clone(&voice_active);
+                voice_live::start(
+                    &config,
+                    voice_live::SessionOptions {
+                        mode,
+                        require_open_mic: true,
+                        ..voice_live::SessionOptions::default()
+                    },
+                    move |event| {
+                        // Two terminal signals, because the Closed *event* does not
+                        // cover every way a session ends: several provider failures
+                        // just break out of the loop without emitting it. Teardown
+                        // always sets the Closed *state*, so that is the reliable one;
+                        // the event is kept because it carries the reason and arrives
+                        // first.
+                        let ending = matches!(
+                            event,
+                            minutes_core::voice_live::VoiceLiveEvent::Closed { .. }
+                                | minutes_core::voice_live::VoiceLiveEvent::State {
+                                    state: minutes_core::voice_live::VoiceLiveState::Closed
+                                }
+                        );
+                        // Emit first, so a HUD sees why it closed before it sees the
+                        // tray go idle.
+                        let current_hud = crate::voice_hud::event(&emitter, hud_generation, &event);
+                        let _ = emitter.emit("voice:event", &event);
+                        if ending && current_hud {
+                            closed_active.store(false, Ordering::SeqCst);
+                            // Post the tray sync to the main thread rather than doing it
+                            // here. Tray menu setters dispatch to the main thread and
+                            // wait, and the main thread may be inside `session.stop()`
+                            // joining this very thread. Calling it inline deadlocks the
+                            // two against each other. `run_on_main_thread` returns
+                            // immediately, so this thread can always finish and be
+                            // joined; the sync runs when the main thread is free.
+                            let syncing = emitter.clone();
+                            let _ = emitter.run_on_main_thread(move || {
+                                crate::sync_tray_state(&syncing);
+                            });
+                            // Deliberately not touching `voice_session` here: the handle
+                            // it would take owns the join handle for this thread. The
+                            // next start retires it instead.
+                        }
+                    },
+                )
+                .map_err(|e| e.to_string())
+            })();
+
+            guard.armed = false;
+            match start_result {
                 Ok(session) => {
                     // Connecting and opening audio takes long enough for the user
                     // to hit Close (or restart) in the meantime. Only store the
@@ -22172,25 +22230,18 @@ pub fn cmd_start_voice(
                     }
                     *slot = Some(session);
                 }
-                Err(err) => {
-                    let msg = err.to_string();
-                    if crate::voice_hud::close_if_generation(&app_bg, hud_generation, &msg) {
-                        voice_active.store(false, Ordering::SeqCst);
-                        let syncing = app_bg.clone();
-                        let _ = app_bg.run_on_main_thread(move || {
-                            crate::sync_tray_state(&syncing);
-                        });
-                        show_user_notification(&app_bg, "Voice", &msg);
-                    }
+                Err(msg) if msg.is_empty() => {
+                    // User closed the HUD before startup finished.
+                }
+                Err(msg) => {
+                    report_voice_start_failure(&app_bg, &voice_active, hud_generation, &msg);
                 }
             }
         });
 
     if let Err(err) = spawn {
         let msg = format!("Could not start Voice: {err}");
-        crate::voice_hud::close_if_generation(&app, hud_generation, &msg);
-        state.voice_active.store(false, Ordering::SeqCst);
-        crate::sync_tray_state(&app);
+        report_voice_start_failure(&app, &state.voice_active, hud_generation, &msg);
         return Err(msg);
     }
 

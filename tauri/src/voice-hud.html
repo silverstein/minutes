@@ -39,6 +39,8 @@
       flex: none; transition: transform 120ms ease, background-color 150ms ease;
     }
     [data-state="closed"] { opacity: .65; }
+    [data-state="error"] .dot { background: var(--text); }
+    [data-state="error"] #phase { color: var(--text); }
     [data-state="listening"] .dot, [data-state="speaking"] .dot {
       background: var(--capture); transform: scale(var(--meter-scale));
     }
@@ -118,7 +120,7 @@
     const routeWarning = document.getElementById('route-warning');
     const details = document.getElementById('details');
     const stop = document.getElementById('stop');
-    const labels = { connecting: 'Connecting', ready: 'Ready', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', closed: 'Ended' };
+    const labels = { connecting: 'Connecting', ready: 'Ready', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', error: 'Could not start', closed: 'Ended' };
     let snapshot;
     let meterTimeout;
     let positionTimeout;
@@ -157,7 +159,7 @@
     function updatePreview() {
       if (!snapshot) return;
       const userSpeaking = snapshot.state === 'listening' || snapshot.state === 'thinking';
-      const text = snapshot.state === 'closed' ? snapshot.detail
+      const text = (snapshot.state === 'closed' || snapshot.state === 'error') ? snapshot.detail
         : userSpeaking ? snapshot.user : snapshot.reply;
       preview.dataset.speaker = userSpeaking ? 'user' : 'minutes';
       preview.textContent = text;
@@ -178,8 +180,9 @@
       route.textContent = next.outputDevice ? 'Playing on: ' + next.outputDevice : '';
       route.title = route.textContent;
       routeWarning.hidden = !next.virtualOutput;
-      stop.disabled = details.disabled = next.state === 'closed';
-      if (next.state === 'closed') pane.hidden = true;
+      stop.disabled = next.state === 'closed';
+      details.disabled = next.state === 'closed' || next.state === 'error';
+      if (next.state === 'closed' || next.state === 'error') pane.hidden = true;
       hud.dataset.expanded = String(!pane.hidden);
       if (!pane.hidden) transcript.scrollTop = transcript.scrollHeight;
       updatePreview();
@@ -204,6 +207,13 @@
         preview.hidden = false;
         stop.disabled = false;
         resize();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !stop.disabled) {
+        e.preventDefault();
+        stop.click();
       }
     });
 

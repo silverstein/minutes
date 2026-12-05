@@ -112,7 +112,6 @@ pub(crate) fn open(app: &tauri::AppHandle) -> Result<u64, String> {
     .always_on_top(true)
     .content_protected(true)
     .focused(false)
-    .focusable(false)
     .skip_taskbar(true)
     .build()
     .map_err(|e| e.to_string())?;
@@ -285,7 +284,17 @@ fn finish(app: &tauri::AppHandle, session: &mut Session, detail: String) {
 pub(crate) fn close(app: &tauri::AppHandle, detail: &str) {
     let hud = app.state::<VoiceHud>();
     let mut session = hud.0.lock().unwrap_or_else(|e| e.into_inner());
-    if session.snapshot.state != "closed" {
+    if session.snapshot.state == "error" {
+        session.snapshot = Snapshot {
+            detail: detail.into(),
+            revision: session.snapshot.revision,
+            ..Snapshot::default()
+        };
+        publish(app, &mut session.snapshot);
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let _ = window.destroy();
+        }
+    } else if session.snapshot.state != "closed" {
         finish(app, &mut session, detail.into());
     }
 }
@@ -294,18 +303,27 @@ pub(crate) fn close(app: &tauri::AppHandle, detail: &str) {
 pub(crate) fn is_active_generation(app: &tauri::AppHandle, generation: u64) -> bool {
     let hud = app.state::<VoiceHud>();
     let session = hud.0.lock().unwrap_or_else(|e| e.into_inner());
-    session.generation == generation && session.snapshot.state != "closed"
+    session.generation == generation && !matches!(session.snapshot.state, "closed" | "error")
 }
 
+/// Show a start error in the HUD and keep it visible until the user dismisses
+/// it or starts another Voice session. Unlike `finish`, this never auto-closes
+/// after 650ms so the user has time to read why Voice could not connect.
 #[cfg(feature = "voice-live")]
-pub(crate) fn close_if_generation(app: &tauri::AppHandle, generation: u64, detail: &str) -> bool {
+pub(crate) fn fail_if_generation(app: &tauri::AppHandle, generation: u64, detail: &str) -> bool {
     let hud = app.state::<VoiceHud>();
     let mut session = hud.0.lock().unwrap_or_else(|e| e.into_inner());
     if session.generation != generation {
         return false;
     }
-    if session.snapshot.state != "closed" {
-        finish(app, &mut session, detail.into());
+    if !matches!(session.snapshot.state, "closed" | "error") {
+        session.snapshot = Snapshot {
+            state: "error",
+            detail: detail.chars().take(240).collect(),
+            revision: session.snapshot.revision,
+            ..Snapshot::default()
+        };
+        publish(app, &mut session.snapshot);
     }
     true
 }

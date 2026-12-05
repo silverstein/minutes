@@ -1,0 +1,19 @@
+{
+  "name": "minutes-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Labs terminal cockpit for Minutes powered by vercel-labs/tui",
+  "scripts": {
+    "start": "node --experimental-strip-types src/cockpit.ts",
+    "test": "node --test --experimental-strip-types src/cockpit.test.ts",
+    "build": "scriptc build src/cockpit.ts -o dist/minutes-tui"
+  },
+  "dependencies": {
+    "tui": "^0.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "scriptc": "^0.5.0"
+  }
+}

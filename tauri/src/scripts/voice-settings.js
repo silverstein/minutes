@@ -11,7 +11,12 @@
   const consentAccept = find('consent-accept');
   const status = find('status');
   const voice = find('name');
+  const modelMode = find('model-mode');
+  const persona = find('persona');
+  const brainMeta = find('brain-meta');
+  const capSwitches = Array.from(document.querySelectorAll('[data-voice-cap]'));
   const key = find('key');
+  const keyGet = find('key-get');
   const keyMask = find('key-mask');
   const keyEditor = find('key-editor');
   const replace = find('key-replace');
@@ -74,6 +79,40 @@
       voice.add(new Option(settings.voiceName, settings.voiceName));
     }
     voice.value = settings.voiceName;
+    if (modelMode) {
+      let normalizedThinking = (settings.thinkingLevel || 'minimal').toLowerCase();
+      if (settings.model === 'gemini-3.8-live-extended-thinking' && (!normalizedThinking || normalizedThinking === 'minimal')) {
+        normalizedThinking = 'medium';
+      }
+      const modeValue = settings.model === 'gemini-3.8-live'
+        ? 'gemini-3.8-live:minimal'
+        : `${settings.model}:${normalizedThinking}`;
+      if (!Array.from(modelMode.options).some(option => option.value === modeValue)) {
+        modelMode.add(new Option(`${settings.model} (${normalizedThinking})`, modeValue));
+      }
+      modelMode.value = modeValue;
+      modelMode.disabled = busy;
+    }
+    if (persona) {
+      const nextPersona = settings.persona || '';
+      if (!Array.from(persona.options).some(option => option.value === nextPersona)) {
+        persona.add(new Option(nextPersona, nextPersona));
+      }
+      persona.value = nextPersona;
+      persona.disabled = busy;
+    }
+    if (brainMeta) {
+      brainMeta.textContent = settings.knowledgePath
+        ? `Search and read notes in ${settings.knowledgePath}.`
+        : 'Configure a Second Brain folder in Knowledge settings to enable reading your notes.';
+    }
+    for (const btn of capSwitches) {
+      const prop = btn.dataset.voiceCap;
+      const on = Boolean(settings[prop]);
+      btn.textContent = on ? 'ON' : 'OFF';
+      btn.setAttribute('aria-checked', String(on));
+      btn.disabled = busy;
+    }
     toggle.disabled = voice.disabled = busy;
     test.disabled = busy || !settings.enabled || !secret?.keySet;
   }
@@ -147,13 +186,36 @@
     replace.focus();
   });
 
-  save.addEventListener('click', () => {
+  const AI_STUDIO_KEY_URL = 'https://aistudio.google.com/apikey';
+  if (keyGet) {
+    keyGet.addEventListener('click', () => {
+      const openPromise = window.__TAURI__.shell?.open
+        ? window.__TAURI__.shell.open(AI_STUDIO_KEY_URL)
+        : Promise.reject(new Error('shell.open unavailable'));
+      Promise.resolve(openPromise).catch(() => {
+        invoke('cmd_open_file', { path: AI_STUDIO_KEY_URL }).catch(error => {
+          statusText(String(error), true);
+        });
+      });
+    });
+  }
+
+  function submitKey() {
     const apiKey = key.value.trim();
+    if (!apiKey) return;
     key.value = '';
     run(async () => {
       secret = await invoke('cmd_set_voice_api_key', { apiKey });
       replacing = false;
+      statusText('Gemini API key saved in system keychain.');
     });
+  }
+  save.addEventListener('click', submitKey);
+  key.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitKey();
+    }
   });
   clear.addEventListener('click', () => run(async () => {
     secret = await invoke('cmd_clear_voice_api_key');
@@ -169,6 +231,44 @@
       statusText('Applies to the next Voice session.');
     });
   });
+
+  if (modelMode) {
+    modelMode.addEventListener('change', () => {
+      const [model, thinkingLevel] = modelMode.value.split(':');
+      run(async () => {
+        settings = await invoke('cmd_update_voice_preferences', {
+          patch: { model, thinkingLevel: thinkingLevel || 'minimal' },
+        });
+        statusText('Model updated — applies to the next Voice session.');
+      });
+    });
+  }
+
+  if (persona) {
+    persona.addEventListener('change', () => {
+      const nextPersona = persona.value;
+      run(async () => {
+        settings = await invoke('cmd_update_voice_preferences', {
+          patch: { persona: nextPersona },
+        });
+        statusText('Personality updated — applies to the next Voice session.');
+      });
+    });
+  }
+
+  for (const btn of capSwitches) {
+    btn.addEventListener('click', () => {
+      if (!settings || busy) return;
+      const prop = btn.dataset.voiceCap;
+      const next = !Boolean(settings[prop]);
+      run(async () => {
+        settings = await invoke('cmd_update_voice_preferences', {
+          patch: { [prop]: next },
+        });
+        statusText('Updated — applies to the next Voice session.');
+      });
+    });
+  }
 
   test.addEventListener('click', () => run(async () => {
     const Audio = window.AudioContext || window.webkitAudioContext;

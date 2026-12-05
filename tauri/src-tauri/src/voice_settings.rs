@@ -1,5 +1,5 @@
 use minutes_core::{config::VoiceLiveConfig, Config};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
 pub(crate) fn available() -> bool {
@@ -22,25 +22,64 @@ pub(crate) struct VoiceSettings {
     needs_consent: bool,
     provider: String,
     voice_name: String,
+    model: String,
+    thinking_level: String,
+    persona: String,
+    brain_search: bool,
+    knowledge_path: String,
+    screen_on_request: bool,
+    ask_agent: bool,
+    html_prototypes: bool,
+    desktop_control: bool,
+    clipboard: bool,
+    music: bool,
 }
 
-fn settings(config: VoiceLiveConfig) -> VoiceSettings {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VoicePreferencesPatch {
+    model: Option<String>,
+    thinking_level: Option<String>,
+    persona: Option<String>,
+    brain_search: Option<bool>,
+    screen_on_request: Option<bool>,
+    ask_agent: Option<bool>,
+    html_prototypes: Option<bool>,
+    desktop_control: Option<bool>,
+    clipboard: Option<bool>,
+    music: Option<bool>,
+}
+
+fn settings(config: &Config) -> VoiceSettings {
+    let voice = &config.voice_live;
+    let knowledge_path = config.knowledge.path.to_string_lossy().trim().to_string();
     VoiceSettings {
         available: available(),
-        enabled: config.enabled && config.allow_cloud,
-        needs_consent: !config.allow_cloud,
-        provider: if config.provider == "gemini" {
+        enabled: voice.enabled && voice.allow_cloud,
+        needs_consent: !voice.allow_cloud,
+        provider: if voice.provider == "gemini" {
             "Google".into()
         } else {
-            config.provider
+            voice.provider.clone()
         },
-        voice_name: desktop_voice_name(&config.voice_name).into(),
+        voice_name: desktop_voice_name(&voice.voice_name).into(),
+        model: voice.model.clone(),
+        thinking_level: voice.thinking_level.clone(),
+        persona: voice.persona.clone(),
+        brain_search: voice.brain_search,
+        knowledge_path,
+        screen_on_request: voice.screen_on_request,
+        ask_agent: voice.ask_agent,
+        html_prototypes: voice.html_prototypes,
+        desktop_control: voice.desktop_control,
+        clipboard: voice.clipboard,
+        music: voice.music,
     }
 }
 
 #[tauri::command]
 pub(crate) fn cmd_voice_settings() -> VoiceSettings {
-    settings(Config::load().voice_live)
+    settings(&Config::load())
 }
 
 fn update_enabled(
@@ -61,6 +100,72 @@ fn update_enabled(
     Ok(())
 }
 
+fn apply_preferences_patch(
+    voice: &mut VoiceLiveConfig,
+    patch: VoicePreferencesPatch,
+) -> Result<(), String> {
+    let next_model = patch
+        .model
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(voice.model.as_str());
+    let next_thinking = patch
+        .thinking_level
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(voice.thinking_level.as_str());
+    if patch.model.is_some() || patch.thinking_level.is_some() {
+        minutes_core::interaction::live::LiveProfile::gemini_with_thinking(
+            next_model,
+            next_thinking,
+        )?;
+        voice.model = next_model.to_string();
+        voice.thinking_level = next_thinking.to_ascii_lowercase();
+    }
+    if let Some(persona) = patch.persona {
+        let normalized = persona.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "" | "morris") {
+            return Err("Unsupported Voice persona.".into());
+        }
+        voice.persona = normalized;
+    }
+    if let Some(v) = patch.brain_search {
+        voice.brain_search = v;
+    }
+    if let Some(v) = patch.screen_on_request {
+        voice.screen_on_request = v;
+    }
+    if let Some(v) = patch.ask_agent {
+        voice.ask_agent = v;
+    }
+    if let Some(v) = patch.html_prototypes {
+        voice.html_prototypes = v;
+    }
+    if let Some(v) = patch.desktop_control {
+        voice.desktop_control = v;
+    }
+    if let Some(v) = patch.clipboard {
+        voice.clipboard = v;
+    }
+    if let Some(v) = patch.music {
+        voice.music = v;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn cmd_update_voice_preferences(
+    patch: VoicePreferencesPatch,
+) -> Result<VoiceSettings, String> {
+    if !available() {
+        return Err("Desktop Voice is unavailable in this build.".into());
+    }
+    let mut config = Config::load();
+    apply_preferences_patch(&mut config.voice_live, patch)?;
+    config.save().map_err(|error| error.to_string())?;
+    Ok(settings(&config))
+}
+
 #[tauri::command]
 pub(crate) fn cmd_set_voice_enabled(
     app: tauri::AppHandle,
@@ -77,7 +182,7 @@ pub(crate) fn cmd_set_voice_enabled(
         let state = app.state::<crate::commands::AppState>();
         crate::commands::cmd_stop_voice(app.clone(), state)?;
     }
-    Ok(settings(config.voice_live))
+    Ok(settings(&config))
 }
 
 #[tauri::command]
@@ -227,5 +332,55 @@ mod tests {
         assert!(!voice.enabled && voice.allow_cloud);
         update_enabled(&mut voice, true, false).unwrap();
         assert!(voice.enabled);
+    }
+
+    #[test]
+    fn voice_preferences_patch_validates_models_persona_and_capabilities() {
+        let mut voice = VoiceLiveConfig::default();
+        assert!(apply_preferences_patch(
+            &mut voice,
+            VoicePreferencesPatch {
+                model: Some("unknown-model".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(apply_preferences_patch(
+            &mut voice,
+            VoicePreferencesPatch {
+                persona: Some("pirate".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        apply_preferences_patch(
+            &mut voice,
+            VoicePreferencesPatch {
+                model: Some("gemini-4-live".into()),
+                thinking_level: Some("low".into()),
+                persona: Some("morris".into()),
+                brain_search: Some(true),
+                screen_on_request: Some(true),
+                ask_agent: Some(true),
+                html_prototypes: Some(true),
+                desktop_control: Some(true),
+                clipboard: Some(true),
+                music: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(voice.model, "gemini-4-live");
+        assert_eq!(voice.thinking_level, "low");
+        assert_eq!(voice.persona, "morris");
+        assert!(
+            voice.brain_search
+                && voice.screen_on_request
+                && voice.ask_agent
+                && voice.html_prototypes
+                && voice.desktop_control
+                && voice.clipboard
+                && voice.music
+        );
     }
 }

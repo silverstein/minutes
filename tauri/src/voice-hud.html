@@ -70,6 +70,12 @@
     #meter i { display: block; width: 3px; height: 19px; background: var(--capture); border-radius: 2px; transform: scaleY(.16); transition: transform 110ms ease-out; }
     #preview { margin: 3px 0 0; line-height: 1.35; overflow-wrap: anywhere; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     #preview[data-speaker="user"] { color: var(--text-secondary); }
+    #review-card { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--capture-edge); }
+    #review-title { margin: 0 0 2px; font: 600 12px/1.3 system-ui, sans-serif; color: var(--text); }
+    #review-summary { margin: 0 0 7px; font-size: 11px; line-height: 1.35; color: var(--text-secondary); overflow-wrap: anywhere; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+    .review-actions { display: flex; gap: 6px; justify-content: flex-end; }
+    .review-btn { width: auto; height: 24px; padding: 0 10px; font: 500 11px/1 system-ui, sans-serif; border-color: var(--capture-edge); color: var(--text); }
+    .review-btn.primary { border-color: var(--capture); color: var(--capture); }
     main[data-expanded="true"] { max-height: calc(100vh - 10px); display: flex; flex-direction: column; }
     #details-pane { display: flex; flex-direction: column; min-height: 0; margin-top: 5px; border-top: 1px solid var(--capture-edge); }
     #route, #route-warning { flex: none; }
@@ -95,6 +101,14 @@
       </div>
     </header>
     <p id="preview" hidden></p>
+    <section id="review-card" aria-label="Approval required" hidden>
+      <p id="review-title"></p>
+      <p id="review-summary"></p>
+      <div class="review-actions">
+        <button id="review-reject" class="review-btn" type="button">Dismiss</button>
+        <button id="review-approve" class="review-btn primary" type="button">Approve</button>
+      </div>
+    </section>
     <section id="details-pane" aria-label="Voice details" hidden>
       <p id="route" hidden></p>
       <p id="route-warning" hidden>Virtual output selected. Check Sound settings if you can’t hear Voice.</p>
@@ -110,6 +124,11 @@
     const phase = document.getElementById('phase');
     const meter = document.querySelectorAll('#meter i');
     const preview = document.getElementById('preview');
+    const reviewCard = document.getElementById('review-card');
+    const reviewTitle = document.getElementById('review-title');
+    const reviewSummary = document.getElementById('review-summary');
+    const reviewApprove = document.getElementById('review-approve');
+    const reviewReject = document.getElementById('review-reject');
     const pane = document.getElementById('details-pane');
     const transcript = document.getElementById('transcript');
     const user = document.getElementById('user');
@@ -137,6 +156,7 @@
 
     function desiredLayout() {
       if (!pane.hidden) return 'expanded';
+      if (!reviewCard.hidden) return 'review';
       return preview.hidden ? 'compact' : 'preview';
     }
 
@@ -183,11 +203,37 @@
       stop.disabled = next.state === 'closed';
       details.disabled = next.state === 'closed' || next.state === 'error';
       if (next.state === 'closed' || next.state === 'error') pane.hidden = true;
+      const pending = (next.state !== 'closed' && next.state !== 'error') ? next.pendingReview : null;
+      reviewCard.hidden = !pending;
+      if (pending) {
+        reviewTitle.textContent = pending.title;
+        reviewSummary.textContent = pending.summary;
+        reviewApprove.disabled = reviewReject.disabled = false;
+      }
       hud.dataset.expanded = String(!pane.hidden);
       if (!pane.hidden) transcript.scrollTop = transcript.scrollHeight;
       updatePreview();
       resize();
     }
+
+    async function resolveReview(approve) {
+      const pending = snapshot?.pendingReview;
+      if (!pending) return;
+      reviewApprove.disabled = reviewReject.disabled = true;
+      try {
+        await core.invoke('cmd_resolve_voice_review', {
+          proposalId: pending.id,
+          approve,
+        });
+      } catch (error) {
+        preview.textContent = String(error);
+        preview.hidden = false;
+        reviewApprove.disabled = reviewReject.disabled = false;
+        resize();
+      }
+    }
+    reviewApprove.addEventListener('click', () => resolveReview(true));
+    reviewReject.addEventListener('click', () => resolveReview(false));
 
     details.addEventListener('click', () => {
       pane.hidden = !pane.hidden;

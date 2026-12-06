@@ -170,15 +170,56 @@ pub enum DocAction {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Open a visual Live Meeting Doc review UI (auto-splits in terminal-browser / Rex, or opens system browser)
+    Review {
+        /// Require the doc to belong to this capture session
+        #[arg(long)]
+        session: Option<String>,
+        /// Browser target: auto (MINUTES_BROWSER -> Rex+terminal-browser -> terminal-browser -> Rex -> system), terminal, rex, system, or none
+        #[arg(long, default_value = "auto", value_parser = ["auto", "terminal", "rex", "system", "none"])]
+        browser: String,
+        /// Split direction for terminal-browser or Rex (right, down, left, up)
+        #[arg(long, default_value = "right", value_parser = ["right", "down", "left", "up"])]
+        split: String,
+        /// Print structured JSON review feedback on completion instead of Markdown
+        #[arg(long)]
+        json: bool,
+        /// Do not open a browser automatically; print the localhost review URL and wait
+        #[arg(long)]
+        no_open: bool,
+        /// Idle timeout in seconds before closing automatically (default 1800)
+        #[arg(long, default_value_t = 1800)]
+        timeout_secs: u64,
+    },
 }
 
 /// Run a `minutes doc` subcommand against the default store.
 pub fn cmd_doc(action: DocAction, config: &Config) -> Result<()> {
     let store = MeetingDocStore::default_store();
-    if let DocAction::Watch { session } = action {
-        return cmd_doc_watch(session.as_deref(), &store, config);
+    match action {
+        DocAction::Watch { session } => cmd_doc_watch(session.as_deref(), &store, config),
+        DocAction::Review {
+            session,
+            browser,
+            split,
+            json,
+            no_open,
+            timeout_secs,
+        } => crate::doc_review::cmd_doc_review(
+            crate::doc_review::ReviewOptions {
+                session,
+                browser,
+                split,
+                json,
+                no_open,
+                timeout_secs,
+            },
+            &store,
+            config,
+            &mut std::io::stdout(),
+        ),
+        other => run_with_config(other, &store, config, &mut std::io::stdout()),
     }
-    run_with_config(action, &store, config, &mut std::io::stdout())
 }
 
 fn parse_citations(specs: &[String]) -> Result<Vec<Citation>> {
@@ -391,6 +432,9 @@ fn run_with_config(
         }
         DocAction::Watch { .. } => {
             bail!("`minutes doc watch` runs as an interactive renderer via cmd_doc");
+        }
+        DocAction::Review { .. } => {
+            bail!("`minutes doc review` runs as an interactive review server via cmd_doc");
         }
     }
     Ok(())

@@ -4278,6 +4278,7 @@ async function spawnCopilotCli(
 ): Promise<{
   session: CopilotObserverSession;
   exitedSuccessfully: () => boolean;
+  waitForExitCode: (timeoutMs?: number) => Promise<number | null | undefined>;
 }> {
   const paths = copilotObserverPaths();
   await mkdir(paths.root, { recursive: true });
@@ -4290,6 +4291,17 @@ async function spawnCopilotCli(
   const stderrFd = openSync(paths.stderr, "a");
   let child: ReturnType<typeof spawn>;
   let exitCode: number | null | undefined;
+  let exitSettled = false;
+  let resolveExitPromise: ((code: number | null | undefined) => void) | null = null;
+  const exitPromise = new Promise<number | null | undefined>((resolveExit) => {
+    resolveExitPromise = resolveExit;
+  });
+  const settleExit = (code: number | null | undefined) => {
+    if (exitSettled) return;
+    exitSettled = true;
+    exitCode = code;
+    resolveExitPromise?.(code);
+  };
   try {
     child = spawn(
       MINUTES_BIN,
@@ -4300,7 +4312,8 @@ async function spawnCopilotCli(
         env: mcpCliChildEnv({ RUST_LOG: "info" }),
       }
     );
-    child.once("exit", (code) => { exitCode = code; });
+    child.once("exit", (code) => { settleExit(code); });
+    child.once("error", () => { settleExit(null); });
   } finally {
     closeSync(stdoutFd);
     closeSync(stderrFd);
@@ -4332,7 +4345,18 @@ async function spawnCopilotCli(
     }
     throw error;
   }
-  return { session, exitedSuccessfully: () => exitCode === 0 };
+  const waitForExitCode = async (timeoutMs = 500): Promise<number | null | undefined> => {
+    if (exitSettled) return exitCode;
+    return await new Promise<number | null | undefined>((resolveWait) => {
+      const timer = setTimeout(() => resolveWait(exitCode), timeoutMs);
+      timer.unref?.();
+      exitPromise.then((code) => {
+        clearTimeout(timer);
+        resolveWait(code);
+      });
+    });
+  };
+  return { session, exitedSuccessfully: () => exitCode === 0, waitForExitCode };
 }
 
 function processIsAlive(pid: number): boolean {
@@ -8858,7 +8882,7 @@ if (COPILOT_SUPPORTED) {
       }
 
       try {
-        const { session: observerSession, exitedSuccessfully } = await spawnCopilotCli(goal, surface);
+        const { session: observerSession, exitedSuccessfully, waitForExitCode } = await spawnCopilotCli(goal, surface);
         const status = await waitForCopilotStatus(
           (candidate) => candidate.active || !processIsAlive(observerSession.pid),
           5000
@@ -8902,6 +8926,9 @@ if (COPILOT_SUPPORTED) {
           };
         }
 
+        // Wait briefly for Node's child `exit` event to fire after ESRCH so a
+        // fast guided-setup exit (code 0) is never misread as an error.
+        await waitForExitCode(500);
         if (status.available && status.setup_needed && exitedSuccessfully()) {
           return {
             content: [{

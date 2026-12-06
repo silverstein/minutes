@@ -3,9 +3,9 @@
 > Generated file. Do not edit by hand.
 > Source: manifest.json + crates/mcp/src/index.ts
 > Regenerate: node scripts/generate_llms_txt.mjs
-> Last generated: 2026-12-05
+> Last generated: 2026-12-06
 
-Minutes exposes 34 tools, 11 resources, and 6 prompt templates through the MCP server.
+Minutes exposes 37 tools, 11 resources, and 6 prompt templates through the MCP server.
 
 ## Install
 
@@ -55,6 +55,32 @@ Reference URL: https://useminutes.app/docs/mcp/tools#tool-copilot-status
 Read observed copilot nudges incrementally by cursor or time window
 
 Reference URL: https://useminutes.app/docs/mcp/tools#tool-read-copilot-nudges
+
+### Live Meeting Doc
+
+<a id="tool-get-meeting-doc"></a>
+
+#### `get_meeting_doc`
+
+Read the active live meeting doc (user notes, agenda, agent outline, advice cards, and pending/accepted questions and decisions)
+
+Reference URL: https://useminutes.app/docs/mcp/tools#tool-get-meeting-doc
+
+<a id="tool-prep-meeting-doc"></a>
+
+#### `prep_meeting_doc`
+
+Seed the active live meeting doc with cited local-memory prep cards (contradictions, open commitments, prior meetings); strictly excludes restricted meetings
+
+Reference URL: https://useminutes.app/docs/mcp/tools#tool-prep-meeting-doc
+
+<a id="tool-propose-meeting-doc-item"></a>
+
+#### `propose_meeting_doc_item`
+
+Propose a cited outline update, advice card, open question, or draft decision in the active live meeting doc (allowlist-gated and revision-checked; never edits user notes or saved meeting files)
+
+Reference URL: https://useminutes.app/docs/mcp/tools#tool-propose-meeting-doc-item
 
 ### Recording
 

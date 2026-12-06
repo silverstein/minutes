@@ -3,7 +3,7 @@
 > Generated from `manifest.json` by `node scripts/generate_llms_txt.mjs`.
 > Do not edit by hand.
 
-This manifest contains 34 MCP tools.
+This manifest contains 37 MCP tools.
 
 | Tool | Description |
 |---|---|
@@ -41,3 +41,6 @@ This manifest contains 34 MCP tools.
 | `knowledge_status` | Show the current state of the knowledge base — configuration, adapter, people count, log entries |
 | `add_agent_annotation` | Append attributed agent commentary as an agent.annotation event, never editing meeting markdown or frontmatter (allowlist-gated by ~/.minutes/agents.allow) |
 | `get_agent_annotations` | Compatibility name only: unavailable because an annotation's source pointer and body are both author-supplied, so revalidating the pointer cannot bound what the body discloses |
+| `get_meeting_doc` | Read the active live meeting doc (user notes, agenda, agent outline, advice cards, and pending/accepted questions and decisions) |
+| `prep_meeting_doc` | Seed the active live meeting doc with cited local-memory prep cards (contradictions, open commitments, prior meetings); strictly excludes restricted meetings |
+| `propose_meeting_doc_item` | Propose a cited outline update, advice card, open question, or draft decision in the active live meeting doc (allowlist-gated and revision-checked; never edits user notes or saved meeting files) |

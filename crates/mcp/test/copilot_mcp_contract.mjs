@@ -63,6 +63,9 @@ try {
     "stop_copilot",
     "copilot_status",
     "read_copilot_nudges",
+    "get_meeting_doc",
+    "prep_meeting_doc",
+    "propose_meeting_doc_item",
   ]) {
     assert(toolNames.has(name), `tools/list is missing ${name}`);
   }

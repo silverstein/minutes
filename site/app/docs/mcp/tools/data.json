@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05",
+  "generatedAt": "2026-12-06",
   "installCommand": "npx minutes-mcp",
   "documentationUrl": "https://useminutes.app/for-agents",
   "supportUrl": "https://github.com/silverstein/minutes/discussions",
@@ -241,6 +241,27 @@
       "group": "Agent Event Bus",
       "anchorId": "tool-get-agent-annotations",
       "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-get-agent-annotations"
+    },
+    {
+      "name": "get_meeting_doc",
+      "description": "Read the active live meeting doc (user notes, agenda, agent outline, advice cards, and pending/accepted questions and decisions)",
+      "group": "Live Meeting Doc",
+      "anchorId": "tool-get-meeting-doc",
+      "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-get-meeting-doc"
+    },
+    {
+      "name": "prep_meeting_doc",
+      "description": "Seed the active live meeting doc with cited local-memory prep cards (contradictions, open commitments, prior meetings); strictly excludes restricted meetings",
+      "group": "Live Meeting Doc",
+      "anchorId": "tool-prep-meeting-doc",
+      "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-prep-meeting-doc"
+    },
+    {
+      "name": "propose_meeting_doc_item",
+      "description": "Propose a cited outline update, advice card, open question, or draft decision in the active live meeting doc (allowlist-gated and revision-checked; never edits user notes or saved meeting files)",
+      "group": "Live Meeting Doc",
+      "anchorId": "tool-propose-meeting-doc-item",
+      "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-propose-meeting-doc-item"
     }
   ],
   "resources": [

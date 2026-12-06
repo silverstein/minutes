@@ -36,7 +36,11 @@ sudo rm -f /etc/apt/sources.list.d/google-chrome*.list \
 # of the apt lock/retry limits below.
 choose_ubuntu_mirror() {
   local codename="$1" mirror
-  for mirror in https://mirrors.edge.kernel.org/ubuntu https://archive.ubuntu.com/ubuntu; do
+  for mirror in \
+    https://mirrors.edge.kernel.org/ubuntu \
+    https://archive.ubuntu.com/ubuntu \
+    http://azure.archive.ubuntu.com/ubuntu \
+    http://archive.ubuntu.com/ubuntu; do
     if curl -4 --fail --silent --show-error --connect-timeout 5 --max-time 10 \
       --output /dev/null "$mirror/dists/$codename/InRelease"; then
       printf '%s\n' "$mirror"

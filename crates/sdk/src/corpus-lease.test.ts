@@ -682,11 +682,11 @@ describe("stable corpus lease", () => {
       await withStableCorpusLease(root, () => undefined, { timeoutMs: 60_000 });
       const setupMs = performance.now() - setupStarted;
 
-      // Measured setup plus either hook stays below the deadline; measured
-      // setup plus both hooks exceeds it. Scaling the hook delay to setup
-      // leaves additional room for run-to-run setup variation.
-      const hookDelayMs = Math.max(1_000, Math.ceil(setupMs));
-      const timeoutMs = Math.ceil(setupMs + hookDelayMs * 1.5);
+      // One hook plus setup stays below the deadline; two hooks alone exceed
+      // it even if the second run's setup is near-instant. This avoids relying
+      // on cold-to-warm setup timing differences on Windows runners (#802).
+      const hookDelayMs = Math.max(1_000, Math.ceil(setupMs * 3));
+      const timeoutMs = Math.ceil(hookDelayMs * 1.75);
       let operationCalls = 0;
       let baselineCalls = 0;
       let manifestCalls = 0;

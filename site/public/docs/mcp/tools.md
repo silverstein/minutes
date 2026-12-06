@@ -5,7 +5,7 @@
 > Regenerate: node scripts/generate_llms_txt.mjs
 > Last generated: 2026-12-06
 
-Minutes exposes 37 tools, 11 resources, and 6 prompt templates through the MCP server.
+Minutes exposes 37 tools, 12 resources, and 6 prompt templates through the MCP server.
 
 ## Install
 
@@ -393,6 +393,14 @@ Reference URL: https://useminutes.app/docs/mcp/tools#resource-recent-events
 Agent annotations are withheld until their source policy provenance can be revalidated
 
 Reference URL: https://useminutes.app/docs/mcp/tools#resource-agent-annotations
+
+<a id="resource-focus"></a>
+
+#### `minutes://focus`
+
+Currently focused document (CURRENT_ARTIFACT.md) and meeting (CURRENT_MEETING.md) open in the Minutes desktop app, with sensitivity: restricted files withheld.
+
+Reference URL: https://useminutes.app/docs/mcp/tools#resource-focus
 
 ### Memory
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createTestApp } from "tui";
-import { createCockpit } from "./cockpit.ts";
+import { createCockpit, parseCliArgs } from "./cockpit.ts";
 import { createDemoDataSource, sanitizeLine, sanitizeTerminalText } from "./data.ts";
 
 function screenText(lines: string[]): string {
@@ -220,4 +220,17 @@ test("sanitizes ANSI escape sequences and Unicode bidi overrides", () => {
   const nasty = "\x1b[31mRED\x1b[0m \u202Espoof\u202C\x07\nnext";
   assert.equal(sanitizeTerminalText(nasty), "RED spoof\nnext");
   assert.equal(sanitizeLine(nasty), "RED spoof next");
+});
+
+test("parseCliArgs handles --play, --demo, --tab, --help, and --version", () => {
+  assert.deepEqual(parseCliArgs(["--play", "--tab", "pulse"]), {
+    help: false,
+    version: false,
+    demo: true,
+    demoStream: true,
+    autoPlay: true,
+    tab: "pulse",
+  });
+  assert.equal(parseCliArgs(["--version"]).version, true);
+  assert.equal(parseCliArgs(["-h"]).help, true);
 });

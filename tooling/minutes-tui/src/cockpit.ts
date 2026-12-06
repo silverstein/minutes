@@ -1628,23 +1628,35 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   };
 }
 
-function parseCliArgs(argv: string[]): {
+export interface ParsedCliArgs {
   help: boolean;
+  version: boolean;
   demo: boolean;
   demoStream: boolean;
+  autoPlay: boolean;
   tab: CockpitTab;
-} {
+}
+
+export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let help = false;
+  let version = false;
   let demo = false;
   let demoStream = false;
+  let autoPlay = false;
   let tab: CockpitTab = "live";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       help = true;
+    } else if (arg === "-v" || arg === "--version") {
+      version = true;
     } else if (arg === "--demo") {
       demo = true;
+    } else if (arg === "--play") {
+      demo = true;
+      demoStream = true;
+      autoPlay = true;
     } else if (arg === "--demo-stream") {
       demo = true;
       demoStream = true;
@@ -1655,7 +1667,7 @@ function parseCliArgs(argv: string[]): {
       }
     }
   }
-  return { help, demo, demoStream, tab };
+  return { help, version, demo, demoStream, autoPlay, tab };
 }
 
 function printHelp(): void {
@@ -1664,10 +1676,12 @@ function printHelp(): void {
       "minutes-tui — Interactive terminal cockpit for Minutes (Labs prototype)",
       "",
       "Usage:",
-      "  npm start                    Launch connected to live Minutes CLI & ~/.minutes/live-doc",
-      "  npm start -- --demo          Launch with interactive demo meeting, proposals & archive",
-      "  npm start -- --demo-stream   Launch live streaming contradiction-catch demo (Space advances beats)",
-      "  npm start -- --tab meetings  Start on a specific tab (live | meetings | doc | pulse)",
+      "  minutes-tui                 Launch connected to live Minutes CLI & ~/.minutes/live-doc",
+      "  minutes-tui --play          Guided interactive demo call (auto-streams contradiction card; press a to approve)",
+      "  minutes-tui --demo          Launch with interactive demo meeting, proposals & archive",
+      "  minutes-tui --demo-stream   Step through live demo beats manually with Space",
+      "  minutes-tui --tab meetings  Start on a specific tab (live | meetings | doc | pulse)",
+      "  minutes-tui --version       Print package version",
       "",
       "Keys:",
       "  1-4         Switch tabs (Live Cockpit / Meetings / Meeting Doc / Pulse & Actions)",
@@ -1677,7 +1691,7 @@ function printHelp(): void {
       "  n / g       Add Note / Agenda item to live meeting doc",
       "  a / d       Accept / Dismiss highlighted agent proposal",
       "  c           Copy rendered Meeting Doc or selected meeting path (OSC 52)",
-      "  Space       Advance next live demo beat (in --demo-stream mode)",
+      "  Space       Advance next live demo beat (in --play or --demo-stream mode)",
       "  r           Refresh live state",
       "  m           Toggle Demo / Live data mode",
       "  q / Ctrl+C  Quit",
@@ -1696,6 +1710,10 @@ if (isMain) {
     printHelp();
     process.exit(0);
   }
+  if (args.version) {
+    process.stdout.write("minutes-tui 0.1.0\n");
+    process.exit(0);
+  }
 
   let stopApp: (() => void) | null = null;
   const demoSource = createDemoDataSource({ streamMode: args.demoStream });
@@ -1708,14 +1726,28 @@ if (isMain) {
   });
 
   const app = runApp(controller.appOptions);
-  stopApp = () => {
-    clearInterval(timer);
-    app.stop();
-  };
+  let playTimer: ReturnType<typeof setInterval> | null = null;
+  if (args.autoPlay) {
+    playTimer = setInterval(() => {
+      if (!controller.advanceDemoBeat()) {
+        if (playTimer) clearInterval(playTimer);
+        playTimer = null;
+        return;
+      }
+      app.redraw();
+    }, 3200);
+    playTimer.unref();
+  }
 
   const timer = setInterval(() => {
     controller.refresh();
     app.redraw();
   }, 2000);
   timer.unref();
+
+  stopApp = () => {
+    clearInterval(timer);
+    if (playTimer) clearInterval(playTimer);
+    app.stop();
+  };
 }

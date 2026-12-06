@@ -3,10 +3,23 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Labs terminal cockpit for Minutes powered by vercel-labs/tui",
+  "bin": {
+    "minutes-tui": "./bin/minutes-tui.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
     "start": "node --experimental-strip-types src/cockpit.ts",
     "demo": "node --experimental-strip-types src/cockpit.ts --demo",
+    "play": "node --experimental-strip-types src/cockpit.ts --play",
     "demo:stream": "node --experimental-strip-types src/cockpit.ts --demo-stream",
     "video": "node --experimental-strip-types scripts/render-demo-video.mjs",
     "test": "node --test --experimental-strip-types src/cockpit.test.ts",

@@ -234,3 +234,26 @@ test("parseCliArgs handles --play, --demo, --tab, --help, and --version", () => 
   assert.equal(parseCliArgs(["--version"]).version, true);
   assert.equal(parseCliArgs(["-h"]).help, true);
 });
+
+test("prep hotkey seeds cited local-memory cards and P promotes approved doc", () => {
+  const demo = createDemoDataSource();
+  const cockpit = createCockpit({
+    liveSource: demo,
+    demoSource: demo,
+    initialMode: "demo",
+  });
+  const app = createTestApp({
+    ...cockpit.appOptions,
+    columns: 124,
+    rows: 34,
+  });
+
+  app.press("p");
+  assert.match(screenText(app.screen()), /Seed Local Memory Prep Cards/);
+  app.type("pricing @Sarah");
+  app.press("enter");
+  assert.match(screenText(app.screen()), /Seeded 1 cited memory prep card/);
+
+  app.press("P");
+  assert.match(screenText(app.screen()), /Promoted user notes, agenda/);
+});

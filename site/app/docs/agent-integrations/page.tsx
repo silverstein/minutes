@@ -16,7 +16,12 @@ const surfaces = [
   ["MCP server", "The host supports MCP tools, resources, and prompts.", "Claude Desktop, Codex, Gemini CLI"],
   ["Portable skills", "The host discovers Agent Skills-style .agents/skills folders.", "Codex, Gemini CLI, Pi"],
   ["Host-specific skills", "The host needs a different generated shape.", "Claude Code plugin, OpenCode commands"],
-  ["agent_command backend", "Minutes should call the agent CLI for summaries.", "claude, codex, opencode, pi"],
+  ["agent_command backend", "Minutes should call the agent CLI for summaries.", "claude, codex, fx, opencode, pi"],
+  [
+    "SDK tool definitions",
+    "Embed policy-enforced Minutes tools directly into a TypeScript agent runtime.",
+    "minutes-sdk createMinutesToolDefinitions() · Vercel AI SDK, Vercel Eve",
+  ],
   [
     "OpenAI-compatible backend",
     "Minutes should call a model API directly, not an agent loop.",
@@ -59,6 +64,8 @@ const current = [
   ["Codex", "Portable .agents skills plus MCP."],
   ["Gemini CLI", "Portable .agents skills plus MCP."],
   ["Pi coding agent", "Portable .agents skills plus opt-in agent_command = \"pi\" summarization. No .pi/skills export."],
+  ["fx (vercel-labs/fx)", "Native lazy-loaded MCP via ~/.fx/mcp.json, opt-in agent_command = \"fx\" (fx ask --no-save without --full-access), and minutes room --doc --agent fx."],
+  ["Vercel Eve & AI SDK", "Zero-dependency createMinutesToolDefinitions() in minutes-sdk with host-bound restricted exclusion, plus the examples/eve-meeting-chief-of-staff/ reference workspace."],
   ["Cursor and editors", "Raw meeting files and MCP where the host supports it."],
 ] as const;
 

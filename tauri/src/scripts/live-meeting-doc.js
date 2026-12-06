@@ -9,6 +9,7 @@
   const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 
   let currentDoc = null;
+  let currentGrants = null;
   let busy = false;
   let openPollTimer = null;
   let bgPollTimer = null;
@@ -333,6 +334,71 @@
     }
   }
 
+  function renderAgentGrants(grants) {
+    currentGrants = grants || null;
+    const container = $('live-doc-agent-grants');
+    if (!container) return;
+    clearChildren(container);
+    const list = Array.isArray(grants?.agents) ? grants.agents : [];
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'Allowlist status unavailable.';
+      container.appendChild(empty);
+      return;
+    }
+    for (const agent of list) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'live-doc-agent-chip';
+      btn.dataset.agentId = agent.id;
+      btn.setAttribute('aria-pressed', agent.allowed ? 'true' : 'false');
+      btn.disabled = busy;
+
+      const dot = document.createElement('span');
+      dot.className = 'live-doc-agent-dot';
+      btn.appendChild(dot);
+
+      const label = document.createElement('span');
+      label.textContent = agent.allowed ? `${agent.label} · Allowed` : `Allow ${agent.label}`;
+      btn.appendChild(label);
+
+      btn.addEventListener('click', () => handleToggleAgentGrant(agent.id, !agent.allowed));
+      container.appendChild(btn);
+    }
+  }
+
+  async function refreshAgentGrants() {
+    try {
+      const grants = await invoke('cmd_meeting_doc_get_agent_grants');
+      if (grants) renderAgentGrants(grants);
+    } catch {
+      // Non-fatal if older backend or read-only environment.
+    }
+  }
+
+  async function handleToggleAgentGrant(agentId, enabled) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const grants = await invoke('cmd_meeting_doc_set_agent_grant', {
+        agent: agentId,
+        enabled: Boolean(enabled),
+      });
+      renderAgentGrants(grants);
+      setStatus(
+        enabled
+          ? `Allowed ${agentId} to propose cited items into Live Doc (~/.minutes/agents.allow).`
+          : `Revoked Live Doc proposal access for ${agentId}.`
+      );
+    } catch (err) {
+      setStatus(`Could not update agent access: ${String(err)}`, true);
+    } finally {
+      setBusy(false);
+      if (currentGrants) renderAgentGrants(currentGrants);
+    }
+  }
+
   async function refreshDoc(silent = false) {
     try {
       const doc = await invoke('cmd_meeting_doc_get');
@@ -493,7 +559,7 @@
     ov.classList.add('active');
     const previewEl = $('live-doc-promote-preview');
     if (previewEl) previewEl.hidden = true;
-    await Promise.all([refreshDoc(false), populatePromoteTargets()]);
+    await Promise.all([refreshDoc(false), refreshAgentGrants(), populatePromoteTargets()]);
     if (openPollTimer) clearInterval(openPollTimer);
     openPollTimer = setInterval(() => {
       if (!busy) refreshDoc(true);
@@ -600,6 +666,21 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && overlay()?.classList.contains('active')) {
         closeModal();
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        typeof e.key === 'string' &&
+        e.key.toLowerCase() === 'd'
+      ) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (overlay()?.classList.contains('active')) {
+          closeModal();
+        } else {
+          void openModal();
+        }
       }
     });
 

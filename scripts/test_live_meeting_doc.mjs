@@ -38,6 +38,7 @@ function makeHarness(handlers = {}) {
       this.textContent = "";
       this.className = "";
       this.dataset = {};
+      this.attributes = {};
       this.children = [];
       this._classes = new Set();
       this.classList = {
@@ -45,6 +46,12 @@ function makeHarness(handlers = {}) {
         remove: (c) => this._classes.delete(c),
         contains: (c) => this._classes.has(c),
       };
+    }
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    }
+    getAttribute(name) {
+      return this.attributes[name] ?? null;
     }
     get firstChild() {
       return this.children[0] ?? null;
@@ -386,4 +393,63 @@ test("Post-recording promote nudge surfaces Review & Promote dry-run preview wit
   await get("live-doc-promote-apply-btn").emit("click");
   await flush();
   assert.equal(get("live-doc-promote-banner").hidden, true);
+});
+
+test("Agent Access chips toggle ~/.minutes/agents.allow and Cmd+Shift+D toggles modal", async () => {
+  let allowed = { claude: false, codex: true, eve: false };
+  const grantsPayload = () => ({
+    allowlistPath: "/Users/mat/.minutes/agents.allow",
+    agents: [
+      { id: "claude", label: "Claude", allowed: allowed.claude, custom: false },
+      { id: "codex", label: "Codex", allowed: allowed.codex, custom: false },
+      { id: "eve", label: "Eve", allowed: allowed.eve, custom: false },
+    ],
+  });
+
+  const { get, document, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => sampleDoc(),
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_get_agent_grants: () => grantsPayload(),
+    cmd_meeting_doc_set_agent_grant: ({ agent, enabled }) => {
+      allowed[agent] = enabled;
+      return grantsPayload();
+    },
+  });
+
+  await flush();
+  assert.equal(get("live-doc-overlay").classList.contains("active"), false);
+
+  // Cmd+Shift+D opens the modal and loads Agent Access chips.
+  let prevented = false;
+  await document.emit("keydown", {
+    metaKey: true,
+    shiftKey: true,
+    altKey: false,
+    key: "D",
+    preventDefault: () => {
+      prevented = true;
+    },
+  });
+  await flush();
+  assert.equal(prevented, true);
+  assert.equal(get("live-doc-overlay").classList.contains("active"), true);
+
+  const chips = get("live-doc-agent-grants").children;
+  assert.equal(chips.length, 3);
+  assert.equal(chips[0].getAttribute("aria-pressed"), "false");
+  assert.equal(chips[1].getAttribute("aria-pressed"), "true");
+
+  // Click Claude chip -> enables claude in agents.allow.
+  await chips[0].emit("click");
+  await flush();
+  assert.ok(
+    calls.some(
+      (c) => c.cmd === "cmd_meeting_doc_set_agent_grant" && c.args.agent === "claude" && c.args.enabled === true
+    )
+  );
+  assert.equal(get("live-doc-agent-grants").children[0].getAttribute("aria-pressed"), "true");
+
+  // Cmd+Shift+D again closes the modal.
+  await document.emit("keydown", { metaKey: true, shiftKey: true, altKey: false, key: "d" });
+  assert.equal(get("live-doc-overlay").classList.contains("active"), false);
 });

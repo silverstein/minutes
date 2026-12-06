@@ -419,9 +419,9 @@ signups get monthly.`}</code>
                 Agents propose with citations; you accept or dismiss
               </p>
               <p className="mt-3 text-[14px] leading-7 text-[var(--text-secondary)]">
-                User-owned notes and agenda stay yours. Seed pre-call memory with{" "}
-                <span className="font-mono text-[13px] text-[var(--text)]">minutes doc prep</span>,
-                review cited proposals, and merge only accepted items with{" "}
+                Prep from local memory in one click on any upcoming calendar call, toggle{" "}
+                <span className="font-mono text-[13px] text-[var(--text)]">⌘⇧D</span>{" "}
+                mid-call to review cited proposals from Claude, Codex, or Eve, and preview before merging with{" "}
                 <span className="font-mono text-[13px] text-[var(--text)]">minutes doc promote</span>.
               </p>
               <p className="mt-4 text-[14px] text-[var(--text)]">

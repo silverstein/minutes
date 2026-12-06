@@ -49,6 +49,7 @@ import {
   collectPolicyToolSearchSnapshots,
   contentBearingAgentToolNames,
   contentBearingAgentResourceNames,
+  readDesktopFocusContext,
   enforceRestrictedContentPolicy,
   enrichWithFrontmatter,
   extractMarkdownSection,
@@ -5653,6 +5654,7 @@ describe("agent trust readiness bridge", () => {
   it("enumerates every registered content-bearing resource behind the per-read gate", () => {
     expect(contentBearingAgentResourceNames()).toEqual(
       [
+        "focus",
         "live_copilot",
         "live_events",
         "live_events_since_seq",
@@ -5662,6 +5664,42 @@ describe("agent trust readiness bridge", () => {
         "recent_meetings",
       ].sort()
     );
+  });
+
+  it("readDesktopFocusContext exposes open artifact/meeting focus and redacts restricted files (#1300)", () => {
+    const workspace = mkdtempSync(join(tmpdir(), "minutes-focus-test-"));
+    try {
+      expect(readDesktopFocusContext(workspace)).toEqual({ artifact: null, meeting: null });
+
+      const normalDoc = join(workspace, "q3-plan.md");
+      writeFileSync(normalDoc, "# Q3 Plan\n\nHold Pro at $29/mo.\n");
+      writeFileSync(
+        join(workspace, "CURRENT_ARTIFACT.md"),
+        `# Open Artifact\n\n- **Path**: \`${normalDoc}\`\n- **File**: q3-plan.md\n\n## Preview\n\nHold Pro at $29/mo.\n`
+      );
+
+      const restrictedMeeting = join(workspace, "secret-comp.md");
+      writeFileSync(
+        restrictedMeeting,
+        "---\ntitle: Comp\nsensitivity: restricted\n---\n\nSECRET_FOCUS_CONTENT\n"
+      );
+      writeFileSync(
+        join(workspace, "CURRENT_MEETING.md"),
+        `# Comp\n\n- **Path**: \`${restrictedMeeting}\`\n\nSECRET_FOCUS_CONTENT\n`
+      );
+
+      const focus = readDesktopFocusContext(workspace);
+      expect(focus.artifact?.name).toBe("q3-plan.md");
+      expect(focus.artifact?.path).toBe(normalDoc);
+      expect(focus.artifact?.restricted).toBe(false);
+      expect(focus.artifact?.preview).toContain("Hold Pro at $29/mo.");
+
+      expect(focus.meeting?.restricted).toBe(true);
+      expect(focus.meeting?.preview).toBeUndefined();
+      expect(JSON.stringify(focus)).not.toContain("SECRET_FOCUS_CONTENT");
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it("does not gate non-content mutation tools on agent-read readiness", async () => {

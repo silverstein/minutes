@@ -248,7 +248,7 @@ function categorizeTool(name) {
 function categorizeResource(name) {
   const groups = {
     Dashboard: new Set(["Minutes Dashboard"]),
-    Status: new Set(["recording_status", "recent_events", "agent_annotations"]),
+    Status: new Set(["recording_status", "focus", "recent_events", "agent_annotations"]),
     Meetings: new Set(["recent_meetings", "meeting"]),
     Memory: new Set(["open_actions", "recent-ideas"]),
     Live: new Set(["live_events", "live_events_since_seq", "live_copilot"]),

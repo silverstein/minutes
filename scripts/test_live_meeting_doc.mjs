@@ -59,6 +59,15 @@ function makeHarness(handlers = {}) {
       }
       return child;
     }
+    insertBefore(child, ref) {
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.unshift(child);
+      if (this.tagName === "SELECT" && this.children.length === 1 && !this.value) {
+        this.value = child.value;
+      }
+      return child;
+    }
     removeChild(child) {
       const idx = this.children.indexOf(child);
       if (idx >= 0) this.children.splice(idx, 1);
@@ -281,4 +290,100 @@ test("Empty state initializes a new live doc on demand", async () => {
   assert.equal(get("live-doc-empty-pane").hidden, true);
   assert.equal(get("live-doc-active-pane").hidden, false);
   assert.equal(get("live-doc-title").textContent, "Board Prep");
+});
+
+test("Calendar prepForUpcoming seeds multi-attendee memory and opens Live Doc modal", async () => {
+  let doc = null;
+  const { get, window, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_prep: (args) => {
+      doc = sampleDoc({
+        title: args.title || "Live Meeting Doc",
+        decisions: { rev: 0, items: [] },
+      });
+      return {
+        doc,
+        adviceAdded: 2,
+        questionsProposed: 1,
+        skippedDuplicates: 0,
+      };
+    },
+  });
+
+  await flush();
+  await window.MinutesLiveDoc.prepForUpcoming({
+    title: "Q3 Pricing & Security Sync",
+    attendees: ["Alex", "Maya"],
+  });
+  await flush();
+
+  assert.equal(get("live-doc-overlay").classList.contains("active"), true);
+  assert.equal(get("live-doc-title").textContent, "Q3 Pricing & Security Sync");
+  assert.equal(get("live-doc-prep-topic").value, "Q3 Pricing & Security Sync");
+  assert.equal(get("live-doc-prep-person").value, "Alex");
+  const prepCall = calls.find((c) => c.cmd === "cmd_meeting_doc_prep");
+  assert.ok(prepCall);
+  assert.equal(prepCall.args.title, "Q3 Pricing & Security Sync");
+  assert.deepEqual(prepCall.args.people, ["Alex", "Maya"]);
+  assert.match(get("live-doc-status").textContent, /Prepped "Q3 Pricing & Security Sync" with 3 cited local-memory card/);
+});
+
+test("Post-recording promote nudge surfaces Review & Promote dry-run preview without silent writes", async () => {
+  let doc = sampleDoc();
+  const { get, window, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [
+      { path: "/meetings/2026-04-09-old.md", title: "Old Sync", date: "2026-04-09T10:00:00Z" },
+    ],
+    cmd_meeting_doc_promote: ({ path, dryRun }) => ({
+      doc,
+      path,
+      dryRun,
+      wrote: !dryRun,
+      renderedMarkdown: "<!-- minutes:approved-doc:start -->\n- Customer wants annual\n<!-- minutes:approved-doc:end -->",
+      acceptedDecisions: 0,
+      acceptedQuestions: 0,
+      notesCount: 1,
+      agendaCount: 1,
+    }),
+  });
+
+  await flush();
+  get("live-doc-promote-banner").hidden = true;
+
+  // Notify that a recording just saved — banner appears with count and meeting title.
+  const shown = await window.MinutesLiveDoc.notifySavedMeeting({
+    path: "/meetings/2026-04-10-brand-new.md",
+    title: "Brand New Call",
+  });
+  assert.equal(shown, true);
+  assert.equal(get("live-doc-promote-banner").hidden, false);
+  assert.match(get("live-doc-promote-banner-title").textContent, /2 approved items ready for Brand New Call/);
+  // Must NEVER have written silently!
+  assert.equal(calls.some((c) => c.cmd === "cmd_meeting_doc_promote"), false);
+
+  // Clicking Review & Promote opens modal, selects the new file, and runs dry-run preview only.
+  await get("btn-live-doc-promote-review").emit("click");
+  await flush();
+  assert.equal(get("live-doc-overlay").classList.contains("active"), true);
+  assert.equal(get("live-doc-promote-target").value, "/meetings/2026-04-10-brand-new.md");
+  assert.equal(get("live-doc-promote-preview").hidden, false);
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.cmd === "cmd_meeting_doc_promote" &&
+        c.args.path === "/meetings/2026-04-10-brand-new.md" &&
+        c.args.dryRun === true
+    )
+  );
+  assert.equal(
+    calls.some((c) => c.cmd === "cmd_meeting_doc_promote" && c.args.dryRun === false),
+    false
+  );
+
+  // Explicit Promote writes and auto-hides the nudge banner.
+  await get("live-doc-promote-apply-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-promote-banner").hidden, true);
 });

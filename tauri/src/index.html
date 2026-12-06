@@ -4601,6 +4601,59 @@
       gap: 12px;
     }
 
+    .live-doc-modal-empty {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .live-doc-nudge {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .live-doc-nudge[hidden] {
+      display: none;
+    }
+
+    .live-doc-nudge-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .live-doc-nudge-title {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .live-doc-nudge-sub {
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .live-doc-nudge-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .upcoming .btn-secondary {
+      text-transform: none;
+      letter-spacing: 0;
+      font-size: var(--text-xs);
+      font-weight: 500;
+    }
+
     #live-doc-overlay .btn-secondary {
       text-transform: none;
       letter-spacing: 0;
@@ -6858,8 +6911,21 @@
         <div class="upcoming-title" id="upcoming-title"></div>
         <div class="upcoming-time" id="upcoming-time"></div>
       </div>
+      <button class="btn btn-secondary btn-sm" id="btn-prep-upcoming" type="button" title="Seed local memory prep into Live Doc">Prep</button>
       <button class="btn btn-primary btn-sm" id="btn-record-upcoming">Record</button>
       <button class="upcoming-dismiss" id="btn-dismiss-upcoming" type="button" aria-haspopup="menu" aria-label="Hide this suggestion" title="Hide this suggestion">&times;</button>
+    </div>
+
+    <!-- Live Meeting Doc promote nudge (shown after a recording saves when approved items exist) -->
+    <div class="live-doc-nudge" id="live-doc-promote-banner" hidden role="status">
+      <div class="live-doc-nudge-info">
+        <div class="live-doc-nudge-title" id="live-doc-promote-banner-title"></div>
+        <div class="live-doc-nudge-sub" id="live-doc-promote-banner-sub"></div>
+      </div>
+      <div class="live-doc-nudge-actions">
+        <button class="btn btn-primary btn-sm" id="btn-live-doc-promote-review" type="button">Review &amp; Promote</button>
+        <button class="upcoming-dismiss" id="btn-live-doc-promote-dismiss" type="button" aria-label="Dismiss promote suggestion" title="Dismiss">&times;</button>
+      </div>
     </div>
 
     <!-- Call detected banner -->
@@ -10125,6 +10191,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
               // Auto-open the result when processing completes successfully
               if (wasProcessing && latestOutput && latestOutput.kind === 'saved') {
                 openMeetingDetail(latestOutput.path);
+                void window.MinutesLiveDoc?.notifySavedMeeting?.(latestOutput);
               }
             }
           } // end if (!isLiveTranscript)
@@ -14343,6 +14410,16 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
                 mins < 60 ? `In ${mins} minutes` :
                   `In ${Math.floor(mins / 60)}h ${mins % 60}m`;
           upcoming.classList.add('active');
+
+          const prepUpcomingBtn = document.getElementById('btn-prep-upcoming');
+          if (prepUpcomingBtn) {
+            prepUpcomingBtn.onclick = () => {
+              void window.MinutesLiveDoc?.prepForUpcoming?.({
+                title: next.title || '',
+                attendees: Array.isArray(next.attendees) ? next.attendees : [],
+              });
+            };
+          }
 
           document.getElementById('btn-record-upcoming').onclick = async () => {
             try {

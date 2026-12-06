@@ -7,11 +7,12 @@
 
 use chrono::Utc;
 use minutes_core::meeting_doc::{
-    build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, SectionKind,
-    UserDecisionAction,
+    build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
+    SectionKind, UserDecisionAction,
 };
 use minutes_core::Config;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,39 +99,109 @@ fn init_in_store(
         .map_err(|e| e.to_string())
 }
 
+fn push_unique_cards(
+    cards: &mut Vec<MemoryPrepCard>,
+    seen: &mut HashSet<(bool, String)>,
+    batch: Vec<MemoryPrepCard>,
+    cap: usize,
+) {
+    for card in batch {
+        if cards.len() >= cap {
+            break;
+        }
+        let key = (card.propose_question, card.text.trim().to_ascii_lowercase());
+        if seen.insert(key) {
+            cards.push(card);
+        }
+    }
+}
+
 fn prep_in_store(
     store: &MeetingDocStore,
     config: &Config,
+    title: Option<String>,
     topic: Option<String>,
     person: Option<String>,
+    people: Option<Vec<String>>,
     limit: Option<usize>,
 ) -> Result<MeetingDocPrepResponse, String> {
+    let clean_title = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     let clean_topic = topic
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
-    let clean_person = person
+    let mut clean_people: Vec<String> = Vec::new();
+    let mut seen_people: HashSet<String> = HashSet::new();
+    if let Some(p) = person
         .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty());
+        .filter(|p| !p.is_empty())
+    {
+        if seen_people.insert(p.to_ascii_lowercase()) {
+            clean_people.push(p);
+        }
+    }
+    let from_people_list = people
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|s| !s.trim().is_empty()));
+    if let Some(list) = people {
+        for raw in list {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_people.insert(trimmed.to_ascii_lowercase()) {
+                clean_people.push(trimmed.to_string());
+                if clean_people.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
     let bounded_limit = limit.unwrap_or(6).clamp(1, 20);
 
     // Ensure a live doc exists before seeding memory cards so Prep works in one click.
     if matches!(store.load(None), Err(MeetingDocError::NotFound)) {
-        let auto_title = match (&clean_topic, &clean_person) {
+        let auto_title = clean_title.or_else(|| match (&clean_topic, clean_people.first()) {
             (Some(t), Some(p)) => Some(format!("{t} · {p}")),
             (Some(t), None) => Some(t.clone()),
             (None, Some(p)) => Some(format!("Meeting with {p}")),
             (None, None) => Some("Live Meeting Doc".to_string()),
-        };
+        });
         init_in_store(store, auto_title, None)?;
     }
 
-    let cards = build_memory_prep_cards(
-        config,
-        clean_topic.as_deref(),
-        clean_person.as_deref(),
-        bounded_limit,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut cards: Vec<MemoryPrepCard> = Vec::new();
+    let mut seen_cards: HashSet<(bool, String)> = HashSet::new();
+
+    if clean_people.is_empty() {
+        let batch = build_memory_prep_cards(config, clean_topic.as_deref(), None, bounded_limit)
+            .map_err(|e| e.to_string())?;
+        push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+    } else if clean_people.len() == 1 && !from_people_list {
+        let batch = build_memory_prep_cards(
+            config,
+            clean_topic.as_deref(),
+            Some(clean_people[0].as_str()),
+            bounded_limit,
+        )
+        .map_err(|e| e.to_string())?;
+        push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+    } else {
+        // Multi-attendee / calendar prep: pull topic-scoped context first, then
+        // per-attendee open commitments & conflicts across past meetings.
+        if let Some(topic_str) = clean_topic.as_deref() {
+            let topic_batch = build_memory_prep_cards(config, Some(topic_str), None, bounded_limit)
+                .map_err(|e| e.to_string())?;
+            push_unique_cards(&mut cards, &mut seen_cards, topic_batch, bounded_limit);
+        }
+        for attendee in &clean_people {
+            if cards.len() >= bounded_limit {
+                break;
+            }
+            let batch =
+                build_memory_prep_cards(config, None, Some(attendee.as_str()), bounded_limit)
+                    .map_err(|e| e.to_string())?;
+            push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+        }
+    }
 
     let prep = store
         .apply_memory_prep(None, &cards)
@@ -212,16 +283,20 @@ pub fn cmd_meeting_doc_init(
 
 #[tauri::command]
 pub fn cmd_meeting_doc_prep(
+    title: Option<String>,
     topic: Option<String>,
     person: Option<String>,
+    people: Option<Vec<String>>,
     limit: Option<usize>,
 ) -> Result<MeetingDocPrepResponse, String> {
     let config = Config::load();
     prep_in_store(
         &MeetingDocStore::default_store(),
         &config,
+        title,
         topic,
         person,
+        people,
         limit,
     )
 }
@@ -321,8 +396,10 @@ mod tests {
         let prep = prep_in_store(
             &store,
             &config,
+            None,
             Some("pricing".into()),
             Some("Sarah".into()),
+            None,
             Some(6),
         )
         .unwrap();
@@ -392,5 +469,61 @@ mod tests {
         assert!(merged.contains("Offer 15% annual prepay"));
         assert!(merged.contains("Lock $49/seat annual enterprise pricing"));
         assert!(!merged.contains("Send annual order form"));
+    }
+
+    #[test]
+    fn desktop_meeting_doc_prep_deduplicates_multi_attendee_calendar_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).unwrap();
+
+        std::fs::write(
+            meetings_dir.join("2026-04-01-alex-sync.md"),
+            "---\ntitle: Q3 Kickoff\ntype: meeting\ndate: 2026-04-01T10:00:00Z\nduration: 20m\naction_items:\n  - assignee: Alex\n    task: Share Q3 seat sensitivity sheet\n    status: open\n---\n\nKickoff prep with Alex.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-04-02-maya-sync.md"),
+            "---\ntitle: Security Review\ntype: meeting\ndate: 2026-04-02T14:00:00Z\nduration: 25m\naction_items:\n  - assignee: Maya\n    task: Confirm EU SOC2 timeline\n    status: open\n---\n\nSecurity review with Maya.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-04-03-restricted-maya.md"),
+            "---\ntitle: Private HR\ntype: meeting\ndate: 2026-04-03T15:00:00Z\nduration: 10m\nsensitivity: restricted\naction_items:\n  - assignee: Maya\n    task: SECRET_MAYA_ITEM\n    status: open\n---\n\nSECRET_MAYA_BODY\n",
+        )
+        .unwrap();
+
+        let store = test_store(dir.path());
+        let config = Config {
+            output_dir: meetings_dir,
+            ..Default::default()
+        };
+
+        let prep = prep_in_store(
+            &store,
+            &config,
+            Some("Q3 Pricing & Security Sync".into()),
+            Some("Q3 Pricing & Security Sync".into()),
+            None,
+            Some(vec!["Alex".into(), "Maya".into(), "alex".into()]),
+            Some(8),
+        )
+        .unwrap();
+
+        assert_eq!(
+            prep.doc.title.as_deref(),
+            Some("Q3 Pricing & Security Sync")
+        );
+        let combined = prep
+            .doc
+            .advice
+            .cards
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined.contains("Share Q3 seat sensitivity sheet"));
+        assert!(combined.contains("Confirm EU SOC2 timeline"));
+        assert!(!combined.contains("SECRET_MAYA"));
     }
 }

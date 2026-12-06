@@ -13,6 +13,7 @@
   let openPollTimer = null;
   let bgPollTimer = null;
   let meetingsLoaded = false;
+  let pendingPromoteTarget = null;
 
   const overlay = () => $('live-doc-overlay');
   const openBtn = () => $('btn-live-doc-open');
@@ -54,6 +55,43 @@
     const decisions = (doc.decisions?.items || []).filter((i) => i.status === 'proposed').length;
     const questions = (doc.questions?.items || []).filter((i) => i.status === 'proposed').length;
     return decisions + questions;
+  }
+
+  function promotableCount(doc) {
+    if (!doc) return 0;
+    const notes = (doc.notes?.entries || []).length;
+    const agenda = (doc.agenda?.items || []).length;
+    const decisions = (doc.decisions?.items || []).filter((i) => i.status === 'accepted').length;
+    const questions = (doc.questions?.items || []).filter((i) => i.status === 'accepted').length;
+    return notes + agenda + decisions + questions;
+  }
+
+  function hidePromoteNudge() {
+    pendingPromoteTarget = null;
+    const banner = $('live-doc-promote-banner');
+    if (banner) banner.hidden = true;
+  }
+
+  function showPromoteNudge(target, doc) {
+    const banner = $('live-doc-promote-banner');
+    const titleEl = $('live-doc-promote-banner-title');
+    const subEl = $('live-doc-promote-banner-sub');
+    const count = promotableCount(doc);
+    if (!banner || !target?.path || count === 0) {
+      hidePromoteNudge();
+      return;
+    }
+    pendingPromoteTarget = {
+      path: target.path,
+      title: target.title || target.path.split(/[\\/]/).pop() || 'saved meeting',
+    };
+    if (titleEl) {
+      titleEl.textContent = `Live Doc has ${count} approved item${count === 1 ? '' : 's'} ready for ${pendingPromoteTarget.title}`;
+    }
+    if (subEl) {
+      subEl.textContent = 'Preview the Markdown diff before merging notes, agenda, and accepted items into the saved meeting.';
+    }
+    banner.hidden = false;
   }
 
   function updateBadge(doc) {
@@ -433,6 +471,9 @@
           `Preview ready: ${res.notesCount} note(s), ${res.agendaCount} agenda item(s), ${res.acceptedDecisions} accepted decision(s), ${res.acceptedQuestions} accepted question(s).`
         );
       } else {
+        if (res.wrote) {
+          hidePromoteNudge();
+        }
         setStatus(
           res.wrote
             ? `Promoted approved record into ${path.split(/[\\/]/).pop()} (${res.notesCount} note(s), ${res.agendaCount} agenda, ${res.acceptedDecisions} decision(s), ${res.acceptedQuestions} question(s)).`
@@ -469,11 +510,90 @@
     }
   }
 
+  async function prepForUpcoming(event) {
+    const title = typeof event?.title === 'string' ? event.title.trim() : '';
+    const attendees = Array.isArray(event?.attendees)
+      ? event.attendees.map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+    await openModal();
+    if (busy) return;
+    const topicEl = $('live-doc-prep-topic');
+    const personEl = $('live-doc-prep-person');
+    if (topicEl && title) topicEl.value = title;
+    if (personEl && attendees[0]) personEl.value = attendees[0];
+    setBusy(true);
+    setStatus(
+      title
+        ? `Prepping "${title}" from policy-authorized local memory…`
+        : 'Querying policy-authorized local memory…'
+    );
+    try {
+      const res = await invoke('cmd_meeting_doc_prep', {
+        title: title || null,
+        topic: title || null,
+        person: attendees[0] || null,
+        people: attendees.length > 0 ? attendees : null,
+        limit: 8,
+      });
+      renderDoc(res.doc);
+      const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
+      setStatus(
+        added > 0
+          ? `Prepped${title ? ` "${title}"` : ''} with ${added} cited local-memory card(s) (restricted meetings excluded).`
+          : `Live Doc ready${title ? ` for "${title}"` : ''}. No new matching local-memory cards found.`
+      );
+      if (!meetingsLoaded) await populatePromoteTargets();
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function notifySavedMeeting(output) {
+    if (!output?.path) return false;
+    try {
+      const doc = await invoke('cmd_meeting_doc_get');
+      renderDoc(doc || null);
+      if (doc && promotableCount(doc) > 0) {
+        showPromoteNudge(output, doc);
+        return true;
+      }
+      hidePromoteNudge();
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async function reviewAndPromote(targetPath) {
+    const chosen = targetPath || pendingPromoteTarget?.path || '';
+    await openModal();
+    const select = $('live-doc-promote-target');
+    if (select && chosen) {
+      if (!Array.from(select.options).some((o) => o.value === chosen)) {
+        const opt = document.createElement('option');
+        opt.value = chosen;
+        opt.textContent = pendingPromoteTarget?.title || chosen.split(/[\\/]/).pop() || chosen;
+        select.insertBefore(opt, select.firstChild);
+      }
+      select.value = chosen;
+      if (typeof select.scrollIntoView === 'function') {
+        select.scrollIntoView({ block: 'nearest' });
+      }
+    }
+    if (chosen) {
+      await handlePromote(true);
+    }
+  }
+
   function wire() {
     openBtn()?.addEventListener('click', openModal);
     liveOpenBtn()?.addEventListener('click', openModal);
     $('btn-live-doc-close')?.addEventListener('click', closeModal);
     $('btn-live-doc-refresh')?.addEventListener('click', () => refreshDoc(false));
+    $('btn-live-doc-promote-review')?.addEventListener('click', () => reviewAndPromote());
+    $('btn-live-doc-promote-dismiss')?.addEventListener('click', hidePromoteNudge);
     overlay()?.addEventListener('click', (e) => {
       if (e.target === overlay()) closeModal();
     });
@@ -521,5 +641,9 @@
     close: closeModal,
     refresh: () => refreshDoc(false),
     pendingCount: () => pendingCount(currentDoc),
+    promotableCount: () => promotableCount(currentDoc),
+    prepForUpcoming,
+    notifySavedMeeting,
+    reviewAndPromote,
   };
 })();

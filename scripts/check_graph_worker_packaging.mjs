@@ -19,7 +19,7 @@ const EXPECTED_SOURCE_SHA256 = {
   authority: "2275155b7dd21b47bb0e3a2d79b90ca550d9f27e9997f072cf30e13dde707cf4",
   helperPlist: "543617b03e757520a201bd0a7751cc6aadb48cf0d6b4a44bfc9ef4323a69850f",
   helperEntry: "0efe701412d909021d6ae784eac941e7d9b9d1a0f2ee0f3144bcb15fc2b2ba18",
-  cliCargo: "a9f8a0431a10a1e309aee7a3b1b348288e1251eb26ff2bcc12cee479e0772be8",
+  cliCargo: "757735c7a977731eb104c9aa83cbd778d0ae33503e647528adf7a47e145c3d0c",
 };
 
 const sources = {

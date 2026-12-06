@@ -22,11 +22,28 @@ import {
   type ReadOptions,
 } from "./reader.js";
 
+import {
+  getMeetingDoc,
+  LIVE_DOC_AGENT_SECTIONS,
+  LIVE_DOC_SECTIONS,
+  prepMeetingDoc,
+  proposeMeetingDocItem,
+  type GetMeetingDocInput,
+  type LiveDocAgentSection,
+  type LiveDocCliOptions,
+  type LiveDocSection,
+  type LiveMeetingDoc,
+  type PrepMeetingDocInput,
+} from "./meeting-doc.js";
+
 export interface JsonSchemaProperty {
-  type: "string" | "integer" | "number" | "boolean";
+  type: "string" | "integer" | "number" | "boolean" | "array";
   description: string;
   minimum?: number;
   maximum?: number;
+  enum?: readonly string[];
+  items?: { type: "string" };
+  minItems?: number;
 }
 
 export interface JsonSchemaObject {
@@ -392,6 +409,202 @@ export function createMinutesToolDefinitions(
         }
         return getPersonProfile(dir, name, readOpts);
       },
+    },
+  };
+}
+
+export interface MinutesLiveDocToolOptions extends LiveDocCliOptions {
+  /**
+   * Host-pinned agent identity passed to `propose_meeting_doc_item`
+   * (must match an entry in `~/.minutes/agents.allow`).
+   *
+   * Bound at host configuration time and never exposed as a model-controlled
+   * parameter, preventing prompt injections from spoofing another agent's
+   * allowlist grant. Required unless `readOnly: true`.
+   */
+  agent?: string;
+  /**
+   * When `true`, omits write tools (`prep_meeting_doc`, `propose_meeting_doc_item`)
+   * and returns only `get_meeting_doc`. Defaults to `false`.
+   */
+  readOnly?: boolean;
+}
+
+export interface MinutesLiveDocReadOnlyToolSet {
+  get_meeting_doc: MinutesToolDefinition<
+    GetMeetingDocInput,
+    { active: boolean; doc: LiveMeetingDoc | Record<string, unknown> | null }
+  >;
+}
+
+export interface MinutesLiveDocToolSet extends MinutesLiveDocReadOnlyToolSet {
+  prep_meeting_doc: MinutesToolDefinition<
+    PrepMeetingDocInput,
+    { output: string }
+  >;
+  propose_meeting_doc_item: MinutesToolDefinition<
+    {
+      section: LiveDocAgentSection;
+      expected_rev: number;
+      text: string;
+      citations: string[];
+      session?: string;
+      ttl_secs?: number;
+    },
+    { output: string }
+  >;
+}
+
+/**
+ * Create framework-agnostic tool definitions for the Living War Room
+ * (`get_meeting_doc`, `prep_meeting_doc`, `propose_meeting_doc_item`).
+ *
+ * Compose alongside `createMinutesToolDefinitions()` to wire full pre-call
+ * memory prep and cited live proposals into Vercel AI SDK, Vercel Eve, or
+ * any JSON-Schema function-calling agent runtime.
+ */
+export function createMinutesLiveDocToolDefinitions(
+  options: MinutesLiveDocToolOptions & { readOnly: true }
+): MinutesLiveDocReadOnlyToolSet;
+export function createMinutesLiveDocToolDefinitions(
+  options: MinutesLiveDocToolOptions & { readOnly?: false }
+): MinutesLiveDocToolSet;
+export function createMinutesLiveDocToolDefinitions(
+  options: MinutesLiveDocToolOptions = {}
+): MinutesLiveDocReadOnlyToolSet | MinutesLiveDocToolSet {
+  const cliOpts: LiveDocCliOptions = {
+    bin: options.bin,
+    timeoutMs: options.timeoutMs,
+    env: options.env,
+    runner: options.runner,
+  };
+
+  const get_meeting_doc: MinutesLiveDocReadOnlyToolSet["get_meeting_doc"] = {
+    name: "get_meeting_doc",
+    description:
+      "Read the active live meeting doc (user notes, agenda, agent outline, advice cards, and pending/accepted questions and decisions).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        section: {
+          type: "string",
+          enum: LIVE_DOC_SECTIONS,
+          description: "Optional section to return instead of the full meeting doc.",
+        },
+        session: {
+          type: "string",
+          description: "Optional capture session ID that the active doc must match.",
+        },
+      },
+      additionalProperties: false,
+    },
+    execute: async (input = {}) => {
+      const doc = await getMeetingDoc(
+        {
+          section: input.section as LiveDocSection | undefined,
+          session: input.session,
+        },
+        cliOpts
+      );
+      return { active: doc !== null, doc };
+    },
+  };
+
+  if (options.readOnly === true) {
+    return { get_meeting_doc };
+  }
+
+  const pinnedAgent =
+    typeof options.agent === "string" ? options.agent.trim() : "";
+  if (!pinnedAgent) {
+    throw new Error(
+      "createMinutesLiveDocToolDefinitions requires a non-empty host-pinned `agent` unless `readOnly: true` is set"
+    );
+  }
+
+  return {
+    get_meeting_doc,
+
+    prep_meeting_doc: {
+      name: "prep_meeting_doc",
+      description:
+        "Seed the active live meeting doc with cited local-memory prep cards (unresolved decision conflicts, open commitments, prior meetings). Strictly excludes sensitivity: restricted meetings.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          topic: {
+            type: "string",
+            description: "Optional topic filter (e.g. 'pricing' or 'SOC2').",
+          },
+          person: {
+            type: "string",
+            description: "Optional person or assignee filter (e.g. 'Sarah').",
+          },
+          limit: {
+            type: "integer",
+            description: "Maximum number of memory prep cards to seed (1-20, default 6).",
+            minimum: 1,
+            maximum: 20,
+          },
+          session: {
+            type: "string",
+            description: "Optional capture session ID that the active doc must match.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input = {}) => prepMeetingDoc(input, cliOpts),
+    },
+
+    propose_meeting_doc_item: {
+      name: "propose_meeting_doc_item",
+      description:
+        "Propose a cited outline update, advice card, open question, or draft decision in the active live meeting doc for human 1-click approval. Never edits user notes or saved meeting markdown.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          section: {
+            type: "string",
+            enum: LIVE_DOC_AGENT_SECTIONS,
+            description: "Target agent-writable section (outline, advice, questions, or decisions).",
+          },
+          expected_rev: {
+            type: "integer",
+            minimum: 0,
+            description: "Expected current revision of the target section (from get_meeting_doc).",
+          },
+          text: {
+            type: "string",
+            description: "Proposal or section body text.",
+          },
+          citations: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            description:
+              "Non-empty citations in kind:id format (e.g. 'transcript:line-12' or 'meeting:2026-04-02-pricing.md').",
+          },
+          session: {
+            type: "string",
+            description: "Optional capture session ID that the active doc must match.",
+          },
+          ttl_secs: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional TTL in seconds for advice cards.",
+          },
+        },
+        required: ["section", "expected_rev", "text", "citations"],
+        additionalProperties: false,
+      },
+      execute: async (input) =>
+        proposeMeetingDocItem(
+          {
+            ...input,
+            agent: pinnedAgent,
+          },
+          cliOpts
+        ),
     },
   };
 }

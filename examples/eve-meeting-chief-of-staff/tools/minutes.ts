@@ -4,8 +4,10 @@
 // "minutes-sdk" instead of the relative workspace path below.
 
 import {
+  createMinutesLiveDocToolDefinitions,
   createMinutesToolDefinitions,
   defaultDir,
+  type MinutesLiveDocToolSet,
   type MinutesToolDefinition,
   type MinutesToolSet,
 } from "../../../crates/sdk/src/index.js";
@@ -24,6 +26,19 @@ export const minutesTools: MinutesToolSet = createMinutesToolDefinitions({
 });
 
 /**
+ * Optional Living War Room tools for pre-call memory prep and cited proposals.
+ *
+ * `agent` is host-pinned to `"eve"` (matching an entry in `~/.minutes/agents.allow`)
+ * so untrusted transcripts cannot impersonate another agent's allowlist grant.
+ */
+export const minutesWarRoomTools: MinutesToolSet & MinutesLiveDocToolSet = {
+  ...minutesTools,
+  ...createMinutesLiveDocToolDefinitions({
+    agent: process.env.MINUTES_AGENT_ID || "eve",
+  }),
+};
+
+/**
  * Helper for adapting `minutesTools` directly into Vercel AI SDK v5/v6:
  *
  * ```ts
@@ -38,8 +53,11 @@ export const minutesTools: MinutesToolSet = createMinutesToolDefinitions({
  * });
  * ```
  */
-export function toAiSdkTools<TAiTool>(
-  toolSet: MinutesToolSet,
+export function toAiSdkTools<
+  TToolSet extends Record<string, MinutesToolDefinition<any, any>>,
+  TAiTool,
+>(
+  toolSet: TToolSet,
   adapter: {
     tool: (config: {
       description: string;
@@ -48,9 +66,9 @@ export function toAiSdkTools<TAiTool>(
     }) => TAiTool;
     jsonSchema: (schema: unknown) => unknown;
   }
-): Record<keyof MinutesToolSet, TAiTool> {
+): Record<keyof TToolSet, TAiTool> {
   const entries = Object.entries(toolSet) as Array<
-    [keyof MinutesToolSet, MinutesToolDefinition<any, any>]
+    [keyof TToolSet, MinutesToolDefinition<any, any>]
   >;
 
   return Object.fromEntries(
@@ -62,5 +80,5 @@ export function toAiSdkTools<TAiTool>(
         execute: def.execute,
       }),
     ])
-  ) as Record<keyof MinutesToolSet, TAiTool>;
+  ) as Record<keyof TToolSet, TAiTool>;
 }

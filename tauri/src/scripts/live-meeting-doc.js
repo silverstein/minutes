@@ -1,0 +1,525 @@
+/* Live Meeting Doc ("Living War Room") desktop modal controller.
+ * All storage, allowlist checks, restricted-meeting exclusion, and idempotent
+ * promotion live in minutes-core; this script only renders and invokes Tauri
+ * commands using safe textContent DOM construction. */
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+
+  let currentDoc = null;
+  let busy = false;
+  let openPollTimer = null;
+  let bgPollTimer = null;
+  let meetingsLoaded = false;
+
+  const overlay = () => $('live-doc-overlay');
+  const openBtn = () => $('btn-live-doc-open');
+  const liveOpenBtn = () => $('btn-live-doc-from-live');
+  const badgeEl = () => $('live-doc-badge');
+
+  function setStatus(text, isError = false) {
+    const el = $('live-doc-status');
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.dataset.error = 'false';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = text;
+    el.dataset.error = String(Boolean(isError));
+  }
+
+  function setBusy(next) {
+    busy = next;
+    for (const id of [
+      'live-doc-init-btn',
+      'live-doc-prep-btn',
+      'live-doc-note-btn',
+      'live-doc-agenda-btn',
+      'live-doc-promote-preview-btn',
+      'live-doc-promote-apply-btn',
+      'btn-live-doc-refresh',
+    ]) {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    }
+  }
+
+  function pendingCount(doc) {
+    if (!doc) return 0;
+    const decisions = (doc.decisions?.items || []).filter((i) => i.status === 'proposed').length;
+    const questions = (doc.questions?.items || []).filter((i) => i.status === 'proposed').length;
+    return decisions + questions;
+  }
+
+  function updateBadge(doc) {
+    const el = badgeEl();
+    if (!el) return;
+    const count = pendingCount(doc);
+    if (count > 0) {
+      el.textContent = String(count);
+      el.hidden = false;
+    } else {
+      el.textContent = '';
+      el.hidden = true;
+    }
+  }
+
+  function clearChildren(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function formatCitations(citations) {
+    if (!Array.isArray(citations) || citations.length === 0) return '';
+    return citations
+      .map((c) => `${c.source_kind || 'ref'}:${c.event_id || ''}`)
+      .filter(Boolean)
+      .join(' · ');
+  }
+
+  function renderAdvice(doc) {
+    const list = $('live-doc-advice-list');
+    clearChildren(list);
+    const cards = doc?.advice?.cards || [];
+    if (cards.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'No prep or advice cards yet. Click Prep from Memory to seed open commitments and prior context.';
+      list.appendChild(empty);
+      return;
+    }
+    for (const card of cards) {
+      const row = document.createElement('div');
+      row.className = 'live-doc-card';
+
+      const body = document.createElement('div');
+      body.className = 'live-doc-card-text';
+      body.textContent = card.text || '';
+      row.appendChild(body);
+
+      const meta = document.createElement('div');
+      meta.className = 'live-doc-card-meta';
+      const citeText = formatCitations(card.citations);
+      meta.textContent = citeText
+        ? `${card.author_agent || 'memory'} · ${citeText}`
+        : (card.author_agent || 'memory');
+      row.appendChild(meta);
+
+      list.appendChild(row);
+    }
+  }
+
+  function renderProposals(doc) {
+    const list = $('live-doc-proposals-list');
+    clearChildren(list);
+
+    const rows = [];
+    for (const item of doc?.decisions?.items || []) {
+      rows.push({ section: 'decisions', label: 'Decision', item });
+    }
+    for (const item of doc?.questions?.items || []) {
+      rows.push({ section: 'questions', label: 'Question', item });
+    }
+
+    const visible = rows.filter((r) => r.item.status !== 'dismissed');
+    if (visible.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'No agent proposals yet. Allowlisted agents (CLI, MCP, or Voice Live) surface cited decisions and questions here for approval.';
+      list.appendChild(empty);
+      return;
+    }
+
+    // Pending proposals first, accepted below.
+    visible.sort((a, b) => {
+      const aPending = a.item.status === 'proposed' ? 0 : 1;
+      const bPending = b.item.status === 'proposed' ? 0 : 1;
+      return aPending - bPending;
+    });
+
+    for (const entry of visible) {
+      const { section, label, item } = entry;
+      const row = document.createElement('div');
+      row.className = 'live-doc-card';
+      row.dataset.status = item.status || 'proposed';
+
+      const top = document.createElement('div');
+      top.className = 'live-doc-card-head';
+
+      const pill = document.createElement('span');
+      pill.className = 'live-doc-pill';
+      pill.dataset.kind = item.status === 'accepted' ? 'accepted' : 'proposed';
+      pill.textContent = item.status === 'accepted' ? `${label} · Accepted` : `${label} · Pending`;
+      top.appendChild(pill);
+
+      if (item.status === 'proposed') {
+        const actions = document.createElement('div');
+        actions.className = 'live-doc-inline-actions';
+
+        const acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'btn btn-primary btn-sm';
+        acceptBtn.textContent = 'Accept';
+        acceptBtn.addEventListener('click', () => handleDecide(section, item.id, 'accept'));
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'btn btn-secondary btn-sm';
+        dismissBtn.textContent = 'Dismiss';
+        dismissBtn.addEventListener('click', () => handleDecide(section, item.id, 'dismiss'));
+
+        actions.appendChild(acceptBtn);
+        actions.appendChild(dismissBtn);
+        top.appendChild(actions);
+      }
+
+      row.appendChild(top);
+
+      const body = document.createElement('div');
+      body.className = 'live-doc-card-text';
+      body.textContent = item.text || '';
+      row.appendChild(body);
+
+      const meta = document.createElement('div');
+      meta.className = 'live-doc-card-meta';
+      const citeText = formatCitations(item.citations);
+      meta.textContent = citeText
+        ? `${item.proposed_by || 'agent'} · ${citeText}`
+        : (item.proposed_by || 'agent');
+      row.appendChild(meta);
+
+      list.appendChild(row);
+    }
+  }
+
+  function renderNotesAndAgenda(doc) {
+    const notesList = $('live-doc-notes-list');
+    clearChildren(notesList);
+    const entries = doc?.notes?.entries || [];
+    if (entries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'No user notes yet.';
+      notesList.appendChild(empty);
+    } else {
+      for (const note of entries) {
+        const li = document.createElement('div');
+        li.className = 'live-doc-bullet';
+        li.textContent = note.elapsed ? `[${note.elapsed}] ${note.text}` : (note.text || '');
+        notesList.appendChild(li);
+      }
+    }
+
+    const agendaList = $('live-doc-agenda-list');
+    clearChildren(agendaList);
+    const items = doc?.agenda?.items || [];
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'No agenda items yet.';
+      agendaList.appendChild(empty);
+    } else {
+      for (const item of items) {
+        const li = document.createElement('div');
+        li.className = 'live-doc-bullet';
+        const marker = item.status === 'covered' ? '✓' : item.status === 'skipped' ? '–' : '○';
+        li.textContent = `${marker} ${item.text || ''}`;
+        agendaList.appendChild(li);
+      }
+    }
+  }
+
+  function renderDoc(doc) {
+    currentDoc = doc;
+    updateBadge(doc);
+
+    const titleEl = $('live-doc-title');
+    const subEl = $('live-doc-sub');
+    const emptyPane = $('live-doc-empty-pane');
+    const activePane = $('live-doc-active-pane');
+
+    if (!doc) {
+      if (titleEl) titleEl.textContent = 'Live Meeting Doc';
+      if (subEl) subEl.textContent = 'No active live doc. Start one or click Prep from Memory to seed cited context before a call.';
+      if (emptyPane) emptyPane.hidden = false;
+      if (activePane) activePane.hidden = true;
+      return;
+    }
+
+    if (titleEl) titleEl.textContent = doc.title || 'Live Meeting Doc';
+    if (subEl) {
+      const state = doc.frozen ? 'Frozen (ready to promote)' : `Active · rev ${doc.revision ?? 0}`;
+      subEl.textContent = `Session ${doc.session_id} · ${state} · Restricted meetings stay excluded from memory prep.`;
+    }
+    if (emptyPane) emptyPane.hidden = true;
+    if (activePane) activePane.hidden = false;
+
+    renderAdvice(doc);
+    renderProposals(doc);
+    renderNotesAndAgenda(doc);
+  }
+
+  async function populatePromoteTargets() {
+    const select = $('live-doc-promote-target');
+    if (!select) return;
+    try {
+      const meetings = await invoke('cmd_list_meetings', { limit: 25 });
+      const prev = select.value;
+      clearChildren(select);
+      const list = Array.isArray(meetings) ? meetings : [];
+      if (list.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No saved meetings found yet';
+        select.appendChild(opt);
+        return;
+      }
+      for (const m of list) {
+        if (!m?.path) continue;
+        const opt = document.createElement('option');
+        opt.value = m.path;
+        const dateStr = typeof m.date === 'string' ? m.date.slice(0, 10) : '';
+        opt.textContent = dateStr ? `${dateStr} · ${m.title || m.path}` : (m.title || m.path);
+        select.appendChild(opt);
+      }
+      if (prev && Array.from(select.options).some((o) => o.value === prev)) {
+        select.value = prev;
+      }
+      meetingsLoaded = true;
+    } catch (err) {
+      setStatus(`Could not load saved meetings: ${String(err)}`, true);
+    }
+  }
+
+  async function refreshDoc(silent = false) {
+    try {
+      const doc = await invoke('cmd_meeting_doc_get');
+      renderDoc(doc || null);
+      if (!silent) setStatus('');
+    } catch (err) {
+      if (!silent) setStatus(`Could not load live meeting doc: ${String(err)}`, true);
+    }
+  }
+
+  async function handleInit() {
+    if (busy) return;
+    const titleInput = $('live-doc-init-title');
+    const title = titleInput ? titleInput.value.trim() : '';
+    setBusy(true);
+    setStatus('Starting live meeting doc…');
+    try {
+      const doc = await invoke('cmd_meeting_doc_init', {
+        title: title || null,
+        sessionId: null,
+      });
+      if (titleInput) titleInput.value = '';
+      renderDoc(doc);
+      setStatus('Live meeting doc ready.');
+      if (!meetingsLoaded) await populatePromoteTargets();
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePrep(fromEmpty = false) {
+    if (busy) return;
+    const topicEl = $(fromEmpty ? 'live-doc-empty-topic' : 'live-doc-prep-topic');
+    const personEl = $(fromEmpty ? 'live-doc-empty-person' : 'live-doc-prep-person');
+    const topic = topicEl ? topicEl.value.trim() : '';
+    const person = personEl ? personEl.value.trim() : '';
+    setBusy(true);
+    setStatus('Querying policy-authorized local memory…');
+    try {
+      const res = await invoke('cmd_meeting_doc_prep', {
+        topic: topic || null,
+        person: person || null,
+        limit: 6,
+      });
+      renderDoc(res.doc);
+      const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
+      setStatus(
+        added > 0
+          ? `Seeded ${added} cited local-memory card(s) (restricted meetings excluded).`
+          : 'No new matching local-memory cards found (existing cards already seeded or none matched).'
+      );
+      if (!meetingsLoaded) await populatePromoteTargets();
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddNote() {
+    if (busy) return;
+    const input = $('live-doc-note-input');
+    const text = input ? input.value.trim() : '';
+    if (!text) return;
+    setBusy(true);
+    try {
+      const doc = await invoke('cmd_meeting_doc_add_note', { text });
+      if (input) input.value = '';
+      renderDoc(doc);
+      setStatus('Added user note.');
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddAgenda() {
+    if (busy) return;
+    const input = $('live-doc-agenda-input');
+    const text = input ? input.value.trim() : '';
+    if (!text) return;
+    setBusy(true);
+    try {
+      const doc = await invoke('cmd_meeting_doc_add_agenda', { text });
+      if (input) input.value = '';
+      renderDoc(doc);
+      setStatus('Added agenda item.');
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDecide(section, itemId, action) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const doc = await invoke('cmd_meeting_doc_decide_proposal', {
+        section,
+        itemId,
+        action,
+      });
+      renderDoc(doc);
+      setStatus(`${action === 'accept' ? 'Accepted' : 'Dismissed'} ${section.slice(0, -1)} ${itemId}.`);
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePromote(dryRun) {
+    if (busy) return;
+    const select = $('live-doc-promote-target');
+    const previewEl = $('live-doc-promote-preview');
+    const path = select ? select.value : '';
+    if (!path) {
+      setStatus('Select a saved meeting file to promote into.', true);
+      return;
+    }
+    setBusy(true);
+    setStatus(dryRun ? 'Building approved-record preview…' : 'Promoting approved record…');
+    try {
+      const res = await invoke('cmd_meeting_doc_promote', { path, dryRun });
+      renderDoc(res.doc);
+      if (previewEl) {
+        previewEl.textContent = res.renderedMarkdown || '';
+        previewEl.hidden = !res.renderedMarkdown;
+      }
+      if (dryRun) {
+        setStatus(
+          `Preview ready: ${res.notesCount} note(s), ${res.agendaCount} agenda item(s), ${res.acceptedDecisions} accepted decision(s), ${res.acceptedQuestions} accepted question(s).`
+        );
+      } else {
+        setStatus(
+          res.wrote
+            ? `Promoted approved record into ${path.split(/[\\/]/).pop()} (${res.notesCount} note(s), ${res.agendaCount} agenda, ${res.acceptedDecisions} decision(s), ${res.acceptedQuestions} question(s)).`
+            : 'Nothing approved to promote yet (add notes/agenda or accept a proposal first).'
+        );
+      }
+    } catch (err) {
+      setStatus(String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openModal() {
+    const ov = overlay();
+    if (!ov) return;
+    ov.classList.add('active');
+    const previewEl = $('live-doc-promote-preview');
+    if (previewEl) previewEl.hidden = true;
+    await Promise.all([refreshDoc(false), populatePromoteTargets()]);
+    if (openPollTimer) clearInterval(openPollTimer);
+    openPollTimer = setInterval(() => {
+      if (!busy) refreshDoc(true);
+    }, 4000);
+  }
+
+  function closeModal() {
+    const ov = overlay();
+    if (!ov) return;
+    ov.classList.remove('active');
+    if (openPollTimer) {
+      clearInterval(openPollTimer);
+      openPollTimer = null;
+    }
+  }
+
+  function wire() {
+    openBtn()?.addEventListener('click', openModal);
+    liveOpenBtn()?.addEventListener('click', openModal);
+    $('btn-live-doc-close')?.addEventListener('click', closeModal);
+    $('btn-live-doc-refresh')?.addEventListener('click', () => refreshDoc(false));
+    overlay()?.addEventListener('click', (e) => {
+      if (e.target === overlay()) closeModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && overlay()?.classList.contains('active')) {
+        closeModal();
+      }
+    });
+
+    $('live-doc-init-btn')?.addEventListener('click', handleInit);
+    $('live-doc-empty-prep-btn')?.addEventListener('click', () => handlePrep(true));
+    $('live-doc-prep-btn')?.addEventListener('click', () => handlePrep(false));
+    $('live-doc-note-btn')?.addEventListener('click', handleAddNote);
+    $('live-doc-note-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleAddNote();
+      }
+    });
+    $('live-doc-agenda-btn')?.addEventListener('click', handleAddAgenda);
+    $('live-doc-agenda-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleAddAgenda();
+      }
+    });
+    $('live-doc-promote-preview-btn')?.addEventListener('click', () => handlePromote(true));
+    $('live-doc-promote-apply-btn')?.addEventListener('click', () => handlePromote(false));
+
+    // Gentle background badge refresh; never interferes with capture.
+    refreshDoc(true);
+    bgPollTimer = setInterval(() => {
+      if (!overlay()?.classList.contains('active')) refreshDoc(true);
+    }, 12000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', wire);
+  } else {
+    wire();
+  }
+
+  window.MinutesLiveDoc = {
+    open: openModal,
+    close: closeModal,
+    refresh: () => refreshDoc(false),
+    pendingCount: () => pendingCount(currentDoc),
+  };
+})();

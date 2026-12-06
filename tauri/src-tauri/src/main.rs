@@ -28,6 +28,7 @@ mod context;
 mod customize_theme;
 mod dictation_experience;
 mod dictation_field;
+mod meeting_doc_commands;
 mod palette_dispatch;
 mod parakeet_install_commands;
 mod pty;
@@ -3625,6 +3626,13 @@ fn main() {
             voice_settings::cmd_update_voice_preferences,
             voice_settings::cmd_test_voice,
             voice_settings::cmd_toggle_desktop_voice,
+            meeting_doc_commands::cmd_meeting_doc_get,
+            meeting_doc_commands::cmd_meeting_doc_init,
+            meeting_doc_commands::cmd_meeting_doc_prep,
+            meeting_doc_commands::cmd_meeting_doc_add_note,
+            meeting_doc_commands::cmd_meeting_doc_add_agenda,
+            meeting_doc_commands::cmd_meeting_doc_decide_proposal,
+            meeting_doc_commands::cmd_meeting_doc_promote,
             commands::cmd_start_dictation,
             commands::cmd_show_dictation_permission_help,
             commands::cmd_stop_dictation,

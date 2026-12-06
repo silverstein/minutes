@@ -1,0 +1,284 @@
+#!/usr/bin/env node
+// Execute the shipped Live Meeting Doc controller with synthetic DOM/IPC.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import { test } from "node:test";
+
+const script = readFileSync(
+  new URL("../tauri/src/scripts/live-meeting-doc.js", import.meta.url),
+  "utf8"
+);
+
+function makeHarness(handlers = {}) {
+  const elements = new Map();
+  const calls = [];
+  const timers = [];
+
+  class Target {
+    listeners = new Map();
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, []);
+      this.listeners.get(name).push(fn);
+    }
+    async emit(name, event = {}) {
+      for (const fn of this.listeners.get(name) || []) {
+        await fn(event);
+      }
+    }
+  }
+
+  class Element extends Target {
+    constructor(tag = "div") {
+      super();
+      this.tagName = tag.toUpperCase();
+      this.hidden = false;
+      this.disabled = false;
+      this.value = "";
+      this.textContent = "";
+      this.className = "";
+      this.dataset = {};
+      this.children = [];
+      this._classes = new Set();
+      this.classList = {
+        add: (c) => this._classes.add(c),
+        remove: (c) => this._classes.delete(c),
+        contains: (c) => this._classes.has(c),
+      };
+    }
+    get firstChild() {
+      return this.children[0] ?? null;
+    }
+    get options() {
+      return this.children;
+    }
+    appendChild(child) {
+      this.children.push(child);
+      if (this.tagName === "SELECT" && this.children.length === 1 && !this.value) {
+        this.value = child.value;
+      }
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    }
+  }
+
+  const document = new Target();
+  document.readyState = "complete";
+  const get = (id) => {
+    if (!elements.has(id)) {
+      const tag = id === "live-doc-promote-target" ? "select" : "div";
+      elements.set(id, new Element(tag));
+    }
+    return elements.get(id);
+  };
+  document.getElementById = get;
+  document.createElement = (tag) => new Element(tag);
+
+  const window = {};
+  window.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        calls.push({ cmd, args: args === undefined ? undefined : structuredClone(args) });
+        const handler = handlers[cmd];
+        if (handler instanceof Error) throw handler;
+        return typeof handler === "function" ? await handler(args) : handler;
+      },
+    },
+  };
+
+  const context = vm.createContext({
+    window,
+    document,
+    console,
+    Error,
+    setInterval: (fn, ms) => {
+      const id = timers.length + 1;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearInterval: (id) => {
+      const t = timers.find((entry) => entry.id === id);
+      if (t) t.cleared = true;
+    },
+  });
+  vm.runInContext(script, context);
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  return { get, document, window, calls, timers, flush };
+}
+
+function sampleDoc(overrides = {}) {
+  return {
+    schema_version: 1,
+    session_id: "sess-1",
+    title: "Q2 Pricing Sync",
+    revision: 3,
+    frozen: false,
+    notes: { rev: 1, entries: [{ id: "n1", text: "Customer wants annual", elapsed: "02:15" }] },
+    agenda: { rev: 1, items: [{ id: "a1", text: "Confirm SOC2 date", status: "open" }] },
+    advice: {
+      rev: 1,
+      cards: [
+        {
+          id: "adv1",
+          text: "Open commitment: Send updated enterprise order form",
+          author_agent: "minutes-memory-prep",
+          citations: [{ source_kind: "meeting_artifact", event_id: "2026-04-02-pricing.md" }],
+        },
+      ],
+    },
+    decisions: {
+      rev: 1,
+      items: [
+        {
+          id: "d1",
+          text: "Keep enterprise at $49/seat <script>alert(1)</script>",
+          status: "proposed",
+          proposed_by: "claude",
+          citations: [{ source_kind: "transcript_final", event_id: "line-4" }],
+        },
+      ],
+    },
+    questions: { rev: 0, items: [] },
+    ...overrides,
+  };
+}
+
+test("Live Doc badge reflects pending proposals and modal runs prep, accept, note, agenda, preview & promote", async () => {
+  let doc = sampleDoc();
+  const { get, document, window, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [
+      { path: "/meetings/2026-04-10-pricing.md", title: "Pricing Followup", date: "2026-04-10T10:00:00Z" },
+    ],
+    cmd_meeting_doc_prep: (args) => ({
+      doc,
+      adviceAdded: 1,
+      questionsProposed: 0,
+      skippedDuplicates: 0,
+      echo: args,
+    }),
+    cmd_meeting_doc_add_note: ({ text }) => {
+      doc = sampleDoc({
+        notes: { rev: 2, entries: [...doc.notes.entries, { id: "n2", text }] },
+      });
+      return doc;
+    },
+    cmd_meeting_doc_add_agenda: ({ text }) => {
+      doc = sampleDoc({
+        agenda: { rev: 2, items: [...doc.agenda.items, { id: "a2", text, status: "open" }] },
+      });
+      return doc;
+    },
+    cmd_meeting_doc_decide_proposal: ({ section, itemId, action }) => {
+      doc = sampleDoc({
+        [section]: {
+          rev: 2,
+          items: doc[section].items.map((item) =>
+            item.id === itemId ? { ...item, status: action === "accept" ? "accepted" : "dismissed" } : item
+          ),
+        },
+      });
+      return doc;
+    },
+    cmd_meeting_doc_promote: ({ path, dryRun }) => ({
+      doc,
+      path,
+      dryRun,
+      wrote: !dryRun,
+      renderedMarkdown: "<!-- minutes:approved-doc:start -->\n- Keep enterprise at $49/seat\n<!-- minutes:approved-doc:end -->",
+      acceptedDecisions: 1,
+      acceptedQuestions: 0,
+      notesCount: 2,
+      agendaCount: 2,
+    }),
+  });
+
+  await flush();
+  assert.equal(get("live-doc-badge").hidden, false);
+  assert.equal(get("live-doc-badge").textContent, "1");
+  assert.equal(window.MinutesLiveDoc.pendingCount(), 1);
+
+  // Open modal via header button
+  await get("btn-live-doc-open").emit("click");
+  await flush();
+  assert.equal(get("live-doc-overlay").classList.contains("active"), true);
+  assert.equal(get("live-doc-active-pane").hidden, false);
+  assert.equal(get("live-doc-empty-pane").hidden, true);
+  assert.equal(get("live-doc-promote-target").value, "/meetings/2026-04-10-pricing.md");
+
+  // Prep from Memory passes topic & person
+  get("live-doc-prep-topic").value = "pricing";
+  get("live-doc-prep-person").value = "Sarah";
+  await get("live-doc-prep-btn").emit("click");
+  await flush();
+  assert.ok(
+    calls.some((c) => c.cmd === "cmd_meeting_doc_prep" && c.args.topic === "pricing" && c.args.person === "Sarah")
+  );
+  assert.match(get("live-doc-status").textContent, /Seeded 1 cited local-memory card/);
+
+  // Accept pending decision via rendered Accept button (and verify literal textContent without HTML parsing)
+  const proposalCard = get("live-doc-proposals-list").children[0];
+  assert.match(proposalCard.children[1].textContent, /<script>alert\(1\)<\/script>/);
+  const acceptBtn = proposalCard.children[0].children[1].children[0];
+  assert.equal(acceptBtn.textContent, "Accept");
+  await acceptBtn.emit("click");
+  await flush();
+  assert.equal(get("live-doc-badge").hidden, true);
+  assert.equal(window.MinutesLiveDoc.pendingCount(), 0);
+
+  // Add note & agenda item
+  get("live-doc-note-input").value = "Offer 15% annual prepay";
+  await get("live-doc-note-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-notes-list").children.length, 2);
+
+  get("live-doc-agenda-input").value = "Review legal redlines";
+  await get("live-doc-agenda-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-agenda-list").children.length, 2);
+
+  // Preview and then Promote approved record
+  await get("live-doc-promote-preview-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-promote-preview").hidden, false);
+  assert.match(get("live-doc-promote-preview").textContent, /minutes:approved-doc:start/);
+
+  await get("live-doc-promote-apply-btn").emit("click");
+  await flush();
+  assert.ok(calls.some((c) => c.cmd === "cmd_meeting_doc_promote" && c.args.dryRun === false));
+  assert.match(get("live-doc-status").textContent, /Promoted approved record into 2026-04-10-pricing\.md/);
+
+  // Escape closes modal
+  await document.emit("keydown", { key: "Escape" });
+  assert.equal(get("live-doc-overlay").classList.contains("active"), false);
+});
+
+test("Empty state initializes a new live doc on demand", async () => {
+  let doc = null;
+  const { get, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_init: ({ title }) => {
+      doc = sampleDoc({ title: title || "Live Meeting Doc", decisions: { rev: 0, items: [] } });
+      return doc;
+    },
+  });
+
+  await flush();
+  await get("btn-live-doc-open").emit("click");
+  await flush();
+  assert.equal(get("live-doc-empty-pane").hidden, false);
+  assert.equal(get("live-doc-active-pane").hidden, true);
+
+  get("live-doc-init-title").value = "Board Prep";
+  await get("live-doc-init-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-empty-pane").hidden, true);
+  assert.equal(get("live-doc-active-pane").hidden, false);
+  assert.equal(get("live-doc-title").textContent, "Board Prep");
+});

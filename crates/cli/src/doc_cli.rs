@@ -10,11 +10,12 @@ use crate::transcript_follow::should_use_color;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use minutes_core::meeting_doc::{
-    AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation, MeetingDoc, MeetingDocError,
-    MeetingDocStore, SectionKind, UserDecisionAction, WriteOutcome,
+    build_memory_prep_cards, AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation,
+    MeetingDoc, MeetingDocError, MeetingDocStore, SectionKind, UserDecisionAction, WriteOutcome,
 };
 use minutes_core::Config;
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -137,6 +138,32 @@ pub enum DocAction {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Seed the live meeting doc with cited local-memory prep cards (open commitments, contradictions, prior meetings)
+    Prep {
+        /// Optional topic filter (e.g. "pricing" or "SOC2")
+        #[arg(long)]
+        topic: Option<String>,
+        /// Optional person/assignee filter (e.g. "Sarah")
+        #[arg(long)]
+        person: Option<String>,
+        /// Maximum number of memory cards to add (1-20)
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        /// Require the doc to belong to this capture session
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Promote ONLY your notes, agenda, and explicitly accepted decisions/questions into a saved meeting file
+    Promote {
+        /// Path to the saved meeting markdown file
+        path: PathBuf,
+        /// Require the doc to belong to this capture session
+        #[arg(long)]
+        session: Option<String>,
+        /// Print the human-approved block without modifying the meeting file
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Watch live meeting doc updates until Ctrl-C (for interactive terminal viewing; agents should use `minutes doc show`)
     Watch {
         /// Require the doc to belong to this capture session
@@ -151,7 +178,7 @@ pub fn cmd_doc(action: DocAction, config: &Config) -> Result<()> {
     if let DocAction::Watch { session } = action {
         return cmd_doc_watch(session.as_deref(), &store, config);
     }
-    run(action, &store, &mut std::io::stdout())
+    run_with_config(action, &store, config, &mut std::io::stdout())
 }
 
 fn parse_citations(specs: &[String]) -> Result<Vec<Citation>> {
@@ -197,7 +224,17 @@ fn report(outcome: &WriteOutcome, what: &str, out: &mut impl std::io::Write) -> 
     Ok(())
 }
 
+#[cfg(test)]
 fn run(action: DocAction, store: &MeetingDocStore, out: &mut impl std::io::Write) -> Result<()> {
+    run_with_config(action, store, &Config::default(), out)
+}
+
+fn run_with_config(
+    action: DocAction,
+    store: &MeetingDocStore,
+    config: &Config,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
     match action {
         DocAction::Init {
             session,
@@ -300,6 +337,57 @@ fn run(action: DocAction, store: &MeetingDocStore, out: &mut impl std::io::Write
         DocAction::Freeze { session } => {
             let outcome = store.freeze(session.as_deref())?;
             report(&outcome, "Agent sections frozen", out)?;
+        }
+        DocAction::Prep {
+            topic,
+            person,
+            limit,
+            session,
+        } => {
+            let cards =
+                build_memory_prep_cards(config, topic.as_deref(), person.as_deref(), limit)?;
+            if cards.is_empty() {
+                writeln!(out, "No matching policy-authorized memory items found.")?;
+            } else {
+                let res = store.apply_memory_prep(session.as_deref(), &cards)?;
+                report(
+                    &res.outcome,
+                    &format!(
+                        "Seeded {} prep card(s) ({} proposed question(s), {} duplicate(s) skipped)",
+                        res.advice_added, res.questions_proposed, res.skipped_duplicates
+                    ),
+                    out,
+                )?;
+            }
+        }
+        DocAction::Promote {
+            path,
+            session,
+            dry_run,
+        } => {
+            let res = store.promote_into_meeting_file(session.as_deref(), &path, dry_run)?;
+            match res.rendered {
+                None => {
+                    writeln!(
+                        out,
+                        "Nothing to promote (no user notes, agenda items, or accepted proposals)."
+                    )?;
+                }
+                Some(ref block) if dry_run => {
+                    writeln!(out, "{block}")?;
+                }
+                Some(_) => {
+                    writeln!(
+                        out,
+                        "Promoted {} note(s), {} agenda item(s), {} accepted decision(s), and {} accepted question(s) into {}.",
+                        res.promoted_notes,
+                        res.promoted_agenda,
+                        res.promoted_decisions,
+                        res.promoted_questions,
+                        path.display()
+                    )?;
+                }
+            }
         }
         DocAction::Watch { .. } => {
             bail!("`minutes doc watch` runs as an interactive renderer via cmd_doc");
@@ -1156,5 +1244,99 @@ mod tests {
         );
         let err_str = String::from_utf8(err).unwrap();
         assert!(err_str.contains("Waiting for active meeting doc"));
+    }
+
+    #[test]
+    fn cli_prep_and_promote_support_dry_run_and_idempotent_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).unwrap();
+
+        std::fs::write(
+            meetings_dir.join("2026-04-01-pricing.md"),
+            "---\ntitle: Q2 Pricing Sync\ntype: meeting\ndate: 2026-04-01T10:00:00Z\nduration: 20m\naction_items:\n  - assignee: sarah\n    task: Share revised pricing deck\n    status: open\n---\n\nWe reviewed enterprise pricing tiers with Sarah.\n",
+        )
+        .unwrap();
+
+        let target_meeting = meetings_dir.join("2026-04-10-pricing-followup.md");
+        std::fs::write(
+            &target_meeting,
+            "---\ntitle: Pricing Followup\ntype: meeting\ndate: 2026-04-10T10:00:00Z\nduration: 15m\n---\n\n## Transcript\n\n[Mat 0:00] Let's lock the annual discount.\n",
+        )
+        .unwrap();
+
+        let store = store(dir.path());
+        store
+            .init(
+                "sess-cli-1",
+                Some("Pricing Followup".into()),
+                &["Annual discount".into()],
+            )
+            .unwrap();
+        store
+            .append_user_note(Some("sess-cli-1"), "Offer 15% for annual prepay", None)
+            .unwrap();
+
+        let config = Config {
+            output_dir: meetings_dir.clone(),
+            ..Default::default()
+        };
+
+        // Prep seeds cited cards from local memory into advice.
+        let mut out = Vec::new();
+        run_with_config(
+            DocAction::Prep {
+                topic: Some("pricing".into()),
+                person: Some("sarah".into()),
+                limit: 4,
+                session: Some("sess-cli-1".into()),
+            },
+            &store,
+            &config,
+            &mut out,
+        )
+        .unwrap();
+        let prep_out = String::from_utf8(out).unwrap();
+        assert!(prep_out.contains("Seeded"), "got: {prep_out}");
+        let doc = store.load(Some("sess-cli-1")).unwrap();
+        assert!(!doc.advice.cards.is_empty());
+
+        // Dry-run promote prints the approved block without touching disk.
+        let before = std::fs::read_to_string(&target_meeting).unwrap();
+        let mut dry_out = Vec::new();
+        run_with_config(
+            DocAction::Promote {
+                path: target_meeting.clone(),
+                session: Some("sess-cli-1".into()),
+                dry_run: true,
+            },
+            &store,
+            &config,
+            &mut dry_out,
+        )
+        .unwrap();
+        let dry_str = String::from_utf8(dry_out).unwrap();
+        assert!(dry_str.contains("Offer 15% for annual prepay"));
+        assert!(!dry_str.contains("Share revised pricing deck"));
+        assert_eq!(std::fs::read_to_string(&target_meeting).unwrap(), before);
+
+        // Real promote appends the approved block while keeping transcript intact.
+        let mut promote_out = Vec::new();
+        run_with_config(
+            DocAction::Promote {
+                path: target_meeting.clone(),
+                session: Some("sess-cli-1".into()),
+                dry_run: false,
+            },
+            &store,
+            &config,
+            &mut promote_out,
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(&target_meeting).unwrap();
+        assert!(after.contains("[Mat 0:00] Let's lock the annual discount."));
+        assert!(after.contains("Offer 15% for annual prepay"));
+        assert!(after.contains("Annual discount"));
+        assert!(!after.contains("Share revised pricing deck"));
     }
 }

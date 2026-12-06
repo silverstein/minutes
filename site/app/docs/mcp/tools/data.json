@@ -330,6 +330,14 @@
       "docsUrl": "https://useminutes.app/docs/mcp/tools#resource-live-copilot"
     },
     {
+      "name": "focus",
+      "uri": "minutes://focus",
+      "description": "Currently focused document (CURRENT_ARTIFACT.md) and meeting (CURRENT_MEETING.md) open in the Minutes desktop app, with sensitivity: restricted files withheld.",
+      "group": "Status",
+      "anchorId": "resource-focus",
+      "docsUrl": "https://useminutes.app/docs/mcp/tools#resource-focus"
+    },
+    {
       "name": "recent-ideas",
       "uri": "minutes://ideas/recent",
       "description": "Recent voice memos and ideas captured from any device (last 14 days)",

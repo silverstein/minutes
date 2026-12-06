@@ -646,6 +646,7 @@ export async function afterContentBearingToolReadiness<T>(
 /// use this per-read boundary explicitly; a successful MCP connection is not
 /// durable authorization after the QMD registry changes.
 const CONTENT_BEARING_AGENT_RESOURCES = new Set([
+  "focus",
   "recent_meetings",
   "open_actions",
   "live_events",
@@ -7711,6 +7712,124 @@ registerResource(
       };
     }
     return { contents: [{ uri: uri.href, mimeType: "text/plain", text: `Meeting not found: ${slug}` }] };
+  })
+);
+
+// ── Resource: focus (currently open artifact & meeting in Desktop Recall, #1300) ──
+
+const MAX_FOCUS_PREVIEW_CHARS = 8_000;
+
+export interface DesktopFocusEntry {
+  kind: "artifact" | "meeting";
+  name: string;
+  path?: string;
+  updated_at: string;
+  restricted?: boolean;
+  preview?: string;
+  truncated?: boolean;
+  message?: string;
+}
+
+export interface DesktopFocusContext {
+  artifact: DesktopFocusEntry | null;
+  meeting: DesktopFocusEntry | null;
+}
+
+function isRestrictedMarkdownFile(filePath: string): boolean {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return true;
+    const raw = readFileSync(filePath, "utf8");
+    const parsed = reader.parseFrontmatter(raw, filePath);
+    if (String(parsed?.frontmatter?.sensitivity ?? "").trim().toLowerCase() === "restricted") {
+      return true;
+    }
+    return /^sensitivity:\s*["']?restricted["']?\s*$/im.test(raw.slice(0, 4096));
+  } catch {
+    return false;
+  }
+}
+
+function readFocusPointerFile(
+  filePath: string,
+  kind: "artifact" | "meeting"
+): DesktopFocusEntry | null {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return null;
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+
+  const updated_at = st.mtime.toISOString();
+  const pathMatch = content.match(/^-\s+\*\*Path\*\*:\s+`([^`\r\n]+)`/m);
+  const fileMatch = content.match(/^-\s+\*\*File\*\*:\s+([^\r\n]+)/m);
+  const titleMatch = content.match(/^#\s+([^\r\n]+)/m);
+  const targetPath = pathMatch?.[1]?.trim();
+  const name =
+    fileMatch?.[1]?.trim() ||
+    (targetPath ? basename(targetPath) : undefined) ||
+    titleMatch?.[1]?.trim() ||
+    basename(filePath);
+
+  const mentionsRestricted = /^sensitivity:\s*["']?restricted["']?\s*$/im.test(content);
+  if (mentionsRestricted || (targetPath && isRestrictedMarkdownFile(targetPath))) {
+    return {
+      kind,
+      name,
+      updated_at,
+      restricted: true,
+      message: "Focused item is marked sensitivity: restricted and withheld from MCP.",
+    };
+  }
+
+  const truncated = content.length > MAX_FOCUS_PREVIEW_CHARS;
+  return {
+    kind,
+    name,
+    ...(targetPath ? { path: targetPath } : {}),
+    updated_at,
+    restricted: false,
+    preview: truncated ? `${content.slice(0, MAX_FOCUS_PREVIEW_CHARS)}\n\n[truncated]` : content,
+    truncated,
+  };
+}
+
+export function readDesktopFocusContext(
+  workspaceDir: string = join(homedir(), ".minutes", "assistant")
+): DesktopFocusContext {
+  return {
+    artifact: readFocusPointerFile(join(workspaceDir, "CURRENT_ARTIFACT.md"), "artifact"),
+    meeting: readFocusPointerFile(join(workspaceDir, "CURRENT_MEETING.md"), "meeting"),
+  };
+}
+
+registerResource(
+  "focus",
+  "minutes://focus",
+  {
+    description:
+      "Currently focused document (CURRENT_ARTIFACT.md) and meeting (CURRENT_MEETING.md) open in the Minutes desktop app, with sensitivity: restricted files withheld.",
+  },
+  async (uri) => afterContentResourceReadiness("focus", async () => {
+    const focus = readDesktopFocusContext();
+    return {
+      contents: [{
+        uri: uri.href,
+        mimeType: "application/json",
+        text: JSON.stringify(focus, null, 2),
+      }],
+    };
   })
 );
 

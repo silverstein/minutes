@@ -119,7 +119,7 @@ quality. See the full [persona notes](docs/personas.md).
 | Desktop app | Menu bar capture, dictation, protected Voice HUD, Recall, documents, and Coach. | [Install](docs/install.md#desktop-app) |
 | Terminal cockpit (Labs) | Interactive `vercel-labs/tui` live transcript, Meeting Doc, fuzzy archive, and commitments. | [Cockpit README](tooling/minutes-tui/README.md) |
 | CLI (60 commands) | Local recording, processing, live Meeting Doc (`minutes doc`), `minutes room`, search, and automation. | [Commands](docs/features.md) |
-| MCP server (34 tools) | Local meeting tools and resources for any MCP client. | [MCP reference](docs/integration/agent-integrations.md) |
+| MCP server (37 tools) | Local meeting tools and resources for any MCP client. | [MCP reference](docs/integration/agent-integrations.md) |
 | Claude Code plugin (23 skills) | Prep, capture, live help, debrief, and memory workflows. | [Client setup](docs/integration/clients.md#claude-code-plugin) |
 | SDK | TypeScript access to meeting files without MCP. | [Agent architecture](docs/architecture/README.md#building-your-own-agent-on-minutes) |
 

@@ -235,6 +235,7 @@ function categorizeTool(name) {
     "Real-time Coach": new Set(["start_copilot", "stop_copilot", "copilot_status", "read_copilot_nudges"]),
     "Notes and processing": new Set(["add_note", "process_audio", "resummarize_meeting", "open_dashboard"]),
     "Voice and speaker ID": new Set(["list_voices", "confirm_speaker"]),
+    "Live Meeting Doc": new Set(["get_meeting_doc", "prep_meeting_doc", "propose_meeting_doc_item"]),
     "Agent Event Bus": new Set(["add_agent_annotation", "get_agent_annotations"]),
   };
 

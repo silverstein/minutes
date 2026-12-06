@@ -618,6 +618,8 @@ const CONTENT_BEARING_AGENT_TOOLS = new Set([
   // registry had degraded withheld track_commitments while serving the same
   // content through this tool.
   "get_meeting_insights",
+  "get_meeting_doc",
+  "prep_meeting_doc",
 ]);
 
 export function isContentBearingAgentTool(name: string): boolean {
@@ -9566,6 +9568,168 @@ registerTool(
     } catch (error: any) {
       return {
         content: [{ type: "text" as const, text: "Persistent meeting derivatives could not be safely read." }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ── Tool: get_meeting_doc ───────────────────────────────────
+
+registerTool(
+  "get_meeting_doc",
+  "Read the active live meeting doc (user notes, agenda, agent outline, advice cards, and pending/accepted questions and decisions). Optionally narrow to one section or require a specific capture session.",
+  {
+    section: z
+      .enum(["notes", "agenda", "outline", "advice", "questions", "decisions"])
+      .optional()
+      .describe("Optional section to return instead of the full meeting doc"),
+    session: z
+      .string()
+      .optional()
+      .describe("Optional capture session ID that the active doc must match"),
+  },
+  { title: "Get Live Meeting Doc", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  async ({ section, session }) => {
+    if (!(await isCliAvailable())) {
+      return { content: [{ type: "text" as const, text: CLI_INSTALL_MSG }], isError: true };
+    }
+
+    const args = ["doc", "show", "--format", "json"];
+    if (section) args.push("--section", section);
+    if (session) args.push("--session", session);
+
+    try {
+      const { stdout } = await runMinutes(args, 10000);
+      const parsed = parseJsonOutput(stdout);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(parsed, null, 2) }],
+        structuredContent: parsed && typeof parsed === "object" ? parsed : { value: parsed },
+      };
+    } catch (error: any) {
+      const msg = error?.stderr || error?.message || String(error);
+      return {
+        content: [{ type: "text" as const, text: `Failed to read live meeting doc: ${msg}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ── Tool: prep_meeting_doc ──────────────────────────────────
+
+registerTool(
+  "prep_meeting_doc",
+  "Seed the active live meeting doc with cited local-memory prep cards (unresolved decision contradictions, open commitments, and prior meetings). Strictly excludes sensitivity: restricted meetings.",
+  {
+    topic: z.string().optional().describe("Optional topic filter (e.g. 'pricing' or 'SOC2')"),
+    person: z.string().optional().describe("Optional person or assignee filter (e.g. 'Sarah')"),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(20)
+      .optional()
+      .default(6)
+      .describe("Maximum number of memory cards to seed (1-20)"),
+    session: z
+      .string()
+      .optional()
+      .describe("Optional capture session ID that the active doc must match"),
+  },
+  { title: "Prep Live Meeting Doc", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  async ({ topic, person, limit, session }) => {
+    if (!(await isCliAvailable())) {
+      return { content: [{ type: "text" as const, text: CLI_INSTALL_MSG }], isError: true };
+    }
+
+    const args = ["doc", "prep", "--limit", String(limit ?? 6)];
+    if (topic) args.push("--topic", topic);
+    if (person) args.push("--person", person);
+    if (session) args.push("--session", session);
+
+    try {
+      const { stdout } = await runMinutes(args, 15000);
+      return {
+        content: [{ type: "text" as const, text: stdout.trim() || "Seeded local-memory prep cards into live meeting doc." }],
+      };
+    } catch (error: any) {
+      const msg = error?.stderr || error?.message || String(error);
+      return {
+        content: [{ type: "text" as const, text: `Failed to prep live meeting doc: ${msg}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ── Tool: propose_meeting_doc_item ──────────────────────────
+
+registerTool(
+  "propose_meeting_doc_item",
+  "Propose a cited outline update, advice card, open question, or draft decision in the active live meeting doc. Gated by ~/.minutes/agents.allow (live_doc.<section>) and optimistic revision check; never edits user notes or saved meeting markdown.",
+  {
+    section: z
+      .enum(["outline", "advice", "questions", "decisions"])
+      .describe("Target agent-writable section"),
+    expected_rev: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe("Expected current revision of the target section (from get_meeting_doc)"),
+    agent: z
+      .string()
+      .min(1)
+      .describe("Agent identifier granted live_doc.<section> in ~/.minutes/agents.allow"),
+    text: z.string().min(1).describe("Proposal or section body text"),
+    citations: z
+      .array(z.string().min(1))
+      .min(1)
+      .describe("Non-empty citations in kind:id format (e.g. 'transcript:line-12' or 'meeting:2026-04-02-pricing.md')"),
+    session: z
+      .string()
+      .optional()
+      .describe("Optional capture session ID that the active doc must match"),
+    ttl_secs: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Optional TTL in seconds for advice cards"),
+  },
+  { title: "Propose Live Meeting Doc Item", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  async ({ section, expected_rev, agent, text, citations, session, ttl_secs }) => {
+    if (!(await isCliAvailable())) {
+      return { content: [{ type: "text" as const, text: CLI_INSTALL_MSG }], isError: true };
+    }
+
+    const args = [
+      "doc",
+      "propose",
+      "--section",
+      section,
+      "--expected-rev",
+      String(expected_rev),
+      "--agent",
+      agent,
+      "--text",
+      text,
+    ];
+    for (const cite of citations) {
+      args.push("--cite", cite);
+    }
+    if (session) args.push("--session", session);
+    if (ttl_secs !== undefined) args.push("--ttl", String(ttl_secs));
+
+    try {
+      const { stdout } = await runMinutes(args, 10000);
+      return {
+        content: [{ type: "text" as const, text: stdout.trim() || `Proposed update to ${section}.` }],
+      };
+    } catch (error: any) {
+      const msg = error?.stderr || error?.message || String(error);
+      return {
+        content: [{ type: "text" as const, text: `Failed to propose meeting doc item: ${msg}` }],
         isError: true,
       };
     }

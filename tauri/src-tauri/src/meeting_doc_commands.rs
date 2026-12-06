@@ -6,6 +6,7 @@
 //! promotion targets to the configured meetings directory.
 
 use chrono::Utc;
+use minutes_core::events;
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
     SectionKind, UserDecisionAction,
@@ -14,6 +15,32 @@ use minutes_core::Config;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+const LIVE_DOC_GRANT_SCOPES: [&str; 4] = [
+    "live_doc.outline",
+    "live_doc.advice",
+    "live_doc.questions",
+    "live_doc.decisions",
+];
+
+const CURATED_LIVE_DOC_AGENTS: [(&str, &str); 3] =
+    [("claude", "Claude"), ("codex", "Codex"), ("eve", "Eve")];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGrantStatus {
+    pub id: String,
+    pub label: String,
+    pub allowed: bool,
+    pub custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGrantsResponse {
+    pub allowlist_path: String,
+    pub agents: Vec<AgentGrantStatus>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -333,6 +360,179 @@ pub fn cmd_meeting_doc_decide_proposal(
     )
 }
 
+fn validate_agent_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err("Agent ID must be between 1 and 48 characters.".to_string());
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err("Agent ID cannot be empty.".to_string());
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err("Agent ID must start with a letter or digit.".to_string());
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err(
+            "Agent ID may only contain ASCII letters, digits, '.', '_', or '-'.".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn agent_has_live_doc_grants(agent_id: &str, allowlist_path: &Path) -> Result<bool, String> {
+    for scope in LIVE_DOC_GRANT_SCOPES {
+        let ok = events::is_agent_scope_explicitly_allowlisted(agent_id, scope, allowlist_path)
+            .map_err(|e| format!("Could not read allowlist: {e}"))?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn read_agent_grants(allowlist_path: &Path) -> Result<AgentGrantsResponse, String> {
+    let mut agents: Vec<AgentGrantStatus> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (id, label) in CURATED_LIVE_DOC_AGENTS {
+        seen.insert(id.to_string());
+        let allowed = agent_has_live_doc_grants(id, allowlist_path)?;
+        agents.push(AgentGrantStatus {
+            id: id.to_string(),
+            label: label.to_string(),
+            allowed,
+            custom: false,
+        });
+    }
+
+    // Surface any additional custom agents that already carry live_doc.* grants.
+    if allowlist_path.exists() {
+        let raw = std::fs::read_to_string(allowlist_path)
+            .map_err(|e| format!("Could not read allowlist: {e}"))?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((candidate, scopes_raw)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let id = candidate.trim();
+            if id.is_empty() || seen.contains(id) {
+                continue;
+            }
+            let has_any_live_doc = scopes_raw
+                .split(',')
+                .map(str::trim)
+                .any(|s| s.starts_with("live_doc."));
+            if has_any_live_doc {
+                seen.insert(id.to_string());
+                let allowed = agent_has_live_doc_grants(id, allowlist_path)?;
+                agents.push(AgentGrantStatus {
+                    id: id.to_string(),
+                    label: id.to_string(),
+                    allowed,
+                    custom: true,
+                });
+            }
+        }
+    }
+
+    Ok(AgentGrantsResponse {
+        allowlist_path: allowlist_path.to_string_lossy().into_owned(),
+        agents,
+    })
+}
+
+fn write_allowlist_atomic(allowlist_path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = allowlist_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create allowlist directory: {e}"))?;
+    }
+    let tmp_path = allowlist_path.with_extension(format!("allow.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, contents)
+        .map_err(|e| format!("Could not write temporary allowlist: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, allowlist_path)
+        .map_err(|e| format!("Could not replace allowlist atomically: {e}"))?;
+    Ok(())
+}
+
+fn set_agent_grant(
+    allowlist_path: &Path,
+    raw_agent_id: &str,
+    enabled: bool,
+) -> Result<AgentGrantsResponse, String> {
+    let agent_id = validate_agent_id(raw_agent_id)?;
+    let existing = if allowlist_path.exists() {
+        std::fs::read_to_string(allowlist_path)
+            .map_err(|e| format!("Could not read allowlist: {e}"))?
+    } else {
+        String::new()
+    };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut updated_scoped_line = false;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        let Some((candidate, scopes_raw)) = trimmed.split_once(':') else {
+            // Preserve bare agent lines (wildcard event permissions) verbatim.
+            out_lines.push(raw_line.to_string());
+            continue;
+        };
+        if candidate.trim() != agent_id {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        let mut scopes: Vec<String> = scopes_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        if enabled {
+            if !updated_scoped_line {
+                for req in LIVE_DOC_GRANT_SCOPES {
+                    if !scopes.iter().any(|s| s == req) {
+                        scopes.push(req.to_string());
+                    }
+                }
+                updated_scoped_line = true;
+            }
+            out_lines.push(format!("{agent_id}: {}", scopes.join(", ")));
+        } else {
+            scopes.retain(|s| !LIVE_DOC_GRANT_SCOPES.contains(&s.as_str()));
+            if !scopes.is_empty() {
+                out_lines.push(format!("{agent_id}: {}", scopes.join(", ")));
+            }
+        }
+    }
+
+    if enabled && !updated_scoped_line {
+        out_lines.push(format!("{agent_id}: {}", LIVE_DOC_GRANT_SCOPES.join(", ")));
+    }
+
+    let rendered = if out_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out_lines.join("\n"))
+    };
+    write_allowlist_atomic(allowlist_path, &rendered)?;
+    read_agent_grants(allowlist_path)
+}
+
 #[tauri::command]
 pub fn cmd_meeting_doc_promote(
     path: String,
@@ -340,6 +540,19 @@ pub fn cmd_meeting_doc_promote(
 ) -> Result<MeetingDocPromoteResponse, String> {
     let config = Config::load();
     promote_in_store(&MeetingDocStore::default_store(), &config, &path, dry_run)
+}
+
+#[tauri::command]
+pub fn cmd_meeting_doc_get_agent_grants() -> Result<AgentGrantsResponse, String> {
+    read_agent_grants(&events::agents_allowlist_path())
+}
+
+#[tauri::command]
+pub fn cmd_meeting_doc_set_agent_grant(
+    agent: String,
+    enabled: bool,
+) -> Result<AgentGrantsResponse, String> {
+    set_agent_grant(&events::agents_allowlist_path(), &agent, enabled)
 }
 
 #[cfg(test)]
@@ -525,5 +738,93 @@ mod tests {
         assert!(combined.contains("Share Q3 seat sensitivity sheet"));
         assert!(combined.contains("Confirm EU SOC2 timeline"));
         assert!(!combined.contains("SECRET_MAYA"));
+    }
+
+    #[test]
+    fn desktop_agent_allowlist_toggle_preserves_comments_and_other_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let allow_path = dir.path().join("agents.allow");
+        std::fs::write(
+            &allow_path,
+            "# User comments stay intact\nclaude: transcript_marker\ncustom-bot: live_doc.outline, live_doc.advice, live_doc.questions, live_doc.decisions\n",
+        )
+        .unwrap();
+
+        let initial = read_agent_grants(&allow_path).unwrap();
+        assert_eq!(initial.agents.len(), 4);
+        assert!(
+            !initial
+                .agents
+                .iter()
+                .find(|a| a.id == "claude")
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            initial
+                .agents
+                .iter()
+                .find(|a| a.id == "custom-bot")
+                .unwrap()
+                .allowed
+        );
+
+        // Reject invalid / injection agent IDs.
+        assert!(set_agent_grant(&allow_path, "eve\nmalicious: *", true).is_err());
+        assert!(set_agent_grant(&allow_path, "bad:colon", true).is_err());
+
+        // Enable claude and eve -> preserves comment + transcript_marker.
+        let after_enable = set_agent_grant(&allow_path, "claude", true).unwrap();
+        assert!(
+            after_enable
+                .agents
+                .iter()
+                .find(|a| a.id == "claude")
+                .unwrap()
+                .allowed
+        );
+        let after_eve = set_agent_grant(&allow_path, "eve", true).unwrap();
+        assert!(
+            after_eve
+                .agents
+                .iter()
+                .find(|a| a.id == "eve")
+                .unwrap()
+                .allowed
+        );
+
+        let raw = std::fs::read_to_string(&allow_path).unwrap();
+        assert!(raw.contains("# User comments stay intact"));
+        assert!(raw.contains("transcript_marker"));
+        assert!(raw.contains(
+            "eve: live_doc.outline, live_doc.advice, live_doc.questions, live_doc.decisions"
+        ));
+
+        // Disable claude -> removes only live_doc.* scopes, preserves transcript_marker.
+        let after_disable = set_agent_grant(&allow_path, "claude", false).unwrap();
+        assert!(
+            !after_disable
+                .agents
+                .iter()
+                .find(|a| a.id == "claude")
+                .unwrap()
+                .allowed
+        );
+        let raw_after = std::fs::read_to_string(&allow_path).unwrap();
+        assert!(raw_after.contains("claude: transcript_marker"));
+        assert!(!raw_after.contains("claude: transcript_marker, live_doc."));
+
+        // Disable eve -> removes eve line cleanly since it had no other scopes.
+        let after_eve_off = set_agent_grant(&allow_path, "eve", false).unwrap();
+        assert!(
+            !after_eve_off
+                .agents
+                .iter()
+                .find(|a| a.id == "eve")
+                .unwrap()
+                .allowed
+        );
+        let raw_final = std::fs::read_to_string(&allow_path).unwrap();
+        assert!(!raw_final.contains("eve:"));
     }
 }

@@ -4647,6 +4647,55 @@
       flex-shrink: 0;
     }
 
+    .live-doc-grants-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .live-doc-agent-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-secondary);
+      font-size: var(--text-xs);
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .live-doc-agent-chip:hover {
+      border-color: var(--border-mid);
+      color: var(--text);
+    }
+
+    .live-doc-agent-chip[aria-pressed="true"] {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--bg-elevated);
+    }
+
+    .live-doc-agent-chip:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .live-doc-agent-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border-mid);
+      flex-shrink: 0;
+    }
+
+    .live-doc-agent-chip[aria-pressed="true"] .live-doc-agent-dot {
+      background: var(--accent);
+    }
+
     .upcoming .btn-secondary {
       text-transform: none;
       letter-spacing: 0;
@@ -6881,7 +6930,7 @@
         <button class="list-toggle-btn recall-toggle-btn" id="btn-assistant" type="button" aria-expanded="false" title="Open Recall">Recall <span class="recall-nudge"
             id="recall-nudge" aria-label="Recall has new content"></span></button>
         <button class="list-toggle-btn" id="btn-documents-toggle" type="button" aria-pressed="false" aria-label="Show documents"><span class="label-long">Documents</span><span class="label-short" aria-hidden="true">Docs</span></button>
-        <button class="list-toggle-btn" id="btn-live-doc-open" type="button" title="Open Live Meeting Doc (prep, proposals & promote)"><span>Live Doc</span><span class="live-doc-badge" id="live-doc-badge" hidden></span></button>
+        <button class="list-toggle-btn" id="btn-live-doc-open" type="button" title="Open Live Meeting Doc (⌘⇧D)"><span>Live Doc</span><span class="live-doc-badge" id="live-doc-badge" hidden></span></button>
       </div>
       <div class="search-field">
         <svg class="search-field-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5 14 14"/></svg>
@@ -7313,6 +7362,12 @@
       </div>
       <div class="readiness-scroll">
         <div class="live-doc-status" id="live-doc-status" role="status" aria-live="polite" hidden></div>
+
+        <div class="live-doc-section" id="live-doc-grants-section">
+          <div class="live-doc-section-title">Agent Access · Live Doc Proposals</div>
+          <div class="live-doc-grants-row" id="live-doc-agent-grants"></div>
+          <div class="live-doc-empty-line" id="live-doc-grants-hint">Allowed agents can propose cited outlines, advice, questions, and draft decisions via ~/.minutes/agents.allow — never edit your notes or saved meetings.</div>
+        </div>
 
         <div id="live-doc-empty-pane">
           <div class="live-doc-section">

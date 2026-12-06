@@ -81,6 +81,8 @@ const agentSurfaces = [
   { name: "OpenCode", logo: "M22 24H2V0h20zM17 4.8H7v14.4h10z" },
   { name: "Cursor" },
   { name: "Pi" },
+  { name: "fx" },
+  { name: "Vercel AI SDK / Eve" },
   { name: "Any MCP client" },
 ] as const;
 
@@ -417,8 +419,10 @@ signups get monthly.`}</code>
                 Agents propose with citations; you accept or dismiss
               </p>
               <p className="mt-3 text-[14px] leading-7 text-[var(--text-secondary)]">
-                User-owned notes and agenda stay yours. Allowlisted agents write
-                outlines, advice, questions, and draft decisions behind one-keystroke review.
+                User-owned notes and agenda stay yours. Seed pre-call memory with{" "}
+                <span className="font-mono text-[13px] text-[var(--text)]">minutes doc prep</span>,
+                review cited proposals, and merge only accepted items with{" "}
+                <span className="font-mono text-[13px] text-[var(--text)]">minutes doc promote</span>.
               </p>
               <p className="mt-4 text-[14px] text-[var(--text)]">
                 Read the ownership model{" "}
@@ -452,12 +456,12 @@ signups get monthly.`}</code>
           </div>
           <div className="mt-8 flex flex-wrap items-center gap-3">
             <CopyButton
-              label="Try the terminal cockpit demo"
-              cmd="cd tooling/minutes-tui && npm install && npm run demo"
+              label="Try the guided cockpit demo"
+              cmd="cd tooling/minutes-tui && npm install && npm run play"
             />
             <CopyButton
-              label="Open a live room in Rex/herdr"
-              cmd="minutes room --doc"
+              label="Open a prepped room in Rex/herdr"
+              cmd="minutes room --doc --prep"
             />
           </div>
         </Section>

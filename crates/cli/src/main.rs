@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 mod dashboard;
 mod demo_data;
 mod doc_cli;
+mod doc_review;
 #[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 mod program_resume;
 mod program_status;

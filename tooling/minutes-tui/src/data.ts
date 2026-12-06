@@ -121,6 +121,8 @@ export interface MinutesDataSource {
     itemId: string,
     action: "accept" | "dismiss",
   ): ActionResult;
+  prepDoc?: (topic?: string, person?: string) => ActionResult;
+  promoteDoc?: (path: string, dryRun?: boolean) => ActionResult;
   /** Optional live-demo beat stepper (used by `--demo-stream` & Space/Beat trigger). */
   advanceDemoBeat?: () => string | null;
   hasMoreDemoBeats?: () => boolean;
@@ -554,6 +556,47 @@ export class CliMinutesDataSource implements MinutesDataSource {
           message: `${action === "accept" ? "Accepted" : "Dismissed"} ${section.slice(0, -1)} ${itemId}.`,
         }
       : { ok: false, message: res.error || `Failed to ${action} ${itemId}.` };
+  }
+
+  prepDoc(topic?: string, person?: string): ActionResult {
+    const args = ["doc", "prep"];
+    const cleanTopic = topic ? sanitizeLine(topic) : "";
+    const cleanPerson = person ? sanitizeLine(person) : "";
+    if (cleanTopic) {
+      args.push("--topic", cleanTopic);
+    }
+    if (cleanPerson) {
+      args.push("--person", cleanPerson);
+    }
+    const res = this.runCli(args, 5000);
+    return res.ok
+      ? {
+          ok: true,
+          message: sanitizeLine(res.stdout) || "Seeded local-memory prep cards into live doc.",
+        }
+      : { ok: false, message: res.error || "Failed to seed local-memory prep cards." };
+  }
+
+  promoteDoc(path: string, dryRun = false): ActionResult {
+    const cleanPath = sanitizeLine(path);
+    if (!cleanPath) {
+      return { ok: false, message: "No saved meeting selected to promote into." };
+    }
+    const args = ["doc", "promote", cleanPath];
+    if (dryRun) {
+      args.push("--dry-run");
+    }
+    const res = this.runCli(args, 4000);
+    return res.ok
+      ? {
+          ok: true,
+          message:
+            sanitizeLine(res.stdout) ||
+            (dryRun
+              ? `Previewed approved doc block for ${cleanPath}.`
+              : `Promoted approved doc block into ${cleanPath}.`),
+        }
+      : { ok: false, message: res.error || `Failed to promote doc into ${cleanPath}.` };
   }
 }
 
@@ -990,6 +1033,59 @@ export function createDemoDataSource(options: DemoOptions = {}): MinutesDataSour
       return {
         ok: true,
         message: `${action === "accept" ? "Accepted" : "Dismissed"} ${section.slice(0, -1)} ${itemId}.`,
+      };
+    },
+    prepDoc(topic?: string, person?: string): ActionResult {
+      const cleanTopic = topic ? sanitizeLine(topic) : "";
+      const cleanPerson = person ? sanitizeLine(person) : "";
+      const filterLabel = [cleanTopic, cleanPerson ? `@${cleanPerson}` : ""]
+        .filter(Boolean)
+        .join(" ");
+      const cardId = `adv-prep-${doc.advice.cards.length + 1}`;
+      const text = filterLabel
+        ? `Memory Prep (${filterLabel}): Open commitment — confirm SOC2 + Q2 pricing guardrails before board deck.`
+        : "Memory Prep: 1 open commitment (confirm SOC2 renewal date) + 1 prior pricing decision cited.";
+      doc.advice.cards.unshift({
+        id: cardId,
+        text,
+        author_agent: "minutes-memory-prep",
+        created_at: new Date().toISOString(),
+        citations: [{ event_id: "2026-11-26-security-architecture.md", source_kind: "meeting" }],
+      });
+      doc.advice.rev += 1;
+      doc.revision += 1;
+      doc.updated_at = new Date().toISOString();
+      return {
+        ok: true,
+        message: filterLabel
+          ? `Seeded 1 cited memory prep card for "${filterLabel}".`
+          : "Seeded 1 cited local-memory prep card.",
+      };
+    },
+    promoteDoc(path: string, dryRun = false): ActionResult {
+      const target = demoMeetings.find((m) => m.path === path) ?? demoMeetings[0];
+      if (!target) {
+        return { ok: false, message: "No saved meeting selected to promote into." };
+      }
+      const acceptedDecisions = doc.decisions.items.filter((d) => d.status === "accepted");
+      const acceptedQuestions = doc.questions.items.filter((q) => q.status === "accepted");
+      if (!dryRun) {
+        const block = [
+          "",
+          "## Approved Live Meeting Record",
+          `- Notes: ${doc.notes.entries.length} · Agenda: ${doc.agenda.items.length} · Accepted decisions: ${acceptedDecisions.length} · Accepted questions: ${acceptedQuestions.length}`,
+          ...acceptedDecisions.map((d) => `- **Decision:** ${d.text}`),
+        ].join("\n");
+        const existing = markdownByPath.get(target.path) ?? target.markdown;
+        if (!existing.includes("## Approved Live Meeting Record")) {
+          markdownByPath.set(target.path, `${existing}\n${block}`);
+        }
+      }
+      return {
+        ok: true,
+        message: dryRun
+          ? `Preview ready (${acceptedDecisions.length} accepted decision(s)) for ${target.title}.`
+          : `Promoted user notes, agenda & ${acceptedDecisions.length} accepted decision(s) into ${target.title}.`,
       };
     },
     advanceDemoBeat(): string | null {

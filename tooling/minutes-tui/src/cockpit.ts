@@ -61,7 +61,7 @@ import type {
 } from "./data.ts";
 
 export type CockpitTab = "live" | "meetings" | "doc" | "pulse";
-type DialogMode = null | "note" | "agenda" | "palette";
+type DialogMode = null | "note" | "agenda" | "prep" | "palette";
 
 export interface CockpitOptions {
   liveSource?: MinutesDataSource;
@@ -312,7 +312,7 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
   }
 
   function openDialog(next: Exclude<DialogMode, null>): void {
-    if ((next === "note" || next === "agenda") && !liveDoc) {
+    if ((next === "note" || next === "agenda" || next === "prep") && !liveDoc) {
       statusNotice = {
         text: "No active live meeting doc. Start a meeting doc (`minutes doc init`) or press `m` for Demo mode.",
         tone: "error",
@@ -325,12 +325,43 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     pendingFocus = "dialog-input/field";
   }
 
+  function parsePrepInput(raw: string): { topic?: string; person?: string } {
+    const cleaned = sanitizeLine(raw);
+    if (!cleaned) return {};
+    const personMatch = cleaned.match(/(?:^|\s)@([^\s]+)/);
+    const person = personMatch ? personMatch[1].trim() : undefined;
+    const topic = cleaned
+      .replace(/(?:^|\s)@[^\s]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return {
+      topic: topic || undefined,
+      person: person || undefined,
+    };
+  }
+
   function submitDialog(rawValue: string): void {
     const trimmed = sanitizeLine(rawValue);
     const kind = dialogMode;
     dialogMode = null;
     dialogDraft = "";
-    if (!kind || kind === "palette" || !trimmed) {
+    if (!kind || kind === "palette") {
+      statusNotice = { text: "Canceled.", tone: "muted" };
+      return;
+    }
+    if (kind === "prep") {
+      const { topic, person } = parsePrepInput(trimmed);
+      const res = currentSource().prepDoc
+        ? currentSource().prepDoc!(topic, person)
+        : { ok: false, message: "Memory prep is not supported by this data source." };
+      refresh(false);
+      statusNotice = {
+        text: res.message,
+        tone: res.ok ? "success" : "error",
+      };
+      return;
+    }
+    if (!trimmed) {
       statusNotice = { text: "Canceled.", tone: "muted" };
       return;
     }
@@ -338,6 +369,32 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
       kind === "note"
         ? currentSource().addDocNote(trimmed)
         : currentSource().addDocAgenda(trimmed);
+    refresh(false);
+    statusNotice = {
+      text: res.message,
+      tone: res.ok ? "success" : "error",
+    };
+  }
+
+  function handlePromoteDoc(): void {
+    if (!liveDoc) {
+      statusNotice = {
+        text: "No active live meeting doc to promote.",
+        tone: "error",
+      };
+      return;
+    }
+    const targetPath = selectedMeetingPath || meetings[0]?.path || "";
+    if (!targetPath) {
+      statusNotice = {
+        text: "No saved meeting file available. Select a meeting on Tab 2 first.",
+        tone: "error",
+      };
+      return;
+    }
+    const res = currentSource().promoteDoc
+      ? currentSource().promoteDoc!(targetPath, false)
+      : { ok: false, message: "Doc promotion is not supported by this data source." };
     refresh(false);
     statusNotice = {
       text: res.message,
@@ -400,6 +457,18 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
         label: "Add Agenda Item to Live Meeting Doc",
         shortcut: "g",
         run: () => openDialog("agenda"),
+      },
+      {
+        id: "prep-memory",
+        label: "Seed Local Memory Prep Cards (topic / @person)",
+        shortcut: "p",
+        run: () => openDialog("prep"),
+      },
+      {
+        id: "promote-doc",
+        label: "Promote Approved Notes & Decisions to Selected Meeting",
+        shortcut: "P",
+        run: () => handlePromoteDoc(),
       },
       {
         id: "accept-proposal",
@@ -1398,11 +1467,15 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     const title =
       dialogMode === "note"
         ? "Add Note to Live Meeting Doc"
-        : "Add Agenda Item";
+        : dialogMode === "prep"
+          ? "Seed Local Memory Prep Cards"
+          : "Add Agenda Item";
     const placeholder =
       dialogMode === "note"
         ? "Type a note for the live meeting doc…"
-        : "Type a new agenda item…";
+        : dialogMode === "prep"
+          ? "Optional filter: e.g. pricing @Sarah (or press Enter for all)…"
+          : "Type a new agenda item…";
 
     Dialog.Root(
       frame,
@@ -1429,7 +1502,9 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
             promptRow.y,
             dialogMode === "note"
               ? "Appends to `notes` (user-owned, mirrored to current-notes.md):"
-              : "Appends to `agenda` (user-owned, agents may update status only):",
+              : dialogMode === "prep"
+                ? "Queries policy-authorized local memory (`minutes doc prep`, excludes restricted):"
+                : "Appends to `agenda` (user-owned, agents may update status only):",
             frame.theme.muted,
             promptRow,
           );
@@ -1493,8 +1568,8 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
     paint(frame, helpRow, { bg: "#0f172a", fg: "#cbd5e1" });
     const shortcuts =
       activeTab === "meetings"
-        ? " 1-4 tabs · / filter · ↑/↓ browse · c copy path · Ctrl+K commands · m demo/live · q quit "
-        : " 1-4 tabs · n note · g agenda · a accept · d dismiss · / search · Ctrl+K commands · c copy · m demo/live · q quit ";
+        ? " 1-4 tabs · / filter · ↑/↓ browse · P promote · c copy path · Ctrl+K commands · m demo/live · q quit "
+        : " 1-4 tabs · n note · g agenda · p prep · P promote · a accept · d dismiss · Ctrl+K commands · q quit ";
     text(
       frame,
       helpRow.x,
@@ -1583,6 +1658,12 @@ export function createCockpit(options: CockpitOptions = {}): CockpitController {
         return true;
       case "g":
         openDialog("agenda");
+        return true;
+      case "p":
+        openDialog("prep");
+        return true;
+      case "P":
+        handlePromoteDoc();
         return true;
       case "a":
         return handleProposalDecision("accept");
@@ -1689,6 +1770,7 @@ function printHelp(): void {
       "  Tab         Move focus between panes",
       "  /           Fuzzy-filter Meetings archive",
       "  n / g       Add Note / Agenda item to live meeting doc",
+      "  p / P       Seed local-memory Prep cards / Promote approved doc to selected meeting",
       "  a / d       Accept / Dismiss highlighted agent proposal",
       "  c           Copy rendered Meeting Doc or selected meeting path (OSC 52)",
       "  Space       Advance next live demo beat (in --play or --demo-stream mode)",

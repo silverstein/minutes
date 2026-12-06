@@ -17,6 +17,7 @@
 
 use crate::program_resume;
 use anyhow::{bail, Context, Result};
+use minutes_core::meeting_doc::{build_memory_prep_cards, MeetingDocError, MeetingDocStore};
 use minutes_core::Config;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -97,6 +98,9 @@ pub struct RoomArgs {
     pub no_agent: bool,
     pub with_doc: bool,
     pub doc_session: Option<String>,
+    pub prep: bool,
+    pub prep_topic: Option<String>,
+    pub prep_person: Option<String>,
     pub cwd: Option<PathBuf>,
     pub print_resume_rule: bool,
     pub dry_run: bool,
@@ -127,6 +131,8 @@ pub struct RoomResult {
     pub doc_block_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_block_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prep_cards_seeded: Option<usize>,
     pub workspace_dir: String,
     pub commands: Vec<PlannedCommand>,
 }
@@ -738,6 +744,68 @@ fn run_planned(cmd: &PlannedCommand) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Build the `minutes doc prep` command shown in dry-run plans when room
+/// local-memory prep is requested.
+pub fn build_room_prep_command(
+    minutes_bin: &str,
+    topic: Option<&str>,
+    person: Option<&str>,
+    doc_session: Option<&str>,
+) -> PlannedCommand {
+    let mut args = vec!["doc".to_string(), "prep".to_string()];
+    if let Some(topic) = topic.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--topic".to_string());
+        args.push(topic.to_string());
+    }
+    if let Some(person) = person.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--person".to_string());
+        args.push(person.to_string());
+    }
+    if let Some(session) = doc_session.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--session".to_string());
+        args.push(session.to_string());
+    }
+    PlannedCommand {
+        program: minutes_bin.to_string(),
+        args,
+    }
+}
+
+/// Seed cited, policy-authorized local-memory prep cards into the live meeting
+/// doc store. Initializes the doc first when `--doc-session` was explicitly
+/// provided and no doc exists yet. Returns `Ok(None)` when no active doc exists
+/// and no session was specified so room launch still succeeds cleanly.
+pub fn seed_room_memory_prep(
+    store: &MeetingDocStore,
+    config: &Config,
+    doc_session: Option<&str>,
+    label: &str,
+    topic: Option<&str>,
+    person: Option<&str>,
+) -> Result<Option<usize>> {
+    let session = doc_session.map(str::trim).filter(|s| !s.is_empty());
+    let has_doc = match store.load(session) {
+        Ok(_) => true,
+        Err(MeetingDocError::NotFound) => {
+            if let Some(session_id) = session {
+                store.init(session_id, Some(label.to_string()), &[])?;
+                true
+            } else {
+                false
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if !has_doc {
+        return Ok(None);
+    }
+
+    let cards = build_memory_prep_cards(config, topic, person, 6)?;
+    let outcome = store.apply_memory_prep(session, &cards)?;
+    Ok(Some(outcome.advice_added + outcome.questions_proposed))
+}
+
 /// Entry point for `minutes room`.
 pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
     if args.print_resume_rule {
@@ -751,6 +819,17 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
             bail!("--doc-session cannot contain control characters");
         }
     }
+    if let Some(ref s) = args.prep_topic {
+        if s.chars().any(|c| c.is_control()) {
+            bail!("--prep-topic cannot contain control characters");
+        }
+    }
+    if let Some(ref s) = args.prep_person {
+        if s.chars().any(|c| c.is_control()) {
+            bail!("--prep-person cannot contain control characters");
+        }
+    }
+    let wants_prep = args.prep || args.prep_topic.is_some() || args.prep_person.is_some();
     let env = HostEnv::detect();
     let host = resolve_host(args.host, &env)?;
     let agent_argv = resolve_agent_argv(&args, config)?;
@@ -776,7 +855,20 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
         }
     };
 
-    let result = match host {
+    let prep_cards_seeded = if wants_prep && !args.dry_run {
+        seed_room_memory_prep(
+            &MeetingDocStore::default_store(),
+            config,
+            args.doc_session.as_deref(),
+            &label,
+            args.prep_topic.as_deref(),
+            args.prep_person.as_deref(),
+        )?
+    } else {
+        None
+    };
+
+    let mut result = match host {
         WorkspaceHost::Rex => run_rex_room(
             &args,
             &env,
@@ -793,6 +885,18 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
             agent_argv.as_deref(),
         )?,
     };
+    result.prep_cards_seeded = prep_cards_seeded;
+    if wants_prep && args.dry_run {
+        result.commands.insert(
+            0,
+            build_room_prep_command(
+                &minutes_bin,
+                args.prep_topic.as_deref(),
+                args.prep_person.as_deref(),
+                args.doc_session.as_deref(),
+            ),
+        );
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -814,6 +918,16 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
             result.host.as_str()
         );
         eprintln!("  Workspace: {}", result.workspace_dir);
+        if wants_prep {
+            match result.prep_cards_seeded {
+                Some(count) => {
+                    eprintln!("  Prep:      seeded {count} cited local-memory card(s) into the live meeting doc.");
+                }
+                None => {
+                    eprintln!("  Prep:      no active meeting doc yet — run `minutes doc init && minutes doc prep` once capture starts (or pass `--doc-session <id>`).");
+                }
+            }
+        }
         eprintln!("  Capture:   start recording in Minutes.app or run `minutes live` / `minutes record` in another pane.");
         if result.host == WorkspaceHost::Rex {
             eprintln!("  Resume:    run `minutes room --print-resume-rule` for optional Rex restart-resume setup.");
@@ -870,6 +984,7 @@ fn run_rex_room(
             transcript_block_id: None,
             doc_block_id: None,
             agent_block_id: None,
+            prep_cards_seeded: None,
             workspace_dir: workspace_dir.to_string_lossy().into_owned(),
             commands,
         });
@@ -929,6 +1044,7 @@ fn run_rex_room(
         transcript_block_id: opened.block_id,
         doc_block_id,
         agent_block_id,
+        prep_cards_seeded: None,
         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
         commands,
     })
@@ -970,6 +1086,7 @@ fn run_herdr_room(
             transcript_block_id: None,
             doc_block_id: None,
             agent_block_id: None,
+            prep_cards_seeded: None,
             workspace_dir: workspace_dir.to_string_lossy().into_owned(),
             commands,
         });
@@ -998,6 +1115,7 @@ fn run_herdr_room(
         transcript_block_id,
         doc_block_id,
         agent_block_id,
+        prep_cards_seeded: None,
         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
         commands,
     })
@@ -1230,5 +1348,83 @@ mod tests {
             "doc".to_string(),
             "watch".to_string(),
         ]));
+    }
+
+    #[test]
+    fn room_prep_command_and_memory_seeding_exclude_restricted_meetings() {
+        let cmd = build_room_prep_command(
+            "minutes",
+            Some("pricing"),
+            Some("Sarah"),
+            Some("sess-room-1"),
+        );
+        assert_eq!(cmd.program, "minutes");
+        assert_eq!(
+            cmd.args,
+            vec![
+                "doc",
+                "prep",
+                "--topic",
+                "pricing",
+                "--person",
+                "Sarah",
+                "--session",
+                "sess-room-1"
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-04-02-pricing.md"),
+            "---\ntitle: Q2 Pricing\ntype: meeting\ndate: 2026-04-02T10:00:00Z\nduration: 20m\naction_items:\n  - assignee: Sarah\n    task: Send annual order form\n    status: open\n---\n\nPricing review with Sarah.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-04-03-secret.md"),
+            "---\ntitle: Secret Comp\ntype: meeting\ndate: 2026-04-03T10:00:00Z\nduration: 15m\nsensitivity: restricted\naction_items:\n  - assignee: Sarah\n    task: SECRET_RESTRICTED_TASK\n    status: open\n---\n\nSECRET_RESTRICTED_BODY about pricing.\n",
+        )
+        .unwrap();
+
+        let store = MeetingDocStore::in_dir(
+            dir.path().join("live-doc"),
+            dir.path().join("agents.allow"),
+            None,
+        );
+        let config = Config {
+            output_dir: meetings_dir,
+            ..Default::default()
+        };
+
+        // Without --doc-session and without an existing doc, seeding is a clean no-op.
+        assert_eq!(
+            seed_room_memory_prep(&store, &config, None, "Pricing Sync", Some("pricing"), None)
+                .unwrap(),
+            None
+        );
+
+        // With --doc-session, initializes the doc and seeds policy-authorized cards.
+        let seeded = seed_room_memory_prep(
+            &store,
+            &config,
+            Some("sess-room-1"),
+            "Pricing Sync",
+            Some("pricing"),
+            Some("Sarah"),
+        )
+        .unwrap();
+        assert!(seeded.unwrap_or(0) >= 1);
+
+        let doc = store.load(Some("sess-room-1")).unwrap();
+        let joined = doc
+            .advice
+            .cards
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Send annual order form"));
+        assert!(!joined.contains("SECRET_RESTRICTED"));
     }
 }

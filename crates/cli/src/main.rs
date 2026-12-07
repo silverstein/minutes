@@ -7795,15 +7795,21 @@ fn cmd_diagnose(path: &Path, title: Option<&str>, config: &Config) -> Result<()>
     eprintln!();
     eprintln!("--- Voice Matching ---");
     if config.voice.enabled && !diarization_embeddings.is_empty() {
+        let model_id = minutes_core::voice::model_version(config);
         let profiles = minutes_core::voice::open_db()
             .ok()
-            .and_then(|conn| minutes_core::voice::load_all_with_embeddings(&conn).ok())
+            .and_then(|conn| {
+                let _ = minutes_core::voice::migrate_legacy_profiles(&conn);
+                minutes_core::voice::list_active_profiles(&conn, model_id).ok()
+            })
             .unwrap_or_default();
 
         if profiles.is_empty() {
-            eprintln!("  No enrolled voice profiles. Run `minutes enroll` first.");
+            eprintln!(
+                "  No enrolled voice profiles for {model_id}. Run `minutes voice enroll` first."
+            );
         } else {
-            eprintln!("  Enrolled profiles: {}", profiles.len());
+            eprintln!("  Enrolled profiles ({model_id}): {}", profiles.len());
             for p in &profiles {
                 eprintln!("    {} ({})", p.name, p.person_slug);
             }

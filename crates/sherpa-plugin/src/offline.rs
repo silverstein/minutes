@@ -38,6 +38,13 @@ pub struct TransducerRecognizer {
     recognizer: *const sys::SherpaOnnxOfflineRecognizer,
 }
 
+pub struct TimedTranscript {
+    pub text: String,
+    pub tokens: Vec<String>,
+    pub timestamps: Vec<f32>,
+    pub durations: Vec<f32>,
+}
+
 impl TransducerRecognizer {
     pub fn new(cfg: TransducerConfig) -> Result<Self, String> {
         let c = |value: &str, what: &str| {
@@ -76,10 +83,20 @@ impl TransducerRecognizer {
 
     /// Decode one window with its own stream, so windows never share state.
     pub fn transcribe(&mut self, sample_rate: u32, samples: &[f32]) -> String {
+        self.transcribe_timed(sample_rate, samples).text
+    }
+
+    /// Decode one window and return text plus parallel token timestamps/durations.
+    pub fn transcribe_timed(&mut self, sample_rate: u32, samples: &[f32]) -> TimedTranscript {
         unsafe {
             let stream = sys::SherpaOnnxCreateOfflineStream(self.recognizer);
             if stream.is_null() {
-                return String::new();
+                return TimedTranscript {
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    timestamps: Vec::new(),
+                    durations: Vec::new(),
+                };
             }
             sys::SherpaOnnxAcceptWaveformOffline(
                 stream,
@@ -89,18 +106,44 @@ impl TransducerRecognizer {
             );
             sys::SherpaOnnxDecodeOfflineStream(self.recognizer, stream);
             let result = sys::SherpaOnnxGetOfflineStreamResult(stream);
-            let text = if result.is_null() || (*result).text.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr((*result).text)
-                    .to_string_lossy()
-                    .into_owned()
+            let mut out = TimedTranscript {
+                text: String::new(),
+                tokens: Vec::new(),
+                timestamps: Vec::new(),
+                durations: Vec::new(),
             };
             if !result.is_null() {
+                if !(*result).text.is_null() {
+                    out.text = CStr::from_ptr((*result).text)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+                let count = (*result).count.max(0) as usize;
+                if count > 0 && !(*result).tokens_arr.is_null() && !(*result).timestamps.is_null() {
+                    let tokens_slice = std::slice::from_raw_parts((*result).tokens_arr, count);
+                    let timestamps_slice = std::slice::from_raw_parts((*result).timestamps, count);
+                    out.tokens.reserve(count);
+                    out.timestamps.reserve(count);
+                    for i in 0..count {
+                        let tok_ptr = tokens_slice[i];
+                        let tok = if tok_ptr.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(tok_ptr).to_string_lossy().into_owned()
+                        };
+                        out.tokens.push(tok);
+                        out.timestamps.push(timestamps_slice[i]);
+                    }
+                    if !(*result).durations.is_null() {
+                        let durations_slice =
+                            std::slice::from_raw_parts((*result).durations, count);
+                        out.durations.extend_from_slice(durations_slice);
+                    }
+                }
                 sys::SherpaOnnxDestroyOfflineRecognizerResult(result);
             }
             sys::SherpaOnnxDestroyOfflineStream(stream);
-            text
+            out
         }
     }
 }

@@ -47,6 +47,7 @@ struct PluginApi {
     _library: libloading::Library,
     create: CreateFn,
     transcribe: TranscribeFn,
+    transcribe_timed: Option<TranscribeFn>,
     free_string: FreeStringFn,
     destroy: DestroyFn,
     stream_create: StreamCreateFn,
@@ -169,6 +170,10 @@ fn load_from(path: &Path) -> Result<PluginApi, String> {
                     path.display()
                 )
             })?;
+        // Optional at runtime so older ABI-2 plugins and minimal C test fixtures
+        // keep loading while `verify_sherpa_plugin_loads.py` enforces it on new builds.
+        let transcribe_timed: Option<libloading::Symbol<TranscribeFn>> =
+            library.get(b"minutes_sherpa_transcribe_timed").ok();
         let free_string: libloading::Symbol<FreeStringFn> =
             library.get(b"minutes_sherpa_free_string").map_err(|e| {
                 format!(
@@ -219,6 +224,7 @@ fn load_from(path: &Path) -> Result<PluginApi, String> {
         let (
             create,
             transcribe,
+            transcribe_timed,
             free_string,
             destroy,
             stream_create,
@@ -229,6 +235,7 @@ fn load_from(path: &Path) -> Result<PluginApi, String> {
         ) = (
             *create,
             *transcribe,
+            transcribe_timed.map(|sym| *sym),
             *free_string,
             *destroy,
             *stream_create,
@@ -241,6 +248,7 @@ fn load_from(path: &Path) -> Result<PluginApi, String> {
             _library: library,
             create,
             transcribe,
+            transcribe_timed,
             free_string,
             destroy,
             stream_create,
@@ -357,6 +365,46 @@ impl PluginRecognizer {
         unsafe { (self.api.free_string)(raw) };
         Ok(text)
     }
+
+    /// Transcribe 16 kHz mono f32 samples and return token-level timestamps when
+    /// the loaded plugin exports `minutes_sherpa_transcribe_timed`.
+    pub fn transcribe_timed(
+        &mut self,
+        sample_rate: u32,
+        samples: &[f32],
+    ) -> Result<TimedTranscription, String> {
+        let Some(transcribe_timed) = self.api.transcribe_timed else {
+            return Ok(TimedTranscription {
+                text: self.transcribe(sample_rate, samples)?,
+                ..Default::default()
+            });
+        };
+        let raw =
+            unsafe { transcribe_timed(self.handle, sample_rate, samples.as_ptr(), samples.len()) };
+        if raw.is_null() {
+            return Err("the sherpa plugin failed to transcribe a window".to_string());
+        }
+        let json = unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { (self.api.free_string)(raw) };
+        serde_json::from_str::<TimedTranscription>(&json).map_err(|e| {
+            format!("the sherpa plugin returned malformed timed transcription JSON: {e}")
+        })
+    }
+}
+
+/// Decoded window text plus optional parallel token timestamps and durations
+/// from `minutes_sherpa_transcribe_timed`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct TimedTranscription {
+    pub text: String,
+    #[serde(default)]
+    pub tokens: Vec<String>,
+    #[serde(default)]
+    pub timestamps: Vec<f32>,
+    #[serde(default)]
+    pub durations: Vec<f32>,
 }
 
 impl Drop for PluginRecognizer {

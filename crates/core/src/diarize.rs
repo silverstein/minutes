@@ -3162,6 +3162,71 @@ struct WordRun {
     text: String,
 }
 
+fn ends_sentence(word: &str) -> bool {
+    let trimmed = word.trim_end_matches(['"', '\'', ')', ']', '”', '’']);
+    trimmed.ends_with(['.', '?', '!'])
+}
+
+/// Absorb 1-word unpunctuated boundary bleed inside a single Whisper segment.
+///
+/// Whisper interpolates word times linearly between timestamp anchors, and
+/// pyannote turn boundaries have ~100–250ms onset/offset lag. That frequently
+/// leaves the very first or very last word of a segment (for example `"I"` or
+/// `"Will"` or `"Wait,"`) overlapping the previous/next speaker's turn by a
+/// fraction of a second. Real 1-word speaker turns either carry sentence-ending
+/// punctuation (`"Yes."`, `"No!"`, `"Right?"`) or sit in explicit overlap
+/// abstention (`"UNKNOWN"`), both of which are preserved untouched.
+fn smooth_segment_boundary_runs(mut runs: Vec<WordRun>) -> Vec<WordRun> {
+    if runs.len() < 2 {
+        return runs;
+    }
+
+    // Leading 1-word unpunctuated boundary bleed -> merge into following attributed run.
+    let leading_is_bleed = {
+        let first = &runs[0];
+        let second = &runs[1];
+        let first_words = first.text.split_whitespace().count();
+        let second_words = second.text.split_whitespace().count();
+        first_words == 1
+            && !ends_sentence(&first.text)
+            && first.speaker.as_deref() != Some("UNKNOWN")
+            && second_words >= 2
+            && second.speaker.as_deref().is_some_and(|s| s != "UNKNOWN")
+    };
+    if leading_is_bleed {
+        let first = runs.remove(0);
+        let next = &mut runs[0];
+        next.start = first.start.min(next.start);
+        next.text = format!("{} {}", first.text, next.text);
+    }
+
+    // Trailing 1-word unpunctuated boundary bleed -> merge into preceding attributed run
+    // (only when the preceding run hasn't already ended a sentence).
+    if runs.len() >= 2 {
+        let last_idx = runs.len() - 1;
+        let trailing_is_bleed = {
+            let prev = &runs[last_idx - 1];
+            let last = &runs[last_idx];
+            let prev_words = prev.text.split_whitespace().count();
+            let last_words = last.text.split_whitespace().count();
+            last_words == 1
+                && !ends_sentence(&last.text)
+                && !ends_sentence(&prev.text)
+                && last.speaker.as_deref() != Some("UNKNOWN")
+                && prev_words >= 2
+                && prev.speaker.as_deref().is_some_and(|s| s != "UNKNOWN")
+        };
+        if trailing_is_bleed {
+            let last = runs.pop().expect("len >= 2");
+            let prev = runs.last_mut().expect("len >= 1");
+            prev.end = prev.end.max(last.end);
+            prev.text = format!("{} {}", prev.text, last.text);
+        }
+    }
+
+    runs
+}
+
 /// Group consecutive words with identical speaker observations into runs.
 /// Returns `None` if `seg.words` is empty or fails the exact-rejoin check so
 /// callers fall back cleanly without ever altering transcript text (#1413).
@@ -3196,16 +3261,16 @@ fn split_segment_by_word_speakers(
         ));
     }
 
-    Some(
-        runs.into_iter()
-            .map(|(start, end, speaker, words)| WordRun {
-                start,
-                end,
-                speaker,
-                text: words.join(" "),
-            })
-            .collect(),
-    )
+    let collected: Vec<WordRun> = runs
+        .into_iter()
+        .map(|(start, end, speaker, words)| WordRun {
+            start,
+            end,
+            speaker,
+            text: words.join(" "),
+        })
+        .collect();
+    Some(smooth_segment_boundary_runs(collected))
 }
 
 /// Attribute an ASR interval only when every intersecting raw observation agrees.
@@ -5553,6 +5618,256 @@ mod tests {
             &result,
         );
         assert_eq!(edited, "[SPEAKER_0 0:00] First OVERLAPPED second\n");
+    }
+
+    #[test]
+    fn word_level_attribution_absorbs_unpunctuated_edge_bleed_but_keeps_punctuated_turns_and_overlap(
+    ) {
+        use crate::transcribe::TranscriptSegment;
+        use crate::word_timing::WordTiming;
+
+        let diarization = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_0".into(),
+                    start: 0.0,
+                    end: 1.0,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".into(),
+                    start: 1.0,
+                    end: 4.0,
+                },
+            ],
+            num_speakers: 2,
+            system_dominant_ratio: 0.5,
+            voice_dominant_ratio: 0.5,
+            degraded_capture: None,
+            from_stems: false,
+            source_aware: false,
+            speaker_embeddings: std::collections::HashMap::new(),
+            speaker_embedding_segments: std::collections::HashMap::new(),
+        };
+
+        // 1. Leading 1-word unpunctuated bleed ("I") merges into the following speaker run.
+        let leading_bleed = TranscriptSegment {
+            start: 0.8,
+            end: 3.0,
+            text: "I will monitor the logs.".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.8,
+                    end: 0.95,
+                    text: "I".into(),
+                },
+                WordTiming {
+                    start: 1.05,
+                    end: 1.4,
+                    text: "will".into(),
+                },
+                WordTiming {
+                    start: 1.4,
+                    end: 1.9,
+                    text: "monitor".into(),
+                },
+                WordTiming {
+                    start: 1.9,
+                    end: 2.2,
+                    text: "the".into(),
+                },
+                WordTiming {
+                    start: 2.2,
+                    end: 2.8,
+                    text: "logs.".into(),
+                },
+            ],
+        };
+        let labeled_leading = apply_speakers_with_segments(
+            "[0:00] I will monitor the logs.\n",
+            std::slice::from_ref(&leading_bleed),
+            &diarization,
+        );
+        assert_eq!(
+            labeled_leading,
+            "[SPEAKER_1 0:00] I will monitor the logs.\n"
+        );
+
+        // 2. Trailing 1-word unpunctuated bleed ("ship") merges when prev didn't end a sentence.
+        let trailing_bleed = TranscriptSegment {
+            start: 0.1,
+            end: 1.3,
+            text: "We should probably ship".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.1,
+                    end: 0.3,
+                    text: "We".into(),
+                },
+                WordTiming {
+                    start: 0.3,
+                    end: 0.6,
+                    text: "should".into(),
+                },
+                WordTiming {
+                    start: 0.6,
+                    end: 0.95,
+                    text: "probably".into(),
+                },
+                WordTiming {
+                    start: 1.05,
+                    end: 1.25,
+                    text: "ship".into(),
+                },
+            ],
+        };
+        let labeled_trailing = apply_speakers_with_segments(
+            "[0:00] We should probably ship\n",
+            std::slice::from_ref(&trailing_bleed),
+            &diarization,
+        );
+        assert_eq!(
+            labeled_trailing,
+            "[SPEAKER_0 0:00] We should probably ship\n"
+        );
+
+        // 3. Punctuated 1-word speaker turn ("Yes.") stays split cleanly.
+        let punctuated_turn = TranscriptSegment {
+            start: 0.4,
+            end: 2.6,
+            text: "Yes. Let us ship it.".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.4,
+                    end: 0.9,
+                    text: "Yes.".into(),
+                },
+                WordTiming {
+                    start: 1.1,
+                    end: 1.4,
+                    text: "Let".into(),
+                },
+                WordTiming {
+                    start: 1.4,
+                    end: 1.7,
+                    text: "us".into(),
+                },
+                WordTiming {
+                    start: 1.7,
+                    end: 2.1,
+                    text: "ship".into(),
+                },
+                WordTiming {
+                    start: 2.1,
+                    end: 2.5,
+                    text: "it.".into(),
+                },
+            ],
+        };
+        let labeled_punct = apply_speakers_with_segments(
+            "[0:00] Yes. Let us ship it.\n",
+            std::slice::from_ref(&punctuated_turn),
+            &diarization,
+        );
+        assert_eq!(
+            labeled_punct,
+            "[SPEAKER_0 0:00] Yes.\n[SPEAKER_1 0:01] Let us ship it.\n"
+        );
+
+        // 4. Trailing unpunctuated word AFTER a finished sentence stays split (new turn start).
+        let after_sentence = TranscriptSegment {
+            start: 0.1,
+            end: 1.4,
+            text: "Let us ship it. Wait".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.1,
+                    end: 0.3,
+                    text: "Let".into(),
+                },
+                WordTiming {
+                    start: 0.3,
+                    end: 0.5,
+                    text: "us".into(),
+                },
+                WordTiming {
+                    start: 0.5,
+                    end: 0.7,
+                    text: "ship".into(),
+                },
+                WordTiming {
+                    start: 0.7,
+                    end: 0.95,
+                    text: "it.".into(),
+                },
+                WordTiming {
+                    start: 1.05,
+                    end: 1.35,
+                    text: "Wait".into(),
+                },
+            ],
+        };
+        let labeled_after_sentence = apply_speakers_with_segments(
+            "[0:00] Let us ship it. Wait\n",
+            std::slice::from_ref(&after_sentence),
+            &diarization,
+        );
+        assert_eq!(
+            labeled_after_sentence,
+            "[SPEAKER_0 0:00] Let us ship it.\n[SPEAKER_1 0:01] Wait\n"
+        );
+
+        // 5. Explicit UNKNOWN overlap abstention is never absorbed even if 1 word & unpunctuated.
+        let overlap_diarization = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_0".into(),
+                    start: 0.0,
+                    end: 1.0,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".into(),
+                    start: 0.5,
+                    end: 3.0,
+                },
+            ],
+            ..diarization
+        };
+        let overlap_lead = TranscriptSegment {
+            start: 0.6,
+            end: 2.5,
+            text: "Hold let us check.".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.6,
+                    end: 0.9,
+                    text: "Hold".into(),
+                },
+                WordTiming {
+                    start: 1.1,
+                    end: 1.5,
+                    text: "let".into(),
+                },
+                WordTiming {
+                    start: 1.5,
+                    end: 1.9,
+                    text: "us".into(),
+                },
+                WordTiming {
+                    start: 1.9,
+                    end: 2.4,
+                    text: "check.".into(),
+                },
+            ],
+        };
+        let labeled_overlap = apply_speakers_with_segments(
+            "[0:00] Hold let us check.\n",
+            std::slice::from_ref(&overlap_lead),
+            &overlap_diarization,
+        );
+        assert_eq!(
+            labeled_overlap,
+            "[UNKNOWN 0:00] Hold\n[SPEAKER_1 0:01] let us check.\n"
+        );
     }
 
     #[test]

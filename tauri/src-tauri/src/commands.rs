@@ -10377,10 +10377,17 @@ pub fn cmd_create_artifact_from_meeting(
     })
 }
 
+fn list_voices_from_conn(
+    conn: &minutes_core::voice::VoiceConnection,
+) -> Result<Vec<minutes_core::voice::VoiceProfile>, String> {
+    minutes_core::voice::migrate_legacy_profiles(conn).map_err(|e| e.to_string())?;
+    minutes_core::voice::list_profiles_for_display(conn).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn cmd_list_voices() -> Result<serde_json::Value, String> {
     let conn = minutes_core::voice::open_db().map_err(|e| e.to_string())?;
-    let profiles = minutes_core::voice::list_profiles(&conn).map_err(|e| e.to_string())?;
+    let profiles = list_voices_from_conn(&conn)?;
     serde_json::to_value(&profiles).map_err(|e| e.to_string())
 }
 
@@ -26788,5 +26795,50 @@ mod recall_shell_launch_tests {
             recall_tab_claude_args(vec!["--settings".into(), managed], workspace, None),
             Vec::<String>::new()
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_list_tests {
+    use super::*;
+
+    #[test]
+    fn list_voices_reads_active_voice_enrollments_not_only_legacy_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("voices.db");
+        let conn = minutes_core::voice::open_db_at(&db_path).expect("open voice db");
+
+        minutes_core::voice::insert_voice_sample(
+            &conn,
+            &minutes_core::voice::VoiceSampleInput {
+                person_slug: "mat-silverstein".into(),
+                name: "Mat Silverstein".into(),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                model_id: "wespeaker_en_voxceleb_CAM++_v0.3".into(),
+                trust_class: minutes_core::voice::TrustClass::Manual,
+                meeting_path: None,
+                sidecar_speaker: None,
+                capture_source: Some("cli-manual-enrollment".into()),
+                speech_seconds: 12.0,
+                segment_count: 4,
+                quality_json: None,
+                similarity: None,
+                top2_margin: None,
+                threshold_version: None,
+                sensitivity: "normal".into(),
+                created_at: None,
+            },
+        )
+        .expect("insert active voice sample");
+
+        // Legacy table is empty, but list_voices_from_conn must return the active enrollment.
+        assert!(minutes_core::voice::list_profiles(&conn)
+            .expect("legacy list")
+            .is_empty());
+        let profiles = list_voices_from_conn(&conn).expect("list active voices");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].person_slug, "mat-silverstein");
+        assert_eq!(profiles[0].name, "Mat Silverstein");
+        assert_eq!(profiles[0].sample_count, 1);
     }
 }

@@ -654,6 +654,14 @@ pub fn transcribe_segments(samples: &[f32], config: &Config) -> Result<Vec<(u64,
     transcribe_segments_with_recognizer(samples, config, &mut recognizer)
 }
 
+/// One sherpa segment decoded with optional word-level timings on the full audio clock.
+#[cfg(feature = "engine-sherpa")]
+pub(crate) struct SherpaTimedSegment {
+    pub start_ms: u64,
+    pub text: String,
+    pub words: Vec<crate::word_timing::WordTiming>,
+}
+
 /// Reuse model weights across chunks while keeping each decode stream independent.
 #[cfg(feature = "engine-sherpa")]
 pub(crate) fn transcribe_segments_with_recognizer(
@@ -677,6 +685,67 @@ pub(crate) fn transcribe_segments_with_recognizer(
     tracing::info!(
         samples = samples.len(),
         segments = segments.len(),
+        segmentation_ms,
+        decode_ms = decode_started.elapsed().as_millis() as u64,
+        "sherpa-onnx transcription complete"
+    );
+    Ok(segments)
+}
+
+/// Decode speech ranges with token-level timestamps when supported by the loaded
+/// sherpa plugin (Parakeet TDT), mapping every word onto the full audio clock and
+/// dropping word timings for any segment that fails the exact-rejoin check.
+#[cfg(feature = "engine-sherpa")]
+pub(crate) fn transcribe_timed_segments_with_recognizer(
+    samples: &[f32],
+    config: &Config,
+    recognizer: &mut PluginRecognizer,
+) -> Result<Vec<SherpaTimedSegment>, String> {
+    let started = std::time::Instant::now();
+    let ranges = transcription_ranges(samples, config);
+    let segmentation_ms = started.elapsed().as_millis() as u64;
+    let decode_started = std::time::Instant::now();
+    let mut segments = Vec::new();
+    let mut with_words = 0usize;
+    let mut text_mismatches = 0usize;
+    for range in ranges {
+        let window = &samples[range.decode_start..range.decode_end];
+        let start_ms = range.speech_start as u64 * 1000 / SAMPLE_RATE as u64;
+        let decode_offset_secs = range.decode_start as f64 / SAMPLE_RATE as f64;
+        let window_duration_secs = window.len() as f64 / SAMPLE_RATE as f64;
+        let timed = recognizer.transcribe_timed(16_000, window)?;
+        let text = timed.text.trim().to_string();
+        if !text.is_empty() {
+            let raw_words = crate::word_timing::words_from_timed_tokens(
+                &timed.tokens,
+                &timed.timestamps,
+                &timed.durations,
+                decode_offset_secs,
+                window_duration_secs,
+            );
+            let words = if raw_words.is_empty() {
+                Vec::new()
+            } else {
+                let reconciled = crate::word_timing::reconcile_words_with_text(raw_words, &text);
+                if reconciled.is_empty() {
+                    text_mismatches += 1;
+                } else {
+                    with_words += 1;
+                }
+                reconciled
+            };
+            segments.push(SherpaTimedSegment {
+                start_ms,
+                text,
+                words,
+            });
+        }
+    }
+    tracing::info!(
+        samples = samples.len(),
+        segments = segments.len(),
+        with_words,
+        text_mismatches,
         segmentation_ms,
         decode_ms = decode_started.elapsed().as_millis() as u64,
         "sherpa-onnx transcription complete"

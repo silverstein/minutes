@@ -3162,69 +3162,130 @@ struct WordRun {
     text: String,
 }
 
+struct TimedWordRun<'a> {
+    speaker: Option<String>,
+    words: Vec<&'a crate::word_timing::WordTiming>,
+}
+
+impl TimedWordRun<'_> {
+    fn is_attributed_speaker(&self) -> bool {
+        self.speaker.as_deref().is_some_and(|s| s != "UNKNOWN")
+    }
+
+    fn into_word_run(self) -> WordRun {
+        let start = self.words.first().map(|w| w.start.max(0.0)).unwrap_or(0.0);
+        let end = self
+            .words
+            .iter()
+            .fold(start, |acc, w| acc.max(w.end.max(w.start.max(0.0))));
+        let text = self
+            .words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        WordRun {
+            start,
+            end,
+            speaker: self.speaker,
+            text,
+        }
+    }
+}
+
 fn ends_sentence(word: &str) -> bool {
     let trimmed = word.trim_end_matches(['"', '\'', ')', ']', '”', '’']);
     trimmed.ends_with(['.', '?', '!'])
 }
 
-/// Absorb 1-word unpunctuated boundary bleed inside a single Whisper segment.
+fn starts_lowercase_word(word: &str) -> bool {
+    word.trim_start_matches(['"', '\'', '(', '[', '“', '‘'])
+        .chars()
+        .next()
+        .is_some_and(char::is_lowercase)
+}
+
+/// Smooth 1-word unpunctuated boundary bleed inside a single ASR segment.
 ///
-/// Whisper interpolates word times linearly between timestamp anchors, and
-/// pyannote turn boundaries have ~100–250ms onset/offset lag. That frequently
-/// leaves the very first or very last word of a segment (for example `"I"` or
-/// `"Will"` or `"Wait,"`) overlapping the previous/next speaker's turn by a
-/// fraction of a second. Real 1-word speaker turns either carry sentence-ending
-/// punctuation (`"Yes."`, `"No!"`, `"Right?"`) or sit in explicit overlap
-/// abstention (`"UNKNOWN"`), both of which are preserved untouched.
-fn smooth_segment_boundary_runs(mut runs: Vec<WordRun>) -> Vec<WordRun> {
+/// Pyannote turn boundaries have ~100–250ms onset/offset lag relative to ASR
+/// word timestamps. That shows up in two ways:
+/// 1. At segment outer edges (typical for shorter Whisper segments), a single
+///    unpunctuated leading/trailing word (`"I"`, `"Will"`) overlaps the prior
+///    or next speaker's tail.
+/// 2. At interior turn boundaries inside longer multi-turn windows (typical for
+///    Parakeet/Sherpa VAD segments), pyannote's lag leaves the first word of a
+///    new sentence hanging after the previous speaker's period/question mark
+///    (`"... before 5. Will"` / `"do. Talk morning."`), where the next run
+///    clearly continues mid-sentence with a lowercase word.
+///
+/// Real 1-word speaker turns with sentence punctuation (`"Yes."`, `"No!"`) and
+/// explicit overlap abstentions (`"UNKNOWN"`) are preserved untouched.
+fn smooth_segment_boundary_runs<'a>(mut runs: Vec<TimedWordRun<'a>>) -> Vec<WordRun> {
     if runs.len() < 2 {
-        return runs;
+        return runs.into_iter().map(TimedWordRun::into_word_run).collect();
     }
 
-    // Leading 1-word unpunctuated boundary bleed -> merge into following attributed run.
+    // 1. Interior sentence-boundary lag: if run[i] finished a sentence and has
+    //    one trailing unpunctuated word while run[i+1] (a different attributed
+    //    speaker) starts with a lowercase continuation, shift that word forward.
+    for i in 0..runs.len().saturating_sub(1) {
+        let should_shift = {
+            let cur = &runs[i];
+            let next = &runs[i + 1];
+            cur.is_attributed_speaker()
+                && next.is_attributed_speaker()
+                && cur.speaker != next.speaker
+                && cur.words.len() >= 2
+                && !next.words.is_empty()
+                && ends_sentence(&cur.words[cur.words.len() - 2].text)
+                && !ends_sentence(&cur.words[cur.words.len() - 1].text)
+                && starts_lowercase_word(&next.words[0].text)
+        };
+        if should_shift {
+            let moved = runs[i].words.pop().expect("len >= 2");
+            runs[i + 1].words.insert(0, moved);
+        }
+    }
+
+    // 2. Leading 1-word unpunctuated boundary bleed -> merge into following attributed run.
     let leading_is_bleed = {
         let first = &runs[0];
         let second = &runs[1];
-        let first_words = first.text.split_whitespace().count();
-        let second_words = second.text.split_whitespace().count();
-        first_words == 1
-            && !ends_sentence(&first.text)
+        first.words.len() == 1
+            && !ends_sentence(&first.words[0].text)
             && first.speaker.as_deref() != Some("UNKNOWN")
-            && second_words >= 2
-            && second.speaker.as_deref().is_some_and(|s| s != "UNKNOWN")
+            && second.words.len() >= 2
+            && second.is_attributed_speaker()
     };
     if leading_is_bleed {
         let first = runs.remove(0);
-        let next = &mut runs[0];
-        next.start = first.start.min(next.start);
-        next.text = format!("{} {}", first.text, next.text);
+        let mut combined = first.words;
+        combined.extend(runs[0].words.iter().copied());
+        runs[0].words = combined;
     }
 
-    // Trailing 1-word unpunctuated boundary bleed -> merge into preceding attributed run
-    // (only when the preceding run hasn't already ended a sentence).
+    // 3. Trailing 1-word unpunctuated boundary bleed -> merge into preceding attributed run
+    //    (only when the preceding run hasn't already ended a sentence).
     if runs.len() >= 2 {
         let last_idx = runs.len() - 1;
         let trailing_is_bleed = {
             let prev = &runs[last_idx - 1];
             let last = &runs[last_idx];
-            let prev_words = prev.text.split_whitespace().count();
-            let last_words = last.text.split_whitespace().count();
-            last_words == 1
-                && !ends_sentence(&last.text)
-                && !ends_sentence(&prev.text)
+            last.words.len() == 1
+                && !ends_sentence(&last.words[0].text)
+                && prev.words.last().is_some_and(|w| !ends_sentence(&w.text))
                 && last.speaker.as_deref() != Some("UNKNOWN")
-                && prev_words >= 2
-                && prev.speaker.as_deref().is_some_and(|s| s != "UNKNOWN")
+                && prev.words.len() >= 2
+                && prev.is_attributed_speaker()
         };
         if trailing_is_bleed {
             let last = runs.pop().expect("len >= 2");
             let prev = runs.last_mut().expect("len >= 1");
-            prev.end = prev.end.max(last.end);
-            prev.text = format!("{} {}", prev.text, last.text);
+            prev.words.extend(last.words);
         }
     }
 
-    runs
+    runs.into_iter().map(TimedWordRun::into_word_run).collect()
 }
 
 /// Group consecutive words with identical speaker observations into runs.
@@ -3242,35 +3303,23 @@ fn split_segment_by_word_speakers(
         return None;
     }
 
-    let mut runs: Vec<(f64, f64, Option<String>, Vec<&str>)> = Vec::new();
+    let mut runs: Vec<TimedWordRun<'_>> = Vec::new();
     for word in &seg.words {
         let obs = word_speaker_observation(word.start, word.end, exclusive_segments, from_stems)
             .map(ToString::to_string);
         if let Some(last) = runs.last_mut() {
-            if last.2 == obs {
-                last.1 = last.1.max(word.end.max(word.start));
-                last.3.push(word.text.as_str());
+            if last.speaker == obs {
+                last.words.push(word);
                 continue;
             }
         }
-        runs.push((
-            word.start.max(0.0),
-            word.end.max(word.start.max(0.0)),
-            obs,
-            vec![word.text.as_str()],
-        ));
+        runs.push(TimedWordRun {
+            speaker: obs,
+            words: vec![word],
+        });
     }
 
-    let collected: Vec<WordRun> = runs
-        .into_iter()
-        .map(|(start, end, speaker, words)| WordRun {
-            start,
-            end,
-            speaker,
-            text: words.join(" "),
-        })
-        .collect();
-    Some(smooth_segment_boundary_runs(collected))
+    Some(smooth_segment_boundary_runs(runs))
 }
 
 /// Attribute an ASR interval only when every intersecting raw observation agrees.
@@ -5867,6 +5916,138 @@ mod tests {
         assert_eq!(
             labeled_overlap,
             "[UNKNOWN 0:00] Hold\n[SPEAKER_1 0:01] let us check.\n"
+        );
+    }
+
+    #[test]
+    fn word_level_attribution_shifts_interior_sentence_boundary_lag_forward() {
+        use crate::transcribe::TranscriptSegment;
+        use crate::word_timing::WordTiming;
+
+        let diarization = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_0".into(),
+                    start: 0.0,
+                    end: 2.0,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".into(),
+                    start: 2.0,
+                    end: 5.0,
+                },
+            ],
+            num_speakers: 2,
+            system_dominant_ratio: 0.5,
+            voice_dominant_ratio: 0.5,
+            degraded_capture: None,
+            from_stems: false,
+            source_aware: false,
+            speaker_embeddings: std::collections::HashMap::new(),
+            speaker_embedding_segments: std::collections::HashMap::new(),
+        };
+
+        // Long Parakeet-style window where pyannote's turn boundary lags slightly past
+        // the end of SPEAKER_0's sentence, leaving "Will" attached to SPEAKER_0 while
+        // SPEAKER_1 continues mid-sentence with lowercase "do.".
+        let seg = TranscriptSegment {
+            start: 0.0,
+            end: 4.0,
+            text: "Copy legal before 5. Will do. Talk morning.".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.1,
+                    end: 0.5,
+                    text: "Copy".into(),
+                },
+                WordTiming {
+                    start: 0.5,
+                    end: 0.9,
+                    text: "legal".into(),
+                },
+                WordTiming {
+                    start: 0.9,
+                    end: 1.3,
+                    text: "before".into(),
+                },
+                WordTiming {
+                    start: 1.3,
+                    end: 1.6,
+                    text: "5.".into(),
+                },
+                WordTiming {
+                    start: 1.7,
+                    end: 1.95,
+                    text: "Will".into(),
+                },
+                WordTiming {
+                    start: 2.05,
+                    end: 2.4,
+                    text: "do.".into(),
+                },
+                WordTiming {
+                    start: 2.5,
+                    end: 3.0,
+                    text: "Talk".into(),
+                },
+                WordTiming {
+                    start: 3.0,
+                    end: 3.6,
+                    text: "morning.".into(),
+                },
+            ],
+        };
+        let labeled = apply_speakers_with_segments(
+            "[0:00] Copy legal before 5. Will do. Talk morning.\n",
+            std::slice::from_ref(&seg),
+            &diarization,
+        );
+        assert_eq!(
+            labeled,
+            "[SPEAKER_0 0:00] Copy legal before 5.\n[SPEAKER_1 0:01] Will do. Talk morning.\n"
+        );
+
+        // When SPEAKER_1 starts a new capitalized sentence ("No,"), do NOT steal the trailing word.
+        let seg_cap = TranscriptSegment {
+            start: 0.0,
+            end: 4.0,
+            text: "Done. Wait No, stop now.".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.2,
+                    end: 0.8,
+                    text: "Done.".into(),
+                },
+                WordTiming {
+                    start: 1.2,
+                    end: 1.8,
+                    text: "Wait".into(),
+                },
+                WordTiming {
+                    start: 2.1,
+                    end: 2.5,
+                    text: "No,".into(),
+                },
+                WordTiming {
+                    start: 2.5,
+                    end: 3.0,
+                    text: "stop".into(),
+                },
+                WordTiming {
+                    start: 3.0,
+                    end: 3.5,
+                    text: "now.".into(),
+                },
+            ],
+        };
+        let labeled_cap = apply_speakers_with_segments(
+            "[0:00] Done. Wait No, stop now.\n",
+            std::slice::from_ref(&seg_cap),
+            &diarization,
+        );
+        assert_eq!(
+            labeled_cap,
+            "[SPEAKER_0 0:00] Done. Wait\n[SPEAKER_1 0:02] No, stop now.\n"
         );
     }
 

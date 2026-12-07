@@ -375,6 +375,186 @@ pub unsafe extern "C" fn minutes_sherpa_stream_destroy(handle: *mut std::ffi::c_
     }));
 }
 
+/// Transcribe `samples` and return a null-terminated UTF-8 string.
+///
+/// Returns null on failure. The caller owns the result and must release it
+/// with [`minutes_sherpa_free_string`].
+///
+/// # Safety
+///
+/// `handle` must come from [`minutes_sherpa_create`] and not have been
+/// destroyed. `samples` must point to `len` readable floats.
+#[no_mangle]
+pub unsafe extern "C" fn minutes_sherpa_transcribe(
+    handle: *mut std::ffi::c_void,
+    sample_rate: u32,
+    samples: *const f32,
+    len: usize,
+) -> *mut c_char {
+    if handle.is_null() || (samples.is_null() && len != 0) {
+        return std::ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let recognizer = &mut *(handle as *mut Recognizer);
+        let audio = if len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(samples, len)
+        };
+        let text = recognizer.inner.transcribe(sample_rate, audio);
+        // Interior nulls cannot survive a C string; treat them as corruption
+        // rather than silently truncating a transcript.
+        CString::new(text).ok()
+    }));
+
+    match result {
+        Ok(Some(text)) => text.into_raw(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+fn push_json_escaped(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_f32_array(out: &mut String, values: &[f32]) {
+    use std::fmt::Write;
+    out.push('[');
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if value.is_finite() {
+            let _ = write!(out, "{value:.4}");
+        } else {
+            out.push_str("0.0");
+        }
+    }
+    out.push(']');
+}
+
+fn encode_timed_json(
+    text: &str,
+    tokens: &[String],
+    timestamps: &[f32],
+    durations: &[f32],
+) -> String {
+    let mut out = String::with_capacity(text.len() + tokens.len() * 16 + 64);
+    out.push_str("{\"text\":");
+    push_json_escaped(&mut out, text);
+    out.push_str(",\"tokens\":[");
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(&mut out, token);
+    }
+    out.push_str("],\"timestamps\":");
+    push_json_f32_array(&mut out, timestamps);
+    out.push_str(",\"durations\":");
+    push_json_f32_array(&mut out, durations);
+    out.push('}');
+    out
+}
+
+/// Transcribe `samples` and return a JSON payload containing `text`, `tokens`,
+/// `timestamps`, and `durations`.
+///
+/// Returns null on failure. The caller owns the result and must release it
+/// with [`minutes_sherpa_free_string`].
+///
+/// # Safety
+///
+/// `handle` must come from [`minutes_sherpa_create`] and not have been
+/// destroyed. `samples` must point to `len` readable floats.
+#[no_mangle]
+pub unsafe extern "C" fn minutes_sherpa_transcribe_timed(
+    handle: *mut std::ffi::c_void,
+    sample_rate: u32,
+    samples: *const f32,
+    len: usize,
+) -> *mut c_char {
+    if handle.is_null() || (samples.is_null() && len != 0) {
+        return std::ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let recognizer = &mut *(handle as *mut Recognizer);
+        let audio = if len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(samples, len)
+        };
+        #[cfg(all(target_os = "macos", not(feature = "legacy-static")))]
+        let json = {
+            let timed = recognizer.inner.transcribe_timed(sample_rate, audio);
+            encode_timed_json(
+                &timed.text,
+                &timed.tokens,
+                &timed.timestamps,
+                &timed.durations,
+            )
+        };
+        #[cfg(any(not(target_os = "macos"), feature = "legacy-static"))]
+        let json = {
+            let text = recognizer.inner.transcribe(sample_rate, audio);
+            encode_timed_json(&text, &[], &[], &[])
+        };
+        CString::new(json).ok()
+    }));
+
+    match result {
+        Ok(Some(json)) => json.into_raw(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Release a string returned by [`minutes_sherpa_transcribe`] or
+/// [`minutes_sherpa_transcribe_timed`].
+///
+/// # Safety
+///
+/// `text` must be null, or a pointer returned by
+/// [`minutes_sherpa_transcribe`] that has not already been freed.
+#[no_mangle]
+pub unsafe extern "C" fn minutes_sherpa_free_string(text: *mut c_char) {
+    if text.is_null() {
+        return;
+    }
+    drop(CString::from_raw(text));
+}
+
+/// Release a recognizer from [`minutes_sherpa_create`].
+///
+/// # Safety
+///
+/// `handle` must be null, or a handle from [`minutes_sherpa_create`] that has
+/// not already been destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn minutes_sherpa_destroy(handle: *mut std::ffi::c_void) {
+    if handle.is_null() {
+        return;
+    }
+    // A panic in the model's own teardown must not unwind into the host.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(Box::from_raw(handle as *mut Recognizer));
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,73 +612,18 @@ mod tests {
         write_error(buffer.as_mut_ptr(), 0, "ignored");
         assert_eq!(buffer[0], 7, "nothing may be written when err_len is 0");
     }
-}
 
-/// Transcribe `samples` and return a null-terminated UTF-8 string.
-///
-/// Returns null on failure. The caller owns the result and must release it
-/// with [`minutes_sherpa_free_string`].
-///
-/// # Safety
-///
-/// `handle` must come from [`minutes_sherpa_create`] and not have been
-/// destroyed. `samples` must point to `len` readable floats.
-#[no_mangle]
-pub unsafe extern "C" fn minutes_sherpa_transcribe(
-    handle: *mut std::ffi::c_void,
-    sample_rate: u32,
-    samples: *const f32,
-    len: usize,
-) -> *mut c_char {
-    if handle.is_null() || (samples.is_null() && len != 0) {
-        return std::ptr::null_mut();
+    #[test]
+    fn encode_timed_json_escapes_strings_and_handles_non_finite_floats() {
+        let json = encode_timed_json(
+            "He said \"hi\"\n\\path",
+            &[" He".into(), " \"hi\"".into()],
+            &[0.125, f32::NAN],
+            &[0.25, f32::INFINITY],
+        );
+        assert_eq!(
+            json,
+            r#"{"text":"He said \"hi\"\n\\path","tokens":[" He"," \"hi\""],"timestamps":[0.1250,0.0],"durations":[0.2500,0.0]}"#
+        );
     }
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let recognizer = &mut *(handle as *mut Recognizer);
-        let audio = if len == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(samples, len)
-        };
-        let text = recognizer.inner.transcribe(sample_rate, audio);
-        // Interior nulls cannot survive a C string; treat them as corruption
-        // rather than silently truncating a transcript.
-        CString::new(text).ok()
-    }));
-
-    match result {
-        Ok(Some(text)) => text.into_raw(),
-        _ => std::ptr::null_mut(),
-    }
-}
-
-/// Release a string returned by [`minutes_sherpa_transcribe`].
-///
-/// # Safety
-///
-/// `text` must be null, or a pointer returned by
-/// [`minutes_sherpa_transcribe`] that has not already been freed.
-#[no_mangle]
-pub unsafe extern "C" fn minutes_sherpa_free_string(text: *mut c_char) {
-    if text.is_null() {
-        return;
-    }
-    drop(CString::from_raw(text));
-}
-
-/// Release a recognizer from [`minutes_sherpa_create`].
-///
-/// # Safety
-///
-/// `handle` must be null, or a handle from [`minutes_sherpa_create`] that has
-/// not already been destroyed.
-#[no_mangle]
-pub unsafe extern "C" fn minutes_sherpa_destroy(handle: *mut std::ffi::c_void) {
-    if handle.is_null() {
-        return;
-    }
-    // A panic in the model's own teardown must not unwind into the host.
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        drop(Box::from_raw(handle as *mut Recognizer));
-    }));
 }

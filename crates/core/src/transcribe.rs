@@ -1691,33 +1691,36 @@ impl BatchTranscriptionSession<'_> {
                         .map_err(TranscribeError::TranscriptionFailed)?,
                 );
             }
-            let raw_segs = crate::sherpa_engine::transcribe_segments_with_recognizer(
+            let raw_segs = crate::sherpa_engine::transcribe_timed_segments_with_recognizer(
                 &samples,
                 config,
                 self.sherpa.as_mut().expect("recognizer initialized above"),
             )
             .map_err(TranscribeError::TranscriptionFailed)?;
-            // Build parallel (line, start_secs, end_secs, text) data
+            // Build parallel (line, start_secs, end_secs, text, words) data
             let n_raw = raw_segs.len();
-            let sherpa_seg_data: Vec<(String, f64, f64, String)> = raw_segs
+            let sherpa_seg_data: Vec<SherpaSegData> = raw_segs
                 .iter()
                 .enumerate()
-                .map(|(i, (start_ms, text))| {
-                    let start_secs = *start_ms as f64 / 1000.0;
+                .map(|(i, seg)| {
+                    let start_secs = seg.start_ms as f64 / 1000.0;
                     let end_secs = if i + 1 < n_raw {
-                        raw_segs[i + 1].0 as f64 / 1000.0
+                        raw_segs[i + 1].start_ms as f64 / 1000.0
                     } else {
                         audio_duration_secs
                     };
-                    let secs_int = *start_ms / 1000;
-                    let line = format!("[{}:{:02}] {}", secs_int / 60, secs_int % 60, text);
-                    (line, start_secs, end_secs, text.clone())
+                    let secs_int = seg.start_ms / 1000;
+                    let line = format!("[{}:{:02}] {}", secs_int / 60, secs_int % 60, seg.text);
+                    (
+                        line,
+                        start_secs,
+                        end_secs,
+                        seg.text.clone(),
+                        seg.words.clone(),
+                    )
                 })
                 .collect();
-            let lines: Vec<String> = sherpa_seg_data
-                .iter()
-                .map(|(l, _, _, _)| l.clone())
-                .collect();
+            let lines: Vec<String> = sherpa_seg_data.iter().map(|(l, ..)| l.clone()).collect();
             let raw_segments = lines.len();
 
             // Run the shared whisper-guard cleanup (dedups any window-boundary
@@ -1770,19 +1773,29 @@ impl BatchTranscriptionSession<'_> {
     }
 }
 
+/// One sherpa segment before cleanup: `(line, start_secs, end_secs, text, words)`.
+#[cfg(any(feature = "engine-sherpa", test))]
+type SherpaSegData = (
+    String,
+    f64,
+    f64,
+    String,
+    Vec<crate::word_timing::WordTiming>,
+);
+
 /// Correlate cleanup-surviving lines back to sherpa segment timing data.
 ///
 /// `all_seg_data` is parallel to `all_lines`. The lines of `cleanup_lines`
 /// that cleanup left as they were are a subsequence of `all_lines`, and each
-/// gets a [`TranscriptSegment`] with the real start/end times. Cleanup also
-/// adds annotation lines and changes lines. Such a line matches no raw line.
-/// It gets no segment, and the search for the next line continues from the
-/// same place, so the lines after it keep their timing.
+/// gets a [`TranscriptSegment`] with the real start/end times (and word timings
+/// when available). Cleanup also adds annotation lines and changes lines. Such
+/// a line matches no raw line. It gets no segment, and the search for the next
+/// line continues from the same place, so the lines after it keep their timing.
 #[cfg(any(feature = "engine-sherpa", test))]
 fn correlate_sherpa_segments(
     cleanup_lines: &[String],
     all_lines: &[String],
-    all_seg_data: &[(String, f64, f64, String)],
+    all_seg_data: &[SherpaSegData],
 ) -> Vec<TranscriptSegment> {
     let mut si = 0usize;
     let mut result = Vec::new();
@@ -1790,12 +1803,12 @@ fn correlate_sherpa_segments(
         let Some(found) = all_lines[si..].iter().position(|line| line == cleaned) else {
             continue;
         };
-        let (_, start, end, text) = &all_seg_data[si + found];
+        let (_, start, end, text, words) = &all_seg_data[si + found];
         result.push(TranscriptSegment {
             start: *start,
             end: *end,
             text: text.clone(),
-            words: Vec::new(),
+            words: words.clone(),
         });
         si += found + 1;
     }
@@ -6361,9 +6374,9 @@ mod tests {
     }
 
     /// Raw segment data as the sherpa path builds it from `(start_ms, text)`:
-    /// `(line, start_secs, end_secs, text)`, each segment ending where the
+    /// `(line, start_secs, end_secs, text, words)`, each segment ending where the
     /// next one starts and the last one at the end of the audio.
-    fn sherpa_seg_data(raw: &[(u64, &str)], audio_secs: f64) -> Vec<(String, f64, f64, String)> {
+    fn sherpa_seg_data(raw: &[(u64, &str)], audio_secs: f64) -> Vec<SherpaSegData> {
         raw.iter()
             .enumerate()
             .map(|(i, (start_ms, text))| {
@@ -6376,6 +6389,7 @@ mod tests {
                     *start_ms as f64 / 1000.0,
                     end_secs,
                     text.to_string(),
+                    Vec::new(),
                 )
             })
             .collect()

@@ -64,6 +64,145 @@ pub fn words_from_tokens(tokens: &[RawToken]) -> Vec<(i64, i64, String)> {
         .collect()
 }
 
+/// Group subword tokens with floating-point timestamps (and optional durations,
+/// as emitted by Parakeet TDT via sherpa-onnx) into whitespace-delimited words
+/// on the full audio clock.
+///
+/// Tokens beginning with SentencePiece `▁` (`\u{2581}`) or an ASCII space start
+/// a new word. Special control tokens (`<|...|>` / `<unk>` / `<pad>`) are
+/// ignored. Every returned word is clamped to `[offset_secs, offset_secs +
+/// window_duration_secs]`. Callers should still verify [`words_match_text`]
+/// against the segment's decoded text before trusting the timings.
+pub fn words_from_timed_tokens(
+    tokens: &[String],
+    timestamps: &[f32],
+    durations: &[f32],
+    offset_secs: f64,
+    window_duration_secs: f64,
+) -> Vec<WordTiming> {
+    if tokens.is_empty() || tokens.len() != timestamps.len() {
+        return Vec::new();
+    }
+    let window_end = offset_secs + window_duration_secs.max(0.0);
+    let has_durations = durations.len() == tokens.len();
+
+    // Precompute cleaned token bounds on the full audio clock.
+    let mut cleaned: Vec<(f64, f64, bool, String)> = Vec::with_capacity(tokens.len());
+    for i in 0..tokens.len() {
+        let raw = tokens[i].as_str();
+        if raw.is_empty()
+            || (raw.starts_with("<|") && raw.ends_with("|>"))
+            || matches!(raw, "<unk>" | "<pad>" | "<blk>")
+        {
+            continue;
+        }
+        let ts = timestamps[i];
+        if !ts.is_finite() {
+            return Vec::new();
+        }
+        let start = (offset_secs + ts.max(0.0) as f64).clamp(offset_secs, window_end);
+        let next_start = timestamps
+            .get(i + 1)
+            .copied()
+            .filter(|next| next.is_finite())
+            .map(|next| (offset_secs + next.max(0.0) as f64).clamp(start, window_end));
+        let end = if has_durations && durations[i].is_finite() && durations[i] > 0.0 {
+            let dur_end = (start + durations[i] as f64).clamp(start, window_end);
+            match next_start {
+                Some(ns) if ns > start => dur_end.min(ns.max(start)),
+                _ => dur_end,
+            }
+        } else {
+            next_start.unwrap_or(window_end)
+        };
+
+        let starts_word = raw.starts_with(' ') || raw.starts_with('\u{2581}');
+        let piece = raw.replace('\u{2581}', " ");
+        cleaned.push((start, end.max(start), starts_word, piece));
+    }
+
+    let mut words: Vec<(f64, f64, String)> = Vec::new();
+    let mut pending_word_break = false;
+    for (start, end, starts_word, piece) in cleaned {
+        let piece_trimmed = piece.trim();
+        if piece_trimmed.is_empty() {
+            // Standalone whitespace tokens (e.g. Parakeet's `" "` before digits
+            // or currency symbols) mark a word boundary for the next token.
+            pending_word_break = true;
+            continue;
+        }
+        if starts_word || pending_word_break || words.is_empty() {
+            words.push((start, end, piece_trimmed.to_string()));
+        } else if let Some(last) = words.last_mut() {
+            last.1 = last.1.max(end);
+            last.2.push_str(piece.trim_start());
+        }
+        pending_word_break = false;
+    }
+
+    words
+        .into_iter()
+        .filter_map(|(start, end, text)| {
+            let text = text.trim().to_string();
+            (!text.is_empty()).then_some(WordTiming {
+                start,
+                end: end.max(start),
+                text,
+            })
+        })
+        .collect()
+}
+
+/// Reconcile word timings with `text` when an ASR post-processor collapsed a
+/// space between adjacent tokens (for example sherpa-onnx turning `"at"` +
+/// `"$29"` into `"at$29"` in `result->text`).
+///
+/// Only merges adjacent words whose exact concatenation matches the target
+/// whitespace token in `text`. Never alters any character; returns an empty vec
+/// (fail-closed) if any character diverges.
+pub fn reconcile_words_with_text(words: Vec<WordTiming>, text: &str) -> Vec<WordTiming> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if words_match_text(&words, text) {
+        return words;
+    }
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for target in text.split_whitespace() {
+        if idx >= words.len() {
+            return Vec::new();
+        }
+        if words[idx].text == target {
+            out.push(words[idx].clone());
+            idx += 1;
+            continue;
+        }
+        let start = words[idx].start;
+        let mut end = words[idx].end;
+        let mut combined = words[idx].text.clone();
+        idx += 1;
+        while combined.len() < target.len() && target.starts_with(&combined) && idx < words.len() {
+            end = end.max(words[idx].end);
+            combined.push_str(&words[idx].text);
+            idx += 1;
+        }
+        if combined != target {
+            return Vec::new();
+        }
+        out.push(WordTiming {
+            start,
+            end: end.max(start),
+            text: combined,
+        });
+    }
+    if idx == words.len() && words_match_text(&out, text) {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
 /// Whether `words`, joined by single spaces, are the whitespace tokens of
 /// `text`. Word timings are only trusted for a segment when this holds.
 pub fn words_match_text(words: &[WordTiming], text: &str) -> bool {
@@ -153,5 +292,65 @@ mod tests {
         assert!(!words_match_text(&words, "Hello everyone"));
         assert!(!words_match_text(&words, "Hello everyone, again"));
         assert!(!words_match_text(&words[..1], "Hello everyone,"));
+    }
+
+    #[test]
+    fn words_from_timed_tokens_handles_parakeet_space_tokens_and_offsets() {
+        let tokens: Vec<String> = vec![
+            "▁ask",
+            "▁for",
+            " ",
+            "1",
+            "5",
+            "%",
+            "<|endoftext|>",
+            "▁off",
+            "?",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let timestamps = vec![0.10, 0.30, 0.50, 0.52, 0.60, 0.70, 0.75, 0.80, 1.00];
+        let durations = vec![0.15, 0.18, 0.02, 0.08, 0.08, 0.05, 0.0, 0.18, 0.05];
+
+        let words = words_from_timed_tokens(&tokens, &timestamps, &durations, 10.0, 2.0);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["ask", "for", "15%", "off?"]);
+        assert!((words[0].start - 10.10).abs() < 1e-3);
+        assert!((words[0].end - 10.25).abs() < 1e-3);
+        assert!((words[2].start - 10.52).abs() < 1e-3);
+        assert!((words[2].end - 10.75).abs() < 1e-3);
+        assert!(words_match_text(&words, "ask for 15% off?"));
+    }
+
+    #[test]
+    fn reconcile_words_with_text_merges_collapsed_currency_and_fails_closed() {
+        let words = vec![
+            WordTiming {
+                start: 1.0,
+                end: 1.2,
+                text: "at".into(),
+            },
+            WordTiming {
+                start: 1.2,
+                end: 1.8,
+                text: "$29".into(),
+            },
+            WordTiming {
+                start: 1.9,
+                end: 2.1,
+                text: "now.".into(),
+            },
+        ];
+
+        let reconciled = reconcile_words_with_text(words.clone(), "at$29 now.");
+        assert_eq!(reconciled.len(), 2);
+        assert_eq!(reconciled[0].text, "at$29");
+        assert!((reconciled[0].start - 1.0).abs() < 1e-6);
+        assert!((reconciled[0].end - 1.8).abs() < 1e-6);
+        assert_eq!(reconciled[1].text, "now.");
+
+        // Genuine text divergence must fail closed rather than mutating text.
+        assert!(reconcile_words_with_text(words, "at $30 now.").is_empty());
     }
 }

@@ -3664,6 +3664,7 @@ pub struct TranscriptArtifact {
     /// dual-track `.mov` that recovery deliberately bypassed.
     diarization_audio_path: Option<std::path::PathBuf>,
     source_transcript: Option<crate::source_transcript::SourceTranscript>,
+    transcript_segments: Vec<crate::transcribe::TranscriptSegment>,
 }
 
 impl std::fmt::Debug for TranscriptArtifact {
@@ -3706,6 +3707,7 @@ impl TranscriptArtifact {
             authority: TranscriptAuthority::AmbientPath,
             diarization_audio_path: None,
             source_transcript: None,
+            transcript_segments: Vec::new(),
         }
     }
 }
@@ -5148,6 +5150,7 @@ fn transcribe_to_artifact_with_authority(
     crate::process_trace::stage("transcribe.done");
     drop(prepared_input);
     let (result, spelling_corrections) = apply_vocabulary_spellings(result, vocabulary.as_ref());
+    let transcript_segments = result.segments;
     let transcript = if matches!(content_type, ContentType::Meeting | ContentType::Memo) {
         normalize_transcript_for_self_name_participant(&result.text, &attendees, &config.identity)
     } else {
@@ -5182,6 +5185,7 @@ fn transcribe_to_artifact_with_authority(
     let artifact = artifact.map(|mut artifact| {
         artifact.diarization_audio_path = diarization_audio_path;
         artifact.source_transcript = source_transcript;
+        artifact.transcript_segments = transcript_segments;
         artifact
     });
     match &artifact {
@@ -5487,6 +5491,7 @@ fn write_transcript_artifact_with_authority(
         authority,
         diarization_audio_path: None,
         source_transcript: None,
+        transcript_segments: Vec::new(),
     })
 }
 
@@ -5682,7 +5687,11 @@ where
                 );
                 transcript = match &artifact.source_transcript {
                     Some(sources) => sources.apply_speakers(&transcript, &result),
-                    None => diarize::apply_speakers(&transcript, &result),
+                    None => diarize::apply_speakers_with_segments(
+                        &transcript,
+                        &artifact.transcript_segments,
+                        &result,
+                    ),
                 };
                 log_rendered_label_collapse_diagnostic(diagnostic_audio_path, &result, &transcript);
             }
@@ -6328,6 +6337,7 @@ where
     crate::process_trace::stage("transcribe.done");
     drop(prepared_input);
     let (result, spelling_corrections) = apply_vocabulary_spellings(result, vocabulary.as_ref());
+    let transcript_segments = result.segments;
     let transcribe_ms = step_start.elapsed().as_millis() as u64;
     let transcript = if matches!(content_type, ContentType::Meeting | ContentType::Memo) {
         normalize_transcript_for_self_name_participant(
@@ -6421,7 +6431,11 @@ where
                 speaker_embedding_segments = result.speaker_embedding_segments.clone();
                 let transcript = match &source_transcript {
                     Some(sources) => sources.apply_speakers(&transcript, &result),
-                    None => diarize::apply_speakers(&transcript, &result),
+                    None => diarize::apply_speakers_with_segments(
+                        &transcript,
+                        &transcript_segments,
+                        &result,
+                    ),
                 };
                 log_rendered_label_collapse_diagnostic(diagnostic_audio_path, &result, &transcript);
                 transcript

@@ -7454,6 +7454,7 @@ fn cmd_transcribe(path: &Path, output_json: bool, do_diarize: bool, config: &Con
 }
 
 /// Attribute an ASR interval only when every intersecting observation agrees.
+#[cfg(test)]
 fn transcribe_interval_speaker(
     start: f64,
     end: f64,
@@ -7504,22 +7505,17 @@ fn format_transcribe_result(
         .unwrap_or_else(|| "unknown".to_string());
 
     // Build output segments from the core result (real timestamps, no scraping).
+    // When trustworthy word timings are present on a TranscriptSegment, split
+    // segments cleanly at mid-segment speaker changes (#1413); otherwise fall
+    // back to conservative interval-level abstention.
     let segments: Vec<TranscribeSegmentOutput> = if let Some(dr) = diarization {
-        result
-            .segments
-            .iter()
-            .map(|seg| {
-                // An ASR interval can span overlapping voices or several
-                // sequential turns. Its words cannot safely inherit the first
-                // intersecting raw speaker; both renderers must abstain.
-                let speaker = transcribe_interval_speaker(seg.start, seg.end, &dr.segments)
-                    .map(str::to_owned);
-                TranscribeSegmentOutput {
-                    start: seg.start,
-                    end: seg.end,
-                    text: seg.text.clone(),
-                    speaker,
-                }
+        minutes_core::diarize::attribute_transcript_segments(&result.segments, &dr)
+            .into_iter()
+            .map(|seg| TranscribeSegmentOutput {
+                start: seg.start,
+                end: seg.end,
+                text: seg.text,
+                speaker: seg.speaker,
             })
             .collect()
     } else {
@@ -15045,6 +15041,83 @@ life (qmd://life/)
         .unwrap();
         assert!(called);
         assert_eq!(output, result.text.trim_end());
+    }
+
+    #[test]
+    fn transcribe_diarize_splits_mid_segment_speaker_changes_with_word_timings() {
+        let mut result = transcribe_render_fixture();
+        result.segments = vec![minutes_core::transcribe::TranscriptSegment {
+            start: 0.0,
+            end: 4.0,
+            text: "First speaker here. Second speaker replies.".into(),
+            words: vec![
+                minutes_core::word_timing::WordTiming {
+                    start: 0.1,
+                    end: 0.6,
+                    text: "First".into(),
+                },
+                minutes_core::word_timing::WordTiming {
+                    start: 0.6,
+                    end: 1.2,
+                    text: "speaker".into(),
+                },
+                minutes_core::word_timing::WordTiming {
+                    start: 1.2,
+                    end: 1.8,
+                    text: "here.".into(),
+                },
+                minutes_core::word_timing::WordTiming {
+                    start: 2.2,
+                    end: 2.7,
+                    text: "Second".into(),
+                },
+                minutes_core::word_timing::WordTiming {
+                    start: 2.7,
+                    end: 3.3,
+                    text: "speaker".into(),
+                },
+                minutes_core::word_timing::WordTiming {
+                    start: 3.3,
+                    end: 3.9,
+                    text: "replies.".into(),
+                },
+            ],
+        }];
+        let dr = || {
+            Some(minutes_core::diarize::DiarizationResult {
+                segments: vec![
+                    minutes_core::diarize::SpeakerSegment {
+                        speaker: "SPEAKER_0".into(),
+                        start: 0.0,
+                        end: 2.0,
+                    },
+                    minutes_core::diarize::SpeakerSegment {
+                        speaker: "SPEAKER_1".into(),
+                        start: 2.0,
+                        end: 4.5,
+                    },
+                ],
+                num_speakers: 2,
+                ..Default::default()
+            })
+        };
+
+        let text_out =
+            format_transcribe_result(&result, false, true, &Config::default(), dr).unwrap();
+        assert_eq!(
+            text_out,
+            "[0:00] SPEAKER_0: First speaker here.\n[0:02] SPEAKER_1: Second speaker replies."
+        );
+
+        let json_out =
+            format_transcribe_result(&result, true, true, &Config::default(), dr).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        let segs = parsed["data"]["segments"].as_array().unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0]["speaker"], "SPEAKER_0");
+        assert_eq!(segs[0]["text"], "First speaker here.");
+        assert_eq!(segs[1]["speaker"], "SPEAKER_1");
+        assert_eq!(segs[1]["text"], "Second speaker replies.");
     }
 
     #[cfg(unix)]

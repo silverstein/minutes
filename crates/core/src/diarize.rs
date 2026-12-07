@@ -3077,13 +3077,246 @@ pub fn diarize(audio_path: &Path, config: &Config) -> Option<DiarizationResult> 
 }
 
 /// Apply diarization results to a transcript.
+/// A speaker-attributed transcript segment produced by word- or interval-level
+/// diarization alignment (#1413).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttributedSegment {
+    /// Segment start in seconds.
+    pub start: f64,
+    /// Segment end in seconds.
+    pub end: f64,
+    /// Segment text without timestamp or speaker prefixes.
+    pub text: String,
+    /// Resolved speaker label, `"UNKNOWN"` on explicit abstention, or `None`
+    /// when no diarization turn covered the interval.
+    pub speaker: Option<String>,
+}
+
+fn format_timestamp_secs(secs: f64) -> String {
+    let whole = secs.max(0.0).floor() as u64;
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
+/// Find the speaker observation for a single word span `[start, end]` against
+/// exclusive (overlap-abstaining) diarization segments (#1413).
+///
+/// Returns `Some("UNKNOWN")` when the word primarily overlaps a multi-voice
+/// interval or ties between speakers; returns `None` when no turn covers the
+/// word within gap tolerance.
+fn word_speaker_observation<'a>(
+    start: f64,
+    end: f64,
+    exclusive_segments: &'a [SpeakerSegment],
+    from_stems: bool,
+) -> Option<&'a str> {
+    if !start.is_finite() || !end.is_finite() || start < 0.0 {
+        return None;
+    }
+    let clean_end = end.max(start);
+
+    if clean_end > start {
+        let mut overlaps: std::collections::BTreeMap<&'a str, f64> =
+            std::collections::BTreeMap::new();
+        let idx = exclusive_segments.partition_point(|seg| seg.end <= start);
+        for seg in &exclusive_segments[idx..] {
+            if seg.start >= clean_end {
+                break;
+            }
+            let overlap = (seg.end.min(clean_end) - seg.start.max(start)).max(0.0);
+            if overlap > 0.0 {
+                *overlaps.entry(seg.speaker.as_str()).or_insert(0.0) += overlap;
+            }
+        }
+        if !overlaps.is_empty() {
+            let mut best_label: Option<&'a str> = None;
+            let mut best_dur = 0.0_f64;
+            let mut tied = false;
+            for (label, dur) in overlaps {
+                if dur > best_dur + 1e-9 {
+                    best_dur = dur;
+                    best_label = Some(label);
+                    tied = false;
+                } else if (dur - best_dur).abs() <= 1e-9 {
+                    tied = true;
+                }
+            }
+            if tied {
+                return Some("UNKNOWN");
+            }
+            if let Some(label) = best_label {
+                return Some(label);
+            }
+        }
+    }
+
+    // Zero-duration word or small inter-turn gap: check midpoint with the same
+    // conservative gap tolerance as line-level attribution.
+    let mid = start + (clean_end - start) * 0.5;
+    speaker_observation(mid, exclusive_segments, from_stems)
+}
+
+struct WordRun {
+    start: f64,
+    end: f64,
+    speaker: Option<String>,
+    text: String,
+}
+
+/// Group consecutive words with identical speaker observations into runs.
+/// Returns `None` if `seg.words` is empty or fails the exact-rejoin check so
+/// callers fall back cleanly without ever altering transcript text (#1413).
+fn split_segment_by_word_speakers(
+    seg: &crate::transcribe::TranscriptSegment,
+    expected_text: &str,
+    exclusive_segments: &[SpeakerSegment],
+    from_stems: bool,
+) -> Option<Vec<WordRun>> {
+    if seg.words.is_empty()
+        || !crate::word_timing::words_match_text(&seg.words, expected_text.trim())
+    {
+        return None;
+    }
+
+    let mut runs: Vec<(f64, f64, Option<String>, Vec<&str>)> = Vec::new();
+    for word in &seg.words {
+        let obs = word_speaker_observation(word.start, word.end, exclusive_segments, from_stems)
+            .map(ToString::to_string);
+        if let Some(last) = runs.last_mut() {
+            if last.2 == obs {
+                last.1 = last.1.max(word.end.max(word.start));
+                last.3.push(word.text.as_str());
+                continue;
+            }
+        }
+        runs.push((
+            word.start.max(0.0),
+            word.end.max(word.start.max(0.0)),
+            obs,
+            vec![word.text.as_str()],
+        ));
+    }
+
+    Some(
+        runs.into_iter()
+            .map(|(start, end, speaker, words)| WordRun {
+                start,
+                end,
+                speaker,
+                text: words.join(" "),
+            })
+            .collect(),
+    )
+}
+
+/// Attribute an ASR interval only when every intersecting raw observation agrees.
+fn interval_speaker_conservative(
+    start: f64,
+    end: f64,
+    segments: &[SpeakerSegment],
+) -> Option<&str> {
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || start >= end {
+        return None;
+    }
+    let mut speaker = None;
+    for segment in segments.iter().filter(|segment| {
+        segment.start.is_finite()
+            && segment.end.is_finite()
+            && segment.start >= 0.0
+            && segment.start < segment.end
+            && segment.start < end
+            && segment.end > start
+    }) {
+        match speaker {
+            Some(previous) if previous != segment.speaker.as_str() => return Some("UNKNOWN"),
+            None => speaker = Some(segment.speaker.as_str()),
+            _ => {}
+        }
+    }
+    speaker
+}
+
+/// Attribute [`crate::transcribe::TranscriptSegment`]s for `minutes transcribe --diarize`,
+/// splitting segments at mid-segment speaker changes when trustworthy word
+/// timings are present (#1413).
+pub fn attribute_transcript_segments(
+    segments: &[crate::transcribe::TranscriptSegment],
+    result: &DiarizationResult,
+) -> Vec<AttributedSegment> {
+    let exclusive = exclusive_transcript_segments(&result.segments);
+    let mut out = Vec::with_capacity(segments.len());
+
+    for seg in segments {
+        if let Some(runs) =
+            split_segment_by_word_speakers(seg, &seg.text, &exclusive, result.from_stems)
+        {
+            if runs.len() == 1 {
+                out.push(AttributedSegment {
+                    start: seg.start,
+                    end: seg.end,
+                    text: seg.text.clone(),
+                    speaker: runs[0].speaker.clone(),
+                });
+            } else {
+                for run in runs {
+                    out.push(AttributedSegment {
+                        start: run.start,
+                        end: run.end,
+                        text: run.text,
+                        speaker: run.speaker,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let speaker =
+            interval_speaker_conservative(seg.start, seg.end, &result.segments).map(str::to_owned);
+        out.push(AttributedSegment {
+            start: seg.start,
+            end: seg.end,
+            text: seg.text.clone(),
+            speaker,
+        });
+    }
+
+    out
+}
+
+/// Apply diarization results to a transcript.
 /// Replaces timestamp-only lines with speaker-labeled lines.
 /// Segments are sorted by start time before matching.
 pub fn apply_speakers(transcript: &str, result: &DiarizationResult) -> String {
+    apply_speakers_with_segments(transcript, &[], result)
+}
+
+/// Apply diarization results to a transcript, using per-word timings from
+/// `transcript_segments` to attribute words and split lines at mid-segment
+/// speaker changes whenever the word tokens match the line text exactly (#1413).
+pub fn apply_speakers_with_segments(
+    transcript: &str,
+    transcript_segments: &[crate::transcribe::TranscriptSegment],
+    result: &DiarizationResult,
+) -> String {
     // Preserve overlap in the diarization result. A transcript timestamp alone
     // cannot tell which of two simultaneous voices supplied its words, so use
     // an exclusive view that abstains in those intervals.
     let sorted_segments = exclusive_transcript_segments(&result.segments);
+
+    // Index available word-timed segments by (formatted timestamp, trimmed text)
+    // in document order so each matching segment is consumed at most once.
+    let mut segment_queues: std::collections::HashMap<
+        (String, String),
+        std::collections::VecDeque<usize>,
+    > = std::collections::HashMap::new();
+    for (idx, seg) in transcript_segments.iter().enumerate() {
+        if !seg.words.is_empty() {
+            let key = (
+                format_timestamp_secs(seg.start),
+                seg.text.trim().to_string(),
+            );
+            segment_queues.entry(key).or_default().push_back(idx);
+        }
+    }
 
     enum OutputLine {
         Attributed {
@@ -3107,6 +3340,44 @@ pub fn apply_speakers(transcript: &str, result: &DiarizationResult) -> String {
                 let text = rest[bracket_end + 1..].trim();
 
                 if let Some(secs) = parse_timestamp(ts_str) {
+                    let seg_idx = segment_queues
+                        .get_mut(&(ts_str.to_string(), text.to_string()))
+                        .and_then(|q| q.pop_front());
+                    if let Some(idx) = seg_idx {
+                        if let Some(runs) = split_segment_by_word_speakers(
+                            &transcript_segments[idx],
+                            text,
+                            &sorted_segments,
+                            result.from_stems,
+                        ) {
+                            let single_run = runs.len() == 1;
+                            for run in runs {
+                                let preserve_unknown = run.speaker.as_deref() == Some("UNKNOWN");
+                                let speaker = run.speaker.unwrap_or_else(|| "UNKNOWN".to_string());
+                                if speaker == "UNKNOWN" {
+                                    unknown_count += 1;
+                                } else {
+                                    matched_count += 1;
+                                }
+                                lines.push(OutputLine::Attributed {
+                                    speaker,
+                                    ts_str: if single_run {
+                                        ts_str.to_string()
+                                    } else {
+                                        format_timestamp_secs(run.start)
+                                    },
+                                    text: if single_run {
+                                        text.to_string()
+                                    } else {
+                                        run.text
+                                    },
+                                    preserve_unknown,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+
                     let speaker =
                         find_speaker(secs, &sorted_segments, result.from_stems).to_string();
                     let preserve_unknown = speaker == "UNKNOWN"
@@ -5119,6 +5390,169 @@ mod tests {
 
         let labeled = apply_speakers(transcript, &result);
         assert!(labeled.contains("[SPEAKER_1 0:00]"));
+    }
+
+    #[test]
+    fn word_level_attribution_splits_mid_segment_speaker_changes_in_both_paths() {
+        use crate::transcribe::TranscriptSegment;
+        use crate::word_timing::WordTiming;
+
+        let seg = TranscriptSegment {
+            start: 0.0,
+            end: 4.0,
+            text: "Hold Pro at twenty-nine. Sounds good to me.".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.1,
+                    end: 0.5,
+                    text: "Hold".into(),
+                },
+                WordTiming {
+                    start: 0.5,
+                    end: 0.8,
+                    text: "Pro".into(),
+                },
+                WordTiming {
+                    start: 0.8,
+                    end: 1.0,
+                    text: "at".into(),
+                },
+                WordTiming {
+                    start: 1.0,
+                    end: 1.8,
+                    text: "twenty-nine.".into(),
+                },
+                WordTiming {
+                    start: 2.2,
+                    end: 2.6,
+                    text: "Sounds".into(),
+                },
+                WordTiming {
+                    start: 2.6,
+                    end: 3.0,
+                    text: "good".into(),
+                },
+                WordTiming {
+                    start: 3.0,
+                    end: 3.2,
+                    text: "to".into(),
+                },
+                WordTiming {
+                    start: 3.2,
+                    end: 3.8,
+                    text: "me.".into(),
+                },
+            ],
+        };
+        let result = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_0".into(),
+                    start: 0.0,
+                    end: 2.0,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".into(),
+                    start: 2.0,
+                    end: 4.5,
+                },
+            ],
+            num_speakers: 2,
+            system_dominant_ratio: 0.5,
+            voice_dominant_ratio: 0.5,
+            degraded_capture: None,
+            from_stems: false,
+            source_aware: false,
+            speaker_embeddings: std::collections::HashMap::new(),
+            speaker_embedding_segments: std::collections::HashMap::new(),
+        };
+
+        // Path 1: process pipeline (`apply_speakers_with_segments`)
+        let transcript = "[0:00] Hold Pro at twenty-nine. Sounds good to me.\n";
+        let labeled = apply_speakers_with_segments(transcript, std::slice::from_ref(&seg), &result);
+        assert_eq!(
+            labeled,
+            "[SPEAKER_0 0:00] Hold Pro at twenty-nine.\n[SPEAKER_1 0:02] Sounds good to me.\n"
+        );
+
+        // Path 2: `minutes transcribe --diarize` (`attribute_transcript_segments`)
+        let attributed = attribute_transcript_segments(&[seg], &result);
+        assert_eq!(attributed.len(), 2);
+        assert_eq!(attributed[0].speaker.as_deref(), Some("SPEAKER_0"));
+        assert_eq!(attributed[0].text, "Hold Pro at twenty-nine.");
+        assert_eq!(attributed[1].speaker.as_deref(), Some("SPEAKER_1"));
+        assert_eq!(attributed[1].text, "Sounds good to me.");
+    }
+
+    #[test]
+    fn word_level_attribution_abstains_on_overlap_and_falls_back_on_text_mismatch() {
+        use crate::transcribe::TranscriptSegment;
+        use crate::word_timing::WordTiming;
+
+        let seg = TranscriptSegment {
+            start: 0.0,
+            end: 3.0,
+            text: "First overlap second".into(),
+            words: vec![
+                WordTiming {
+                    start: 0.1,
+                    end: 0.8,
+                    text: "First".into(),
+                },
+                WordTiming {
+                    start: 1.1,
+                    end: 1.9,
+                    text: "overlap".into(),
+                },
+                WordTiming {
+                    start: 2.2,
+                    end: 2.8,
+                    text: "second".into(),
+                },
+            ],
+        };
+        let result = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_0".into(),
+                    start: 0.0,
+                    end: 2.0,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".into(),
+                    start: 1.0,
+                    end: 3.0,
+                },
+            ],
+            num_speakers: 2,
+            system_dominant_ratio: 0.5,
+            voice_dominant_ratio: 0.5,
+            degraded_capture: None,
+            from_stems: false,
+            source_aware: false,
+            speaker_embeddings: std::collections::HashMap::new(),
+            speaker_embedding_segments: std::collections::HashMap::new(),
+        };
+
+        // Words in simultaneous overlap stay UNKNOWN; clean words before/after attribute cleanly.
+        let labeled = apply_speakers_with_segments(
+            "[0:00] First overlap second\n",
+            std::slice::from_ref(&seg),
+            &result,
+        );
+        assert_eq!(
+            labeled,
+            "[SPEAKER_0 0:00] First\n[UNKNOWN 0:01] overlap\n[SPEAKER_1 0:02] second\n"
+        );
+
+        // If spelling correction edited the line so words no longer rejoin identically,
+        // fall back cleanly without ever rewriting the edited transcript text.
+        let edited = apply_speakers_with_segments(
+            "[0:00] First OVERLAPPED second\n",
+            std::slice::from_ref(&seg),
+            &result,
+        );
+        assert_eq!(edited, "[SPEAKER_0 0:00] First OVERLAPPED second\n");
     }
 
     #[test]

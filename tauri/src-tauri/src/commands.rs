@@ -5102,6 +5102,9 @@ fn validate_recording_launch_state(state: &AppState) -> Result<(), String> {
     if state.voice_active.load(Ordering::Relaxed) {
         return Err("Voice is running — close it first".into());
     }
+    if crate::voice_enroll_commands::is_capture_active() {
+        return Err("Voice training in progress — finish or cancel it first".into());
+    }
     // Check both the in-process atomic and the cross-process PID file,
     // mirroring the live transcript path. `cmd_install_update` and the
     // palette dispatcher already treat the dictation PID as authoritative
@@ -23860,6 +23863,9 @@ fn try_acquire_dictation(state: &AppState) -> Result<(), String> {
     if state.voice_active.load(Ordering::Relaxed) {
         return Err("Voice is running — close it before dictating".into());
     }
+    if crate::voice_enroll_commands::is_capture_active() {
+        return Err("Voice training in progress — finish or cancel it before dictating".into());
+    }
     if state.live_transcript_active.load(Ordering::Relaxed) {
         return Err("Live transcript in progress — stop it before dictating".into());
     }
@@ -23882,6 +23888,12 @@ fn try_acquire_live(state: &AppState) -> Result<(), String> {
     crate::dictation_experience::stop_mic_test();
     if state.voice_active.load(Ordering::Relaxed) {
         return Err("Voice is running — close it before starting a live transcript".into());
+    }
+    if crate::voice_enroll_commands::is_capture_active() {
+        return Err(
+            "Voice training in progress — finish or cancel it before starting a live transcript"
+                .into(),
+        );
     }
     if state
         .live_transcript_active

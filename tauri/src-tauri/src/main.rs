@@ -41,6 +41,7 @@ mod semantic_commands;
 mod shortcut_manager;
 mod text_insertion;
 mod tray_schedule;
+mod voice_enroll_commands;
 mod voice_settings;
 
 const MINUTES_WEBSITE_URL: &str = "https://useminutes.app";
@@ -3551,6 +3552,12 @@ fn main() {
             commands::cmd_resummarize_meeting,
             commands::cmd_resummarize_status,
             commands::cmd_list_voices,
+            voice_enroll_commands::cmd_get_voice_enrollment_status,
+            voice_enroll_commands::cmd_download_diarization_models,
+            voice_enroll_commands::cmd_start_voice_capture,
+            voice_enroll_commands::cmd_stop_voice_capture,
+            voice_enroll_commands::cmd_cancel_voice_capture,
+            voice_enroll_commands::cmd_remove_voice_profile,
             commands::cmd_confirm_speaker,
             commands::cmd_remember_vocabulary_person,
             commands::cmd_needs_setup,

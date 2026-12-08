@@ -17,6 +17,7 @@
   <script src="scripts/i18n.js"></script>
   <link rel="stylesheet" href="styles/ui-zoom-tokens.css">
   <link rel="stylesheet" href="styles/dictation-experience.css">
+  <link rel="stylesheet" href="styles/voice-enrollment.css">
   <style>
     @font-face {
       font-family: 'Instrument Serif';
@@ -7347,6 +7348,28 @@
     </div>
   </div>
 
+  <!-- Voice Training Studio -->
+  <div class="voice-studio-overlay" id="voice-studio-overlay">
+    <div class="voice-studio-card" role="dialog" aria-modal="true" aria-labelledby="voice-studio-title" aria-describedby="voice-studio-sub">
+      <div class="voice-studio-header">
+        <div>
+          <h2 class="voice-studio-title" id="voice-studio-title">Train your voice</h2>
+          <p class="voice-studio-sub" id="voice-studio-sub">100% local on this device · raw audio is deleted immediately after extracting your voiceprint.</p>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-voice-studio-close" type="button">Close</button>
+      </div>
+      <div class="voice-studio-mode-bar" id="voice-studio-mode-bar" role="tablist" aria-label="Voice studio mode" hidden>
+        <button class="voice-studio-mode-btn is-active" id="voice-studio-tab-enroll" type="button" role="tab" aria-selected="true">Add sample</button>
+        <button class="voice-studio-mode-btn" id="voice-studio-tab-test" type="button" role="tab" aria-selected="false">Test my voice</button>
+      </div>
+      <div class="voice-studio-stage" id="voice-studio-stage"></div>
+      <div class="voice-studio-footer">
+        <div class="voice-studio-footer-meta" id="voice-studio-footer-meta"></div>
+        <div class="voice-studio-footer-actions" id="voice-studio-footer-actions"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Live Meeting Doc ("Living War Room") -->
   <div class="readiness-overlay" id="live-doc-overlay">
     <div class="readiness-card" role="dialog" aria-modal="true" aria-labelledby="live-doc-title">
@@ -7655,6 +7678,7 @@
             <input type="text" id="settings-identity-aliases" class="settings-field" placeholder="e.g. Mathieu, Matt, Matthew" spellcheck="false">
           </div>
         </div>
+        <div class="voice-id-card" id="settings-voice-enroll-card" aria-live="polite"></div>
       </div>
 
       <!-- General -->
@@ -8089,6 +8113,7 @@
           <div class="about-controls-copy">Speaker diarization (identify who said what)</div>
           <button class="btn btn-secondary btn-sm toggle-btn" id="settings-diarization">Off</button>
         </div>
+        <div class="about-controls" id="settings-transcription-voice-row"></div>
       </div>
 
       </div><!-- /panel-transcription -->
@@ -14365,6 +14390,10 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
               </div>
             </div>
           </div>
+          <div class="onboarding-voice-row">
+            <span class="onboarding-voice-copy">Optional: train your voice in 15 seconds so Minutes labels you by name on calls.</span>
+            <button class="btn btn-secondary btn-sm" id="btn-onboarding-train-voice" type="button">Train my voice</button>
+          </div>
         </div>`;
       meetingsScroll.appendChild(empty);
       setupOnboarding(empty);
@@ -15745,6 +15774,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       setSettingsToggle('settings-diarization', next);
       try {
         await invoke('cmd_set_setting', { section: 'diarization', key: 'engine', value: nextEngine });
+        if (window.minutesVoiceStudio) window.minutesVoiceStudio.refresh();
       } catch (e) {
         setSettingsToggle('settings-diarization', currentlyOn);
         console.error('diarization toggle:', e);
@@ -21692,6 +21722,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
   <script src="scripts/dictation-readiness.js"></script>
   <script src="scripts/dictation-history.js"></script>
   <script src="scripts/live-meeting-doc.js"></script>
+  <script src="scripts/voice-enrollment.js"></script>
 </body>
 
 </html>

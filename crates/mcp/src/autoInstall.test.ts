@@ -1,7 +1,14 @@
+import { readFileSync } from "fs";
 import { mkdtemp, readFile, stat, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { basename, join } from "path";
-import { createHash } from "crypto";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  sign as signEd25519,
+  type KeyObject,
+} from "crypto";
 import { gzipSync } from "zlib";
 import { describe, expect, it } from "vitest";
 
@@ -15,9 +22,62 @@ import {
   MACOS_BARE_BINARY,
   MACOS_SHERPA_ARCHIVE,
   MACOS_LEGACY_SHERPA_ARCHIVE,
+  parseMinisignPublicKey,
   parseSha256Sums,
   ReleaseAssetUnavailableError,
+  UPDATER_PUBLIC_KEY_BASE64,
+  verifyMinisignSignedContent,
 } from "./autoInstall.js";
+
+
+type TestMinisignKey = {
+  updaterKey: ReturnType<typeof parseMinisignPublicKey>;
+  privateKey: KeyObject;
+  keyId: Buffer;
+};
+
+function makeTestMinisignKey(): TestMinisignKey {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const jwk = publicKey.export({ format: "jwk" }) as { x?: string };
+  if (!jwk.x) throw new Error("test key did not export a public key");
+  const keyId = randomBytes(8);
+  const payload = Buffer.concat([
+    Buffer.from("Ed", "ascii"),
+    keyId,
+    Buffer.from(jwk.x, "base64url"),
+  ]);
+  const text =
+    "untrusted comment: minisign public key: TEST\n" +
+    `${payload.toString("base64")}\n`;
+  return {
+    updaterKey: parseMinisignPublicKey(Buffer.from(text, "utf8").toString("base64")),
+    privateKey,
+    keyId,
+  };
+}
+
+function signSha256Sums(
+  content: string | Buffer,
+  key: TestMinisignKey,
+  fileName = "SHA256SUMS.txt"
+): string {
+  const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+  const digest = createHash("blake2b-512").update(bytes).digest();
+  const contentSignature = signEd25519(null, digest, key.privateKey);
+  const signed = Buffer.concat([Buffer.from("ED", "ascii"), key.keyId, contentSignature]);
+  const trustedComment = `timestamp:123\tfile:${fileName}`;
+  const globalSignature = signEd25519(
+    null,
+    Buffer.concat([contentSignature, Buffer.from(trustedComment, "utf8")]),
+    key.privateKey
+  );
+  const text =
+    "untrusted comment: signature from tauri secret key\n" +
+    `${signed.toString("base64")}\n` +
+    `trusted comment: ${trustedComment}\n` +
+    `${globalSignature.toString("base64")}\n`;
+  return Buffer.from(text, "utf8").toString("base64");
+}
 
 function sha256(input: string): string {
   return createHash("sha256").update(input).digest("hex");
@@ -78,12 +138,87 @@ ${windows}  minutes-windows-x64.exe
   });
 });
 
+describe("minisign verification", () => {
+  it("verifies a real Tauri signer output", () => {
+    const publicKey = parseMinisignPublicKey(
+      "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwNTAzNDBCODA0Q0E1REIKUldUYnBVeUFDelJRNE44cUxvZ3EzWThPMzJ2OVJkVVVBaFlxUVExVUNnTjY2OUkvS2RIOHZwTXgK"
+    );
+    const signature =
+      "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUYnBVeUFDelJRNEdZcDB2NDNsT3JFTEFaRngvWFlKVnVKK1pEa2pCdFFqdllMSGFMNjZZcTZnOWZyNk9zUkZFUkZiZ0FGTkF5Y3U2NHlsZnQwRWRCVmFCbkdIZjZiTFE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzIyODQ3CWZpbGU6YXJ0aWZhY3QuYmluCmdxY0xLVkpEZWhaajh6TXkyckRUa05LUFFlRStLRkdBQTJwSjJZcG1CeTgvRlY1NzhLUGQrRUR4WDZQWlh4S1FNR29veXhjbGc5Yk1TaG9xai9ZR0RRPT0K";
+
+    expect(() =>
+      verifyMinisignSignedContent({
+        content: Buffer.from("test-content", "utf8"),
+        signature,
+        publicKey,
+        expectedFileName: "artifact.bin",
+      })
+    ).not.toThrow();
+  });
+
+  it("parses the embedded updater public key", () => {
+    expect(parseMinisignPublicKey).toBeTypeOf("function");
+    const key = parseMinisignPublicKey(UPDATER_PUBLIC_KEY_BASE64);
+    expect(key.keyId).toHaveLength(8);
+    expect(key.publicKey).toHaveLength(32);
+  });
+
+  it("matches the Tauri updater public key", () => {
+    const tauriConfig = JSON.parse(
+      readFileSync(new URL("../../../tauri/src-tauri/tauri.conf.json", import.meta.url), "utf8")
+    ) as { plugins?: { updater?: { pubkey?: string } } };
+
+    expect(tauriConfig.plugins?.updater?.pubkey).toBe(UPDATER_PUBLIC_KEY_BASE64);
+  });
+
+  it("accepts a valid signed checksum file and rejects tampering", () => {
+    const key = makeTestMinisignKey();
+    const content = `${"a".repeat(64)}  minutes-linux-x64\n`;
+    const signature = signSha256Sums(content, key);
+
+    expect(() =>
+      verifyMinisignSignedContent({
+        content: Buffer.from(content, "utf8"),
+        signature,
+        publicKey: key.updaterKey,
+        expectedFileName: "SHA256SUMS.txt",
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      verifyMinisignSignedContent({
+        content: Buffer.from(`${"b".repeat(64)}  minutes-linux-x64\n`, "utf8"),
+        signature,
+        publicKey: key.updaterKey,
+        expectedFileName: "SHA256SUMS.txt",
+      })
+    ).toThrow("content mismatch");
+  });
+
+  it("rejects a signature whose trusted file name is not SHA256SUMS.txt", () => {
+    const key = makeTestMinisignKey();
+    const content = "checksums";
+    const signature = signSha256Sums(content, key, "other.txt");
+
+    expect(() =>
+      verifyMinisignSignedContent({
+        content: Buffer.from(content, "utf8"),
+        signature,
+        publicKey: key.updaterKey,
+        expectedFileName: "SHA256SUMS.txt",
+      })
+    ).toThrow();
+  });
+});
+
 describe("downloadReleaseBinaryWithChecksum", () => {
-  it("downloads the sums first, verifies the binary, and installs it", async () => {
+  it("downloads signed sums first, verifies the binary, and installs it", async () => {
     const dir = await mkdtemp(join(tmpdir(), "minutes-mcp-install-"));
     const targetPath = join(dir, "minutes");
     const payload = "verified cli";
     const checksum = sha256(payload);
+    const sums = `${checksum}  minutes-linux-x64\n`;
+    const key = makeTestMinisignKey();
     const calls: string[] = [];
 
     const execFileAsync = async (_file: string, args: readonly string[]) => {
@@ -91,7 +226,9 @@ describe("downloadReleaseBinaryWithChecksum", () => {
       const url = args[3] as string;
       calls.push(url);
       if (url.endsWith("/SHA256SUMS.txt")) {
-        await writeFile(outputPath, `${checksum}  minutes-linux-x64\n`);
+        await writeFile(outputPath, sums);
+      } else if (url.endsWith("/SHA256SUMS.txt.sig")) {
+        await writeFile(outputPath, signSha256Sums(sums, key));
       } else if (url.endsWith("/minutes-linux-x64")) {
         await writeFile(outputPath, payload);
       }
@@ -102,10 +239,12 @@ describe("downloadReleaseBinaryWithChecksum", () => {
       targetPath,
       execFileAsync,
       baseUrl: "https://example.test/download",
+      updaterKey: key.updaterKey,
     });
 
     expect(calls).toEqual([
       "https://example.test/download/SHA256SUMS.txt",
+      "https://example.test/download/SHA256SUMS.txt.sig",
       "https://example.test/download/minutes-linux-x64",
     ]);
     await expect(readFile(targetPath, "utf8")).resolves.toBe(payload);
@@ -114,12 +253,16 @@ describe("downloadReleaseBinaryWithChecksum", () => {
   it("aborts and leaves no target binary when checksum verification fails", async () => {
     const dir = await mkdtemp(join(tmpdir(), "minutes-mcp-install-"));
     const targetPath = join(dir, "minutes");
+    const sums = `${"0".repeat(64)}  minutes-linux-x64\n`;
+    const key = makeTestMinisignKey();
 
     const execFileAsync = async (_file: string, args: readonly string[]) => {
       const outputPath = args[2] as string;
       const url = args[3] as string;
       if (url.endsWith("/SHA256SUMS.txt")) {
-        await writeFile(outputPath, `${"0".repeat(64)}  minutes-linux-x64\n`);
+        await writeFile(outputPath, sums);
+      } else if (url.endsWith("/SHA256SUMS.txt.sig")) {
+        await writeFile(outputPath, signSha256Sums(sums, key));
       } else if (url.endsWith("/minutes-linux-x64")) {
         await writeFile(outputPath, "bad payload");
       }
@@ -131,8 +274,42 @@ describe("downloadReleaseBinaryWithChecksum", () => {
         targetPath,
         execFileAsync,
         baseUrl: "https://example.test/download",
+        updaterKey: key.updaterKey,
       })
     ).rejects.toThrow("checksum mismatch");
+    await expect(stat(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses unsigned or invalidly signed sums before downloading the binary", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "minutes-mcp-install-"));
+    const targetPath = join(dir, "minutes");
+    const payload = "verified cli";
+    const sums = `${sha256(payload)}  minutes-linux-x64\n`;
+    const key = makeTestMinisignKey();
+    const wrongKey = makeTestMinisignKey();
+    const calls: string[] = [];
+
+    const execFileAsync = async (_file: string, args: readonly string[]) => {
+      const outputPath = args[2] as string;
+      const url = args[3] as string;
+      calls.push(url);
+      if (url.endsWith("/SHA256SUMS.txt")) {
+        await writeFile(outputPath, sums);
+      } else if (url.endsWith("/SHA256SUMS.txt.sig")) {
+        await writeFile(outputPath, signSha256Sums(sums, wrongKey));
+      }
+    };
+
+    await expect(
+      downloadReleaseBinaryWithChecksum({
+        binaryName: "minutes-linux-x64",
+        targetPath,
+        execFileAsync,
+        baseUrl: "https://example.test/download",
+        updaterKey: key.updaterKey,
+      })
+    ).rejects.toThrow("key id mismatch");
+    expect(calls).not.toContain("https://example.test/download/minutes-linux-x64");
     await expect(stat(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });

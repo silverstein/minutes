@@ -4058,7 +4058,22 @@ fn disable_unconfigured_qmd_with_at<R: QmdRunner>(
     mirror_path: &Path,
     lock_directory: &Path,
 ) -> Result<(), String> {
-    disable_qmd_persistence_with_at(config, runner, mirror_path, lock_directory, None)
+    let outcome =
+        disable_qmd_persistence_reporting_at(config, runner, mirror_path, lock_directory, None);
+    match outcome.result {
+        Ok(()) => Ok(()),
+        Err(_)
+            if outcome.plaintext_ok
+                && outcome.registry_never_answered
+                && !outcome.registration_evidence =>
+        {
+            // Match #788's agent-readiness rule: if `qmd` is not installed (never
+            // answered), no Minutes-owned QMD marker/mirror/config exists, and the
+            // plaintext check was clean, there is nothing to revoke (#1487).
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -5021,6 +5036,8 @@ fn purge_qmd_policy_plaintext_at_with_hooks_and_claims(
 /// Outcome of a retraction attempt, keeping the reason it failed.
 struct QmdRetractionOutcome {
     result: Result<(), String>,
+    /// Whether plaintext mirror cleanup completed cleanly.
+    plaintext_ok: bool,
     /// No `qmd` command ever came back successful, so the registry told us
     /// nothing at all: either it is not installed, or it is installed and will
     /// not answer. Nothing was inspectable, as opposed to inspected and found
@@ -5044,6 +5061,7 @@ fn disable_qmd_persistence_reporting_at<R: QmdRunner>(
     let Ok(_lock) = lock else {
         return QmdRetractionOutcome {
             result: Err("QMD policy lock failed".to_string()),
+            plaintext_ok: false,
             registry_never_answered: false,
             registration_evidence: true,
         };
@@ -5053,7 +5071,7 @@ fn disable_qmd_persistence_reporting_at<R: QmdRunner>(
     // outside the lock would be reading it against a machine another retraction
     // may be halfway through changing.
     let registration_evidence = qmd_registration_evidence_at(config, mirror_path, lock_directory);
-    let result = disable_qmd_persistence_locked(
+    let (result, plaintext_ok) = disable_qmd_persistence_locked_detailed(
         config,
         &operation,
         mirror_path,
@@ -5063,6 +5081,7 @@ fn disable_qmd_persistence_reporting_at<R: QmdRunner>(
     let registry_never_answered = operation.registry_never_answered();
     QmdRetractionOutcome {
         result,
+        plaintext_ok,
         registry_never_answered,
         registration_evidence,
     }
@@ -5098,6 +5117,23 @@ fn disable_qmd_persistence_locked<R: QmdRunner>(
     lock_directory: &Path,
     configured_target: Option<&str>,
 ) -> Result<(), String> {
+    disable_qmd_persistence_locked_detailed(
+        config,
+        runner,
+        mirror_path,
+        lock_directory,
+        configured_target,
+    )
+    .0
+}
+
+fn disable_qmd_persistence_locked_detailed<R: QmdRunner>(
+    config: &Config,
+    runner: &QmdOperationRunner<'_, R>,
+    mirror_path: &Path,
+    lock_directory: &Path,
+    configured_target: Option<&str>,
+) -> (Result<(), String>, bool) {
     let registry_result = (|| {
         let persisted_target = load_qmd_owned_target(lock_directory)?;
         let audit_target = configured_target
@@ -5127,12 +5163,14 @@ fn disable_qmd_persistence_locked<R: QmdRunner>(
         clear_qmd_owned_target(lock_directory)
     })();
     let plaintext_result = purge_qmd_policy_plaintext_at_until(mirror_path, runner.deadline);
+    let plaintext_ok = plaintext_result.is_ok();
 
-    match (registry_result, plaintext_result) {
+    let combined = match (registry_result, plaintext_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
-    }
+    };
+    (combined, plaintext_ok)
 }
 
 fn disable_unconfigured_qmd(config: &Config) -> Result<(), String> {
@@ -10589,6 +10627,12 @@ where
                     "pre-read knowledge derivative revalidation failed"
                 );
             }
+            if let Err(ref error) = qmd {
+                tracing::warn!(
+                    reason = %policy_reason(error),
+                    "pre-read QMD derivative revalidation failed"
+                );
+            }
             let message = if qmd.is_err() {
                 "persistent derivatives could not be safely revalidated or confirmed disabled before read"
             } else {
@@ -13141,6 +13185,47 @@ mod tests {
 
         assert!(error.contains("PermissionDenied"));
         assert!(!mirror.exists());
+    }
+
+    #[test]
+    fn knowledge_status_succeeds_when_qmd_not_installed_and_no_registration_evidence_exists() {
+        let (_meetings, state, _mirror_parent, mut config, mirror) = qmd_fixture();
+        config.knowledge.enabled = false;
+        config.search.qmd_collection = None;
+        let runner = FakeQmdRunner::default();
+        runner.state.lock().unwrap().list_io_error = Some(std::io::ErrorKind::NotFound);
+
+        let snapshot = knowledge_status_snapshot_with_actions(
+            &config,
+            || Ok(()),
+            || disable_unconfigured_qmd_with_at(&config, &runner, &mirror, state.path()),
+        )
+        .expect("absent qmd with no registration evidence must not fail knowledge-status (#1487)");
+        assert!(!snapshot.enabled);
+    }
+
+    #[test]
+    fn knowledge_status_still_fails_closed_when_qmd_absent_with_registration_evidence() {
+        let (_meetings, state, _mirror_parent, mut config, mirror) = qmd_fixture();
+        config.knowledge.enabled = false;
+        config.search.qmd_collection = None;
+        fs::write(
+            state.path().join(QMD_OWNED_TARGET),
+            "{\"schema\":1,\"target\":\"minutes\"}",
+        )
+        .unwrap();
+        let runner = FakeQmdRunner::default();
+        runner.state.lock().unwrap().list_io_error = Some(std::io::ErrorKind::NotFound);
+
+        let result = knowledge_status_snapshot_with_actions(
+            &config,
+            || Ok(()),
+            || disable_unconfigured_qmd_with_at(&config, &runner, &mirror, state.path()),
+        );
+        assert!(
+            result.is_err(),
+            "prior QMD registration evidence must still fail closed when qmd cannot be inspected"
+        );
     }
 
     #[test]

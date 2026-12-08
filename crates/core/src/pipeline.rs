@@ -6123,7 +6123,11 @@ where
     }
 
     if !diarization_embeddings.is_empty() {
-        crate::voice::save_meeting_embeddings(&result.path, &diarization_embeddings);
+        crate::voice::save_meeting_embeddings_for_model(
+            &result.path,
+            crate::voice::model_version(config),
+            &diarization_embeddings,
+        );
     }
 
     // Emit structured insight events for agent subscription
@@ -6957,7 +6961,11 @@ where
     }
     // Save per-speaker embeddings as sidecar (for Level 3 confirmed learning)
     if !diarization_embeddings.is_empty() {
-        crate::voice::save_meeting_embeddings(&result.path, &diarization_embeddings);
+        crate::voice::save_meeting_embeddings_for_model(
+            &result.path,
+            crate::voice::model_version(config),
+            &diarization_embeddings,
+        );
     }
 
     if let Err(error) = crate::daily_notes::append_backlink(

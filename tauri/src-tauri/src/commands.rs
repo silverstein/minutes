@@ -1621,6 +1621,9 @@ pub struct MeetingDetail {
     pub adjacent_artifacts: Vec<RecentArtifactView>,
     pub sections: Vec<MeetingSection>,
     pub speaker_map: Vec<SpeakerAttributionView>,
+    /// Speaker labels that have a valid, model-compatible embedding in the
+    /// meeting's `.embeddings` sidecar and can be learned on confirmation.
+    pub learnable_speakers: Vec<String>,
     /// Capture policy from frontmatter ("none" for sensitive no-capture
     /// meetings); absent for normal captured meetings.
     pub capture: Option<String>,
@@ -10101,6 +10104,11 @@ fn meeting_detail(path: String, include_related: bool) -> Result<MeetingDetail, 
         },
         sections: parse_sections(body),
         speaker_map,
+        learnable_speakers: if capture_is_none {
+            Vec::new()
+        } else {
+            minutes_core::voice::learnable_speakers_for_meeting(&meeting_path, &config)
+        },
         capture: frontmatter.capture.map(|c| {
             match c {
                 minutes_core::markdown::CapturePolicy::None => "none",
@@ -10399,6 +10407,7 @@ pub async fn cmd_confirm_speaker(
     meeting_path: String,
     speaker_label: String,
     name: String,
+    learn_voice: Option<bool>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(&meeting_path);
     if !path.exists() {
@@ -10437,6 +10446,38 @@ pub async fn cmd_confirm_speaker(
         Some("desktop confirm"),
     )
     .map_err(|e| format!("Could not write speaker overlay: {}", e))?;
+
+    if learn_voice.unwrap_or(false) {
+        let config = Config::load();
+        match minutes_core::voice::open_db().and_then(|conn| {
+            minutes_core::voice::enroll_confirmed_speaker_from_meeting(
+                &conn,
+                &config,
+                &path,
+                &speaker_label,
+                &name,
+            )
+        }) {
+            Ok(enrolled) => {
+                let sample_word = if enrolled.sample_count == 1 {
+                    "sample"
+                } else {
+                    "samples"
+                };
+                return Ok(format!(
+                    "Confirmed: {} = {} · Voice remembered ({} {})",
+                    speaker_label, enrolled.name, enrolled.sample_count, sample_word
+                ));
+            }
+            Err(err) => {
+                eprintln!("[confirm_speaker] voice learning skipped: {err}");
+                return Ok(format!(
+                    "Confirmed: {} = {} (voiceprint not saved: {})",
+                    speaker_label, name, err
+                ));
+            }
+        }
+    }
 
     Ok(format!("Confirmed: {} = {}", speaker_label, name))
 }
@@ -14284,6 +14325,7 @@ pub fn cmd_get_settings() -> serde_json::Value {
         },
         "diarization": {
             "engine": config.diarization.engine,
+            "model": config.diarization.model,
         },
         "summarization": {
             "engine": config.summarization.engine,
@@ -14725,6 +14767,16 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
 
         // Diarization
         ("diarization", "engine") => config.diarization.engine = value.clone(),
+        ("diarization", "model") => {
+            if minutes_core::diarize::diarization_model_info(&value).is_none() {
+                return Err(format!(
+                    "unknown diarization model '{}'. Valid: {}",
+                    value,
+                    minutes_core::diarize::DIARIZATION_MODEL_NAMES.join(", ")
+                ));
+            }
+            config.diarization.model = value.clone();
+        }
         ("voice", "enabled") => config.voice.enabled = value == "true",
 
         // Summarization

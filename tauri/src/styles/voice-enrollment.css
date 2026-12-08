@@ -256,6 +256,47 @@
   font-variant-numeric: tabular-nums;
 }
 
+.input-modal-checkbox-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--surface-fill);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.input-modal-checkbox-wrap[hidden] {
+  display: none;
+}
+
+.input-modal-checkbox-wrap input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.input-modal-checkbox-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.input-modal-checkbox-label {
+  font-size: var(--text-meta, 12px);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.input-modal-checkbox-hint {
+  font-size: var(--text-2xs, 11px);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
 /* ── Voice Training Studio Modal ── */
 
 .voice-studio-overlay {

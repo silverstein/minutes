@@ -29,6 +29,8 @@ for (const id of [
   'btn-voice-studio-close',
   'settings-voice-enroll-card',
   'settings-transcription-voice-row',
+  'settings-diarization-model',
+  'input-modal-checkbox',
   'btn-onboarding-train-voice',
 ]) {
   assert.ok(html.includes(`id="${id}"`), `index.html must include #${id}`);

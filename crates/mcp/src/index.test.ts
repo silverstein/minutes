@@ -7018,7 +7018,7 @@ describe("stale Claude Desktop extension detection (#1220)", () => {
   it("names the stale version, the running version, and the fix", () => {
     const text = staleExtensionGuidance("0.25.1");
     expect(text).toContain("v0.25.1");
-    expect(text).toMatch(/v0\.3\d+\.\d+/);
+    expect(text).toMatch(/alongside this server \(v\d+\.\d+\.\d+\)/);
     expect(text).toContain("Settings → Extensions");
     expect(text).toMatch(/remove or update/i);
   });

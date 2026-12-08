@@ -76,12 +76,92 @@ pub fn streaming_whisper_params<'a, 'b>() -> whisper_rs::FullParams<'a, 'b> {
 }
 
 /// Get number of CPU threads to use for whisper.
-/// Caps at 8 — diminishing returns beyond that.
+///
+/// Prefers physical CPU cores over logical hyperthreads — on SMT machines
+/// running two whisper threads per physical core creates cache/ALU contention
+/// (~26% slower on 4C/8T laptops, issue #1485). Bounded by
+/// `available_parallelism()` (so cgroups/taskset limits are always respected)
+/// and capped at 8 (diminishing returns beyond that).
 pub fn num_cpus() -> i32 {
-    std::thread::available_parallelism()
-        .map(|p| p.get() as i32)
-        .unwrap_or(4)
-        .min(8)
+    static CACHED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(compute_default_whisper_threads)
+}
+
+/// Resolve whisper thread count, honoring an explicit positive user override
+/// (clamped to `1..=32`) or falling back to physical-core auto-detection.
+pub fn resolve_num_cpus(override_threads: Option<u32>) -> i32 {
+    if let Some(n) = override_threads.filter(|&n| n > 0) {
+        return n.min(32) as i32;
+    }
+    num_cpus()
+}
+
+fn compute_default_whisper_threads() -> i32 {
+    let logical = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4);
+    let physical = physical_cpu_count().unwrap_or(logical);
+    physical.min(logical).clamp(1, 8) as i32
+}
+
+#[cfg(target_os = "linux")]
+fn physical_cpu_count() -> Option<usize> {
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut sibling_lists = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(suffix) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path().join("topology/thread_siblings_list");
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            sibling_lists.push(content);
+        }
+    }
+    let refs: Vec<&str> = sibling_lists.iter().map(String::as_str).collect();
+    parse_linux_physical_core_count(&refs)
+}
+
+#[cfg(target_os = "macos")]
+fn physical_cpu_count() -> Option<usize> {
+    let output = std::process::Command::new("sysctl")
+        .args(["-n", "hw.physicalcpu"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn physical_cpu_count() -> Option<usize> {
+    None
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_physical_core_count(sibling_lists: &[&str]) -> Option<usize> {
+    let mut unique_cores = std::collections::HashSet::new();
+    for raw in sibling_lists {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            unique_cores.insert(trimmed.to_string());
+        }
+    }
+    if unique_cores.is_empty() {
+        None
+    } else {
+        Some(unique_cores.len())
+    }
 }
 
 /// Install an abort callback on `params` that polls `callback` from whisper's
@@ -171,5 +251,33 @@ mod tests {
         let mut params = streaming_whisper_params();
         set_abort_callback(&mut params, &callback);
         drop(params);
+    }
+
+    #[test]
+    fn num_cpus_is_within_reasonable_bounds() {
+        let n = num_cpus();
+        assert!((1..=8).contains(&n));
+    }
+
+    #[test]
+    fn resolve_num_cpus_honors_explicit_override_and_clamps() {
+        assert_eq!(resolve_num_cpus(Some(6)), 6);
+        assert_eq!(resolve_num_cpus(Some(64)), 32);
+        assert_eq!(resolve_num_cpus(Some(0)), num_cpus());
+        assert_eq!(resolve_num_cpus(None), num_cpus());
+    }
+
+    #[test]
+    fn parse_linux_physical_core_count_dedups_smt_siblings() {
+        let smt = ["0,4\n", "1,5\n", "2,6", "3,7", "0,4", "1,5", "2,6", "3,7"];
+        assert_eq!(parse_linux_physical_core_count(&smt), Some(4));
+
+        let ranges = ["0-1", "0-1", "2-3", "2-3"];
+        assert_eq!(parse_linux_physical_core_count(&ranges), Some(2));
+
+        let non_smt = ["0", "1", "2", "3"];
+        assert_eq!(parse_linux_physical_core_count(&non_smt), Some(4));
+
+        assert_eq!(parse_linux_physical_core_count(&[]), None);
     }
 }

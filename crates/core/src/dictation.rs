@@ -2047,7 +2047,9 @@ fn process_utterance(
     let mut state = ctx.create_state().ok()?;
 
     let mut params = crate::transcribe::default_whisper_params(None);
-    params.set_n_threads(num_cpus());
+    params.set_n_threads(whisper_guard::params::resolve_num_cpus(
+        config.transcription.whisper_threads,
+    ));
     params.set_language(config.transcription.language.as_deref());
 
     if let Err(e) = state.full(params, samples) {
@@ -2411,10 +2413,6 @@ fn first_words(text: &str, n: usize) -> String {
     } else {
         title
     }
-}
-
-fn num_cpus() -> i32 {
-    whisper_guard::params::num_cpus()
 }
 
 #[cfg(test)]

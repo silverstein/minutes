@@ -2367,7 +2367,9 @@ fn transcribe_with_whisper(
         .as_ref()
         .map_or(samples, |gate| gate.samples.as_slice());
     let mut params = default_whisper_params(None);
-    params.set_n_threads(num_cpus());
+    params.set_n_threads(whisper_guard::params::resolve_num_cpus(
+        config.transcription.whisper_threads,
+    ));
     params.set_language(config.transcription.language.as_deref());
     params.set_token_timestamps(true);
     let initial_prompt = hints.whisper_initial_prompt();
@@ -3555,10 +3557,6 @@ pub(crate) fn resolve_silero_onnx_path(config: &Config) -> Option<PathBuf> {
 
 // default_whisper_params, streaming_whisper_params, and num_cpus
 // are re-exported from whisper_guard::params via `pub use` at the top of this file.
-#[cfg(feature = "whisper")]
-fn num_cpus() -> i32 {
-    whisper_guard::params::num_cpus()
-}
 
 // ──────────────────────────────────────────────────────────────
 // Parakeet engine (subprocess-based)

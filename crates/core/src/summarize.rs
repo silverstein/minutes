@@ -2586,7 +2586,7 @@ fn summarize_with_claude(
             }]
         });
 
-        let response = http_post(
+        let response = http_post_with_timeout(
             "https://api.anthropic.com/v1/messages",
             &body,
             &[
@@ -2594,6 +2594,7 @@ fn summarize_with_claude(
                 ("anthropic-version", "2023-06-01"),
                 ("content-type", "application/json"),
             ],
+            config_http_timeout(config),
         )?;
 
         let text = extract_claude_text(&response)?;
@@ -2628,7 +2629,7 @@ fn summarize_with_claude(
             }]
         });
 
-        let response = http_post(
+        let response = http_post_with_timeout(
             "https://api.anthropic.com/v1/messages",
             &synth_body,
             &[
@@ -2636,6 +2637,7 @@ fn summarize_with_claude(
                 ("anthropic-version", "2023-06-01"),
                 ("content-type", "application/json"),
             ],
+            config_http_timeout(config),
         )?;
         extract_claude_text(&response)?
     } else {
@@ -2720,13 +2722,14 @@ fn summarize_with_openai(
             "max_tokens": 1024,
         });
 
-        let response = http_post(
+        let response = http_post_with_timeout(
             "https://api.openai.com/v1/chat/completions",
             &body,
             &[
                 ("Authorization", &format!("Bearer {}", api_key)),
                 ("Content-Type", "application/json"),
             ],
+            config_http_timeout(config),
         )?;
 
         let text = extract_chat_completion_text(&response, "OpenAI")?;
@@ -2787,13 +2790,14 @@ fn summarize_with_mistral(
             "max_tokens": 1024,
         });
 
-        let response = http_post(
+        let response = http_post_with_timeout(
             "https://api.mistral.ai/v1/chat/completions",
             &body,
             &[
                 ("Authorization", &format!("Bearer {}", api_key)),
                 ("Content-Type", "application/json"),
             ],
+            config_http_timeout(config),
         )?;
 
         let text = extract_chat_completion_text(&response, "Mistral")?;
@@ -2827,13 +2831,14 @@ fn summarize_with_mistral(
             "max_tokens": 1024,
         });
 
-        let response = http_post(
+        let response = http_post_with_timeout(
             "https://api.mistral.ai/v1/chat/completions",
             &synth_body,
             &[
                 ("Authorization", &format!("Bearer {}", api_key)),
                 ("Content-Type", "application/json"),
             ],
+            config_http_timeout(config),
         )?;
         extract_chat_completion_text(&response, "Mistral")?
     } else {
@@ -2897,18 +2902,20 @@ fn post_openai_compatible_chat(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let url = openai_compatible_chat_url(config)?;
 
+    let timeout = config_http_timeout(config);
     let response = if let Some(api_key) = openai_compatible_api_key(config)? {
         let auth = format!("Bearer {}", api_key);
-        http_post(
+        http_post_with_timeout(
             &url,
             body,
             &[
                 ("Authorization", &auth),
                 ("Content-Type", "application/json"),
             ],
+            timeout,
         )?
     } else {
-        http_post(&url, body, &[("Content-Type", "application/json")])?
+        http_post_with_timeout(&url, body, &[("Content-Type", "application/json")], timeout)?
     };
 
     extract_chat_completion_text(&response, label)
@@ -3038,7 +3045,12 @@ fn summarize_with_ollama(
         });
 
         let url = format!("{}/api/generate", config.summarization.ollama_url);
-        let response = http_post(&url, &body, &[("Content-Type", "application/json")])?;
+        let response = http_post_with_timeout(
+            &url,
+            &body,
+            &[("Content-Type", "application/json")],
+            config_http_timeout(config),
+        )?;
 
         let text = response["response"]
             .as_str()
@@ -3052,25 +3064,42 @@ fn summarize_with_ollama(
 
 // ── HTTP helper (ureq — pure Rust, no subprocess, no secrets in process args) ──
 
-/// Global HTTP timeout for LLM API calls (2 minutes).
-/// Prevents infinite hangs on TCP-level stalls or unresponsive endpoints.
+/// Default global HTTP timeout for LLM API calls (2 minutes).
+/// Configurable via `[summarization] http_timeout_secs` (clamped to `[10, 3600]`)
+/// so CPU-only local models (e.g. llama-server, Ollama) do not time out during
+/// prompt evaluation (#1484).
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const MIN_HTTP_TIMEOUT_SECS: u64 = 10;
+const MAX_HTTP_TIMEOUT_SECS: u64 = 3600;
 
-fn http_agent() -> ureq::Agent {
+fn config_http_timeout(config: &Config) -> std::time::Duration {
+    let secs = if config.summarization.http_timeout_secs == 0 {
+        HTTP_TIMEOUT.as_secs()
+    } else {
+        config
+            .summarization
+            .http_timeout_secs
+            .clamp(MIN_HTTP_TIMEOUT_SECS, MAX_HTTP_TIMEOUT_SECS)
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+fn http_agent_with_timeout(timeout: std::time::Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::config::Config::builder()
-            .timeout_global(Some(HTTP_TIMEOUT))
+            .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .build(),
     )
 }
 
-fn http_post(
+fn http_post_with_timeout(
     url: &str,
     body: &serde_json::Value,
     headers: &[(&str, &str)],
+    timeout: std::time::Duration,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let agent = http_agent();
+    let agent = http_agent_with_timeout(timeout);
     let mut request = agent.post(url);
 
     for (key, value) in headers {
@@ -3209,7 +3238,7 @@ fn run_title_refinement_prompt(
                     "content": prompt
                 }]
             });
-            let response = http_post(
+            let response = http_post_with_timeout(
                 "https://api.anthropic.com/v1/messages",
                 &body,
                 &[
@@ -3217,6 +3246,7 @@ fn run_title_refinement_prompt(
                     ("anthropic-version", "2023-06-01"),
                     ("content-type", "application/json"),
                 ],
+                config_http_timeout(config),
             )?;
             extract_claude_text(&response)
         }
@@ -3230,13 +3260,14 @@ fn run_title_refinement_prompt(
                 }],
                 "max_tokens": 64,
             });
-            let response = http_post(
+            let response = http_post_with_timeout(
                 "https://api.openai.com/v1/chat/completions",
                 &body,
                 &[
                     ("Authorization", &format!("Bearer {}", api_key)),
                     ("Content-Type", "application/json"),
                 ],
+                config_http_timeout(config),
             )?;
             extract_chat_completion_text(&response, "OpenAI")
         }
@@ -3251,13 +3282,14 @@ fn run_title_refinement_prompt(
                 }],
                 "max_tokens": 64,
             });
-            let response = http_post(
+            let response = http_post_with_timeout(
                 "https://api.mistral.ai/v1/chat/completions",
                 &body,
                 &[
                     ("Authorization", &format!("Bearer {}", api_key)),
                     ("Content-Type", "application/json"),
                 ],
+                config_http_timeout(config),
             )?;
             extract_chat_completion_text(&response, "Mistral")
         }
@@ -3279,7 +3311,12 @@ fn run_title_refinement_prompt(
                 "prompt": prompt,
                 "stream": false,
             });
-            let response = http_post(&url, &body, &[("Content-Type", "application/json")])?;
+            let response = http_post_with_timeout(
+                &url,
+                &body,
+                &[("Content-Type", "application/json")],
+                config_http_timeout(config),
+            )?;
             response["response"]
                 .as_str()
                 .map(|text| text.to_string())
@@ -3521,7 +3558,7 @@ fn run_speaker_mapping_prompt(
     prompt: &str,
     config: &Config,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let agent = http_agent();
+    let agent = http_agent_with_timeout(config_http_timeout(config));
     match config.summarization.engine.as_str() {
         "auto" => {
             if let Some(cli) = detect_agent_cli() {
@@ -6001,6 +6038,39 @@ EOF
         assert!(
             start.elapsed() < std::time::Duration::from_secs(30),
             "stdin pipe regression: file-arg agent blocked waiting for EOF"
+        );
+    }
+
+    #[test]
+    fn http_timeout_defaults_and_clamps_configured_bounds() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            config_http_timeout(&cfg),
+            std::time::Duration::from_secs(120)
+        );
+
+        cfg.summarization.http_timeout_secs = 600;
+        assert_eq!(
+            config_http_timeout(&cfg),
+            std::time::Duration::from_secs(600)
+        );
+
+        cfg.summarization.http_timeout_secs = 0;
+        assert_eq!(
+            config_http_timeout(&cfg),
+            std::time::Duration::from_secs(120)
+        );
+
+        cfg.summarization.http_timeout_secs = 3;
+        assert_eq!(
+            config_http_timeout(&cfg),
+            std::time::Duration::from_secs(10)
+        );
+
+        cfg.summarization.http_timeout_secs = 99_999;
+        assert_eq!(
+            config_http_timeout(&cfg),
+            std::time::Duration::from_secs(3600)
         );
     }
 }

@@ -342,6 +342,10 @@ pub struct TranscriptionConfig {
     /// over iPhone voice memos, which are `.m4a`. Set false to refuse the
     /// extra decoder and require ffmpeg.
     pub compressed_decode_fallback: bool,
+    /// Optional explicit CPU thread count for Whisper transcription (`1..=32`).
+    /// When omitted (`None`), Minutes uses physical CPU cores (bounded by
+    /// available parallelism and capped at 8) to avoid SMT contention (#1485).
+    pub whisper_threads: Option<u32>,
     /// Path or name of the parakeet.cpp binary (resolved via PATH if not absolute).
     pub parakeet_binary: String,
     /// Parakeet model type: "tdt-ctc-110m", "tdt-600m".
@@ -469,6 +473,11 @@ pub struct SummarizationConfig {
     /// Issue #243: when this budget is exceeded the pipeline emits a
     /// `processing_warnings` entry and promotes status to `degraded`.
     pub agent_timeout_secs: u64,
+    /// Global HTTP timeout (seconds) for LLM summarization API requests
+    /// (Ollama, OpenAI-compatible local llama.cpp servers, Claude, OpenAI,
+    /// Mistral). Default 120s; raise for CPU-only local models (#1484).
+    /// Clamped to [10, 3600] at the call site.
+    pub http_timeout_secs: u64,
     /// Timeout (seconds) for the Level-1 speaker-mapping LLM call specifically.
     /// Speaker mapping is a tiny JSON classification task, not a full agent run,
     /// so it gets a much tighter bound than `agent_timeout_secs`. Issue #382: the
@@ -1842,6 +1851,7 @@ impl Default for TranscriptionConfig {
             vad_engine: "whisper-silero".into(),
             noise_reduction: true,
             compressed_decode_fallback: true,
+            whisper_threads: None,
             parakeet_binary: "parakeet".into(),
             parakeet_model: "tdt-600m".into(),
             sherpa_model_dir: String::new(),
@@ -1880,6 +1890,7 @@ impl Default for SummarizationConfig {
             engine: "none".into(),
             agent_command: "claude".into(),
             agent_timeout_secs: 300,
+            http_timeout_secs: 120,
             speaker_mapping_timeout_secs: 30,
             chunk_max_tokens: 4000,
             ollama_url: "http://localhost:11434".into(),

@@ -105,6 +105,11 @@
   color: var(--text);
 }
 
+.voice-id-banner .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .voice-id-footer {
   display: flex;
   align-items: center;
@@ -170,6 +175,85 @@
   font-size: var(--text-meta, 12px);
   color: var(--text-secondary);
   line-height: 1.45;
+}
+
+.onboarding-voice-row[data-enrolled="true"] .onboarding-voice-copy {
+  color: var(--live);
+}
+
+/* Collapsible list of other recognized people */
+.voice-id-others {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.voice-id-others-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  font: inherit;
+  font-size: var(--text-2xs, 11px);
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: left;
+  transition: color 150ms ease-out;
+}
+
+.voice-id-others-toggle:hover {
+  color: var(--text);
+}
+
+.voice-id-others-toggle:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.voice-id-others-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.voice-id-other-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.voice-id-other-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.voice-id-other-name {
+  font-size: var(--text-meta, 12px);
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-id-other-meta {
+  font-size: 10px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ── Voice Training Studio Modal ── */
@@ -676,6 +760,9 @@
   font-size: var(--text-2xs, 11px);
   color: var(--text-tertiary);
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .voice-studio-footer-actions {

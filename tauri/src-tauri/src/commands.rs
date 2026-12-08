@@ -14725,6 +14725,7 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
 
         // Diarization
         ("diarization", "engine") => config.diarization.engine = value.clone(),
+        ("voice", "enabled") => config.voice.enabled = value == "true",
 
         // Summarization
         ("summarization", "engine") => config.summarization.engine = value.clone(),

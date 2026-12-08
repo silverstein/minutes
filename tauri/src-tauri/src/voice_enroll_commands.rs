@@ -93,6 +93,46 @@ pub struct VoiceEnrollmentStatus {
     pub enrollments: Vec<VoiceEnrollmentSummary>,
     pub recording_busy: bool,
     pub capture_active: bool,
+    pub input_device: Option<String>,
+    pub mic_permission_blocked: bool,
+    pub mic_permission_reason: Option<String>,
+    pub mic_settings_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MicStatusSnapshot {
+    input_device: Option<String>,
+    permission_blocked: bool,
+    permission_reason: Option<String>,
+    settings_url: Option<String>,
+}
+
+fn mic_privacy_settings_url() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                .to_string(),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn probe_mic_status(config: &Config) -> MicStatusSnapshot {
+    let preflight = minutes_core::capture::preflight_microphone_only();
+    let input_device = minutes_core::capture::selected_input_device_name(config)
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    MicStatusSnapshot {
+        input_device,
+        permission_blocked: preflight.blocking_reason.is_some(),
+        permission_reason: preflight.blocking_reason,
+        settings_url: mic_privacy_settings_url(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,6 +251,7 @@ fn build_status_from_conn(
     config: &Config,
     recording_busy: bool,
     capture_active: bool,
+    mic: MicStatusSnapshot,
 ) -> Result<VoiceEnrollmentStatus, String> {
     voice::migrate_legacy_profiles(conn).map_err(|e| e.to_string())?;
     let enrollments = voice::list_voice_enrollments(conn).map_err(|e| e.to_string())?;
@@ -261,13 +302,18 @@ fn build_status_from_conn(
         enrollments,
         recording_busy,
         capture_active,
+        input_device: mic.input_device,
+        mic_permission_blocked: mic.permission_blocked,
+        mic_permission_reason: mic.permission_reason,
+        mic_settings_url: mic.settings_url,
     })
 }
 
 fn load_current_status(recording_busy: bool) -> Result<VoiceEnrollmentStatus, String> {
     let config = Config::load();
     let conn = voice::open_db().map_err(|e| e.to_string())?;
-    build_status_from_conn(&conn, &config, recording_busy, studio_capture_active())
+    let mic = probe_mic_status(&config);
+    build_status_from_conn(&conn, &config, recording_busy, studio_capture_active(), mic)
 }
 
 #[tauri::command]
@@ -432,6 +478,10 @@ pub async fn cmd_start_voice_capture(
     }
 
     let config = Config::load();
+    let mic_preflight = minutes_core::capture::preflight_microphone_only();
+    if let Some(reason) = mic_preflight.blocking_reason {
+        return Err(reason);
+    }
     if !diarize::models_installed(&config) {
         return Err(
             "Download the speaker identification models first before recording a voice sample."
@@ -806,6 +856,10 @@ fn empty_fallback_status(config: &Config) -> VoiceEnrollmentStatus {
         enrollments: Vec::new(),
         recording_busy: false,
         capture_active: false,
+        input_device: None,
+        mic_permission_blocked: false,
+        mic_permission_reason: None,
+        mic_settings_url: mic_privacy_settings_url(),
     }
 }
 
@@ -847,7 +901,8 @@ pub async fn cmd_remove_voice_profile(
         voice::migrate_legacy_profiles(&conn).map_err(|e| e.to_string())?;
         voice::revoke_voice_person(&conn, &normalized).map_err(|e| e.to_string())?;
         let config = Config::load();
-        build_status_from_conn(&conn, &config, recording_busy, studio_capture_active())
+        let mic = probe_mic_status(&config);
+        build_status_from_conn(&conn, &config, recording_busy, studio_capture_active(), mic)
     })
     .await
     .map_err(|e| format!("voice removal task failed: {e}"))?
@@ -919,13 +974,17 @@ mod tests {
         let mut cfg = Config::default();
         cfg.identity.name = Some("Mat Silverstein".into());
         cfg.diarization.model = diarize::DIARIZATION_MODEL_LEGACY.into();
-        let legacy_status = build_status_from_conn(&conn, &cfg, false, false).expect("status");
+        let legacy_status =
+            build_status_from_conn(&conn, &cfg, false, false, MicStatusSnapshot::default())
+                .expect("status");
         assert!(legacy_status.self_enrollment.is_some());
         assert!(legacy_status.mismatched_self_enrollment.is_none());
 
         // When config switches to community-1, mismatch is surfaced cleanly!
         cfg.diarization.model = diarize::DIARIZATION_MODEL_COMMUNITY_1.into();
-        let community_status = build_status_from_conn(&conn, &cfg, false, false).expect("status");
+        let community_status =
+            build_status_from_conn(&conn, &cfg, false, false, MicStatusSnapshot::default())
+                .expect("status");
         assert!(community_status.self_enrollment.is_none());
         assert!(community_status.mismatched_self_enrollment.is_some());
         assert_eq!(
@@ -951,8 +1010,37 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.identity.name = Some("Mat Silverstein".into());
-        let status = build_status_from_conn(&conn, &cfg, false, false).expect("status");
+        let status =
+            build_status_from_conn(&conn, &cfg, false, false, MicStatusSnapshot::default())
+                .expect("status");
         assert!(status.self_enrollment.is_none());
         assert!(status.enrollments.is_empty());
+    }
+
+    #[test]
+    fn status_propagates_mic_device_and_permission_preflight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = voice::open_db_at(&dir.path().join("voices.db")).expect("db");
+        let cfg = Config::default();
+        let mic = MicStatusSnapshot {
+            input_device: Some("MacBook Pro Microphone".to_string()),
+            permission_blocked: true,
+            permission_reason: Some("Microphone access is turned off.".to_string()),
+            settings_url: Some("x-apple.systempreferences:privacy".to_string()),
+        };
+        let status = build_status_from_conn(&conn, &cfg, false, false, mic).expect("status");
+        assert_eq!(
+            status.input_device.as_deref(),
+            Some("MacBook Pro Microphone")
+        );
+        assert!(status.mic_permission_blocked);
+        assert_eq!(
+            status.mic_permission_reason.as_deref(),
+            Some("Microphone access is turned off.")
+        );
+        assert_eq!(
+            status.mic_settings_url.as_deref(),
+            Some("x-apple.systempreferences:privacy")
+        );
     }
 }

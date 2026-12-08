@@ -18,6 +18,9 @@
   const BAR_COUNT = 32;
   const ENROLL_DURATION_SECS = 15;
   const TEST_DURATION_SECS = 7;
+  const MIN_VOICED_MS_ENROLL = 4500;
+  const MIN_VOICED_MS_TEST = 2500;
+  const VOICED_LEVEL_THRESHOLD = 10;
 
   const $ = (id) => document.getElementById(id);
   const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
@@ -32,9 +35,83 @@
   let activeDurationSecs = ENROLL_DURATION_SECS;
   let lastResult = null;
   let removeConfirmArmed = false;
+  let othersExpanded = false;
+  let removeOtherSlug = null;
+  let voicedMs = 0;
+  let lastLevelTickMs = 0;
+  let lastVoicedElapsedMs = 0;
   let listenersBound = false;
   let waveHistory = new Array(BAR_COUNT).fill(0);
   let lastTriggerEl = null;
+
+  function resetCaptureMetrics() {
+    voicedMs = 0;
+    lastLevelTickMs = 0;
+    lastVoicedElapsedMs = 0;
+  }
+
+  function needsLabelingEnabled(s) {
+    return Boolean(s && (!s.diarizationEnabled || s.voiceMatchingEnabled === false));
+  }
+
+  function otherEnrolledPeople(s) {
+    if (!s || !Array.isArray(s.enrollments) || s.enrollments.length === 0) return [];
+    const selfSlug = s.selfSlug || s.selfEnrollment?.person_slug || s.mismatchedSelfEnrollment?.person_slug || null;
+    const bySlug = new Map();
+    for (const item of s.enrollments) {
+      if (!item || !item.person_slug || item.person_slug === selfSlug) continue;
+      const existing = bySlug.get(item.person_slug);
+      const isActiveModel = item.model_id === s.activeModelId;
+      if (!existing || (isActiveModel && existing.model_id !== s.activeModelId)) {
+        bySlug.set(item.person_slug, item);
+      }
+    }
+    return Array.from(bySlug.values()).sort((a, b) =>
+      String(a.name || a.person_slug).localeCompare(String(b.name || b.person_slug))
+    );
+  }
+
+  async function enableSpeakerLabeling(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      if (!status?.diarizationEnabled) {
+        await invoke('cmd_set_setting', { section: 'diarization', key: 'engine', value: 'pyannote-rs' });
+        const toggle = $('settings-diarization');
+        if (toggle) {
+          toggle.textContent = 'On';
+          toggle.classList.add('active');
+        }
+      }
+      if (status?.voiceMatchingEnabled === false) {
+        await invoke('cmd_set_setting', { section: 'voice', key: 'enabled', value: 'true' });
+      }
+      await refreshStatus();
+      renderStudio();
+    } catch (err) {
+      console.error('[voice-enroll] enable speaker labeling:', err);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderOnboardingVoiceRow() {
+    const btn = $('btn-onboarding-train-voice');
+    if (!btn) return;
+    const row = btn.closest('.onboarding-voice-row');
+    const copy = row?.querySelector('.onboarding-voice-copy');
+    const enrolled = Boolean(status?.selfEnrollment);
+    if (row) row.dataset.enrolled = enrolled ? 'true' : 'false';
+    if (enrolled) {
+      if (copy) {
+        copy.textContent = `✓ Voiceprint ready for ${status.identityName || 'you'} — Minutes will label your lines by name.`;
+      }
+      btn.textContent = 'Test voice';
+    } else {
+      if (copy) {
+        copy.textContent = 'Optional: train your voice in 15 seconds so Minutes labels you by name on calls.';
+      }
+      btn.textContent = 'Train my voice';
+    }
+  }
 
   function formatTimer(ms) {
     const totalSecs = Math.max(0, Math.floor(ms / 1000));
@@ -163,6 +240,7 @@
   }
 
   function renderSettingsSummary() {
+    renderOnboardingVoiceRow();
     const card = $('settings-voice-enroll-card');
     const transcriptionRow = $('settings-transcription-voice-row');
     if (!card && !transcriptionRow) return;
@@ -239,31 +317,18 @@
       top.appendChild(actions);
       card.appendChild(top);
 
-      if (s && !s.diarizationEnabled) {
+      if (needsLabelingEnabled(s)) {
         const banner = el('div', { className: 'voice-id-banner' });
-        banner.appendChild(
-          el('span', {}, 'Speaker diarization is currently off — turn it on so your voiceprint runs on meetings.')
-        );
+        const bannerText = !s.diarizationEnabled
+          ? 'Speaker diarization is currently off — turn it on so your voiceprint runs on meetings.'
+          : 'Voiceprint matching is currently off — turn it on so Minutes labels recognized speakers by name.';
+        banner.appendChild(el('span', {}, bannerText));
         const enableBtn = el(
           'button',
           { type: 'button', className: 'btn btn-secondary btn-sm', id: 'btn-voice-enable-diarization' },
           'Turn on'
         );
-        enableBtn.addEventListener('click', async () => {
-          enableBtn.disabled = true;
-          try {
-            await invoke('cmd_set_setting', { section: 'diarization', key: 'engine', value: 'pyannote-rs' });
-            const toggle = $('settings-diarization');
-            if (toggle) {
-              toggle.textContent = 'On';
-              toggle.classList.add('active');
-            }
-            await refreshStatus();
-          } catch (err) {
-            console.error('[voice-enroll] enable diarization:', err);
-            enableBtn.disabled = false;
-          }
-        });
+        enableBtn.addEventListener('click', () => enableSpeakerLabeling(enableBtn));
         banner.appendChild(enableBtn);
         card.appendChild(banner);
       }
@@ -322,6 +387,97 @@
         }
         footer.appendChild(dangerRow);
         card.appendChild(footer);
+      }
+
+      const others = otherEnrolledPeople(s);
+      if (others.length > 0) {
+        const othersWrap = el('div', { className: 'voice-id-others' });
+        const toggleBtn = el(
+          'button',
+          {
+            type: 'button',
+            className: 'voice-id-others-toggle',
+            id: 'btn-voice-others-toggle',
+            'aria-expanded': String(othersExpanded),
+          },
+          null
+        );
+        toggleBtn.appendChild(
+          el('span', {}, `Also recognized on this Mac (${others.length})`)
+        );
+        toggleBtn.appendChild(el('span', { 'aria-hidden': 'true' }, othersExpanded ? '▾' : '▸'));
+        toggleBtn.addEventListener('click', () => {
+          othersExpanded = !othersExpanded;
+          removeOtherSlug = null;
+          renderSettingsSummary();
+        });
+        othersWrap.appendChild(toggleBtn);
+
+        if (othersExpanded) {
+          const list = el('div', { className: 'voice-id-others-list', id: 'voice-id-others-list' });
+          for (const person of others) {
+            const row = el('div', { className: 'voice-id-other-row' });
+            const info = el('div', { className: 'voice-id-other-info' });
+            info.appendChild(el('span', { className: 'voice-id-other-name' }, person.name || person.person_slug));
+            const count = person.sample_count || 1;
+            const word = count === 1 ? 'sample' : 'samples';
+            const modelNote = person.model_id === s.activeModelId ? s.activeModelLabel : 'Older model';
+            info.appendChild(el('span', { className: 'voice-id-other-meta' }, `${count} ${word} · ${modelNote}`));
+            row.appendChild(info);
+
+            const controls = el('div', { className: 'voice-id-danger-row' });
+            if (removeOtherSlug === person.person_slug) {
+              const confirmBtn = el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'voice-id-link-btn',
+                  'data-danger': 'true',
+                  'data-remove-confirm-slug': person.person_slug,
+                },
+                'Confirm remove'
+              );
+              confirmBtn.addEventListener('click', async () => {
+                confirmBtn.disabled = true;
+                try {
+                  status = await invoke('cmd_remove_voice_profile', { slug: person.person_slug });
+                  removeOtherSlug = null;
+                  renderSettingsSummary();
+                } catch (err) {
+                  console.error('[voice-enroll] remove other voice failed:', err);
+                  confirmBtn.disabled = false;
+                }
+              });
+              const cancelBtn = el('button', { type: 'button', className: 'voice-id-link-btn' }, 'Cancel');
+              cancelBtn.addEventListener('click', () => {
+                removeOtherSlug = null;
+                renderSettingsSummary();
+              });
+              controls.appendChild(confirmBtn);
+              controls.appendChild(cancelBtn);
+            } else {
+              const removeBtn = el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'voice-id-link-btn',
+                  'data-danger': 'true',
+                  'data-remove-slug': person.person_slug,
+                },
+                'Remove'
+              );
+              removeBtn.addEventListener('click', () => {
+                removeOtherSlug = person.person_slug;
+                renderSettingsSummary();
+              });
+              controls.appendChild(removeBtn);
+            }
+            row.appendChild(controls);
+            list.appendChild(row);
+          }
+          othersWrap.appendChild(list);
+        }
+        card.appendChild(othersWrap);
       }
     }
 
@@ -554,6 +710,46 @@
       return;
     }
 
+    // Prerequisite 4: OS microphone permission is blocked
+    if (s.micPermissionBlocked && phase === 'idle') {
+      const gate = el('div', { className: 'voice-studio-gate', id: 'voice-studio-mic-gate' });
+      gate.appendChild(el('div', { className: 'voice-studio-gate-title' }, 'Allow microphone access'));
+      gate.appendChild(
+        el(
+          'div',
+          { className: 'voice-studio-gate-copy' },
+          s.micPermissionReason ||
+            'Minutes needs Microphone permission to capture your 15-second voice sample locally.'
+        )
+      );
+      stage.appendChild(gate);
+      const checkBtn = el(
+        'button',
+        { type: 'button', className: 'btn btn-secondary btn-sm', id: 'voice-studio-mic-recheck' },
+        'Check again'
+      );
+      checkBtn.addEventListener('click', async () => {
+        await refreshStatus();
+        renderStudio();
+      });
+      footerActions.appendChild(checkBtn);
+      if (s.micSettingsUrl) {
+        const openSettingsBtn = el(
+          'button',
+          { type: 'button', className: 'btn btn-primary btn-sm', id: 'voice-studio-mic-settings-btn' },
+          'Open Microphone Settings'
+        );
+        openSettingsBtn.addEventListener('click', () => {
+          invoke('cmd_open_file', { path: s.micSettingsUrl }).catch((err) => {
+            console.error('[voice-enroll] open mic settings failed:', err);
+          });
+        });
+        footerActions.appendChild(openSettingsBtn);
+      }
+      if (footerMeta) footerMeta.textContent = 'Microphone permission required';
+      return;
+    }
+
     // Result screen (enroll success, test verdict, or quality coaching)
     if (phase === 'result' && lastResult) {
       renderResultStage(stage, footerMeta, footerActions, lastResult);
@@ -641,7 +837,9 @@
 
     if (phase === 'idle') {
       if (footerMeta) {
-        footerMeta.textContent = `${s.identityName || 'Self'} · ${s.activeModelLabel}`;
+        footerMeta.textContent = s.inputDevice
+          ? `Mic: ${s.inputDevice} · ${s.activeModelLabel}`
+          : `${s.identityName || 'Self'} · ${s.activeModelLabel}`;
       }
       const startBtn = el(
         'button',
@@ -651,7 +849,9 @@
       startBtn.addEventListener('click', startCapture);
       footerActions.appendChild(startBtn);
     } else if (phase === 'recording') {
-      if (footerMeta) footerMeta.textContent = 'Recording locally…';
+      if (footerMeta) {
+        footerMeta.textContent = s.inputDevice ? `Recording via ${s.inputDevice}…` : 'Recording locally…';
+      }
       const cancelBtn = el(
         'button',
         { type: 'button', className: 'btn btn-secondary btn-sm', id: 'voice-studio-cancel-btn' },
@@ -789,6 +989,22 @@
 
     stage.appendChild(panel);
 
+    if (res.ok && needsLabelingEnabled(status)) {
+      const banner = el('div', { className: 'voice-id-banner', id: 'voice-studio-enable-labeling-banner' });
+      const bannerCopy = !status.diarizationEnabled
+        ? 'Speaker diarization is off — turn it on now so Minutes labels you on new calls.'
+        : 'Voiceprint matching is off — turn it on so Minutes labels you by name.';
+      banner.appendChild(el('span', {}, bannerCopy));
+      const enableBtn = el(
+        'button',
+        { type: 'button', className: 'btn btn-secondary btn-sm', id: 'btn-studio-enable-labeling' },
+        'Turn on'
+      );
+      enableBtn.addEventListener('click', () => enableSpeakerLabeling(enableBtn));
+      banner.appendChild(enableBtn);
+      stage.appendChild(banner);
+    }
+
     if (footerMeta) {
       footerMeta.textContent = res.ok ? 'Raw audio deleted · local only' : 'No audio was saved';
     }
@@ -853,6 +1069,7 @@
       phase = 'recording';
       lastResult = null;
       waveHistory.fill(0);
+      resetCaptureMetrics();
       renderStudio();
     } catch (err) {
       phase = 'result';
@@ -886,6 +1103,7 @@
     }
     phase = 'idle';
     waveHistory.fill(0);
+    resetCaptureMetrics();
     renderStudio();
   }
 
@@ -914,6 +1132,10 @@
 
       const elapsedMs = Number(payload.elapsedMs || 0);
       const durationMs = Number(payload.durationMs || activeDurationSecs * 1000);
+      const deltaMs =
+        lastLevelTickMs > 0 ? Math.max(0, Math.min(250, elapsedMs - lastLevelTickMs)) : Math.min(250, Math.max(45, elapsedMs));
+      lastLevelTickMs = elapsedMs;
+
       const timerEl = $('voice-studio-timer');
       if (timerEl) {
         timerEl.textContent = `${formatTimer(elapsedMs)} / ${formatTimer(durationMs)}`;
@@ -922,14 +1144,21 @@
       const signalEl = $('voice-studio-signal');
       const signalText = $('voice-studio-signal-text');
       const lvl = Number(payload.level || 0);
+      if (lvl >= VOICED_LEVEL_THRESHOLD) {
+        voicedMs += deltaMs;
+        lastVoicedElapsedMs = elapsedMs;
+      }
       if (signalEl && signalText) {
         if (lvl >= 94) {
           signalEl.dataset.tone = 'hot';
           signalText.textContent = 'A little loud — step back slightly';
-        } else if (lvl >= 10) {
+        } else if (lvl >= VOICED_LEVEL_THRESHOLD) {
           signalEl.dataset.tone = 'live';
           signalText.textContent = 'Clear signal — keep reading naturally';
-        } else if (elapsedMs > 1500) {
+        } else if (elapsedMs >= 2500 && voicedMs < 500) {
+          signalEl.dataset.tone = 'warn';
+          signalText.textContent = 'Not hearing you — check your mic or mute switch';
+        } else if (elapsedMs > 1500 && elapsedMs - lastVoicedElapsedMs >= 1500) {
           signalEl.dataset.tone = 'warn';
           signalText.textContent = 'Speak a little louder toward your mic';
         }
@@ -938,9 +1167,13 @@
       const stopBtn = $('voice-studio-stop-btn');
       if (stopBtn) {
         const elapsedSecs = Math.floor(elapsedMs / 1000);
-        if (elapsedSecs >= minStopSecs) {
+        const minVoicedMs = mode === 'test' ? MIN_VOICED_MS_TEST : MIN_VOICED_MS_ENROLL;
+        if (elapsedSecs >= minStopSecs && voicedMs >= minVoicedMs) {
           stopBtn.disabled = false;
           stopBtn.textContent = 'Finish now';
+        } else if (elapsedSecs >= minStopSecs) {
+          stopBtn.disabled = true;
+          stopBtn.textContent = 'Keep speaking…';
         } else {
           stopBtn.disabled = true;
           stopBtn.textContent = `Keep speaking (${minStopSecs - elapsedSecs}s)`;
@@ -1004,6 +1237,7 @@
     phase = 'idle';
     lastResult = null;
     waveHistory.fill(0);
+    resetCaptureMetrics();
 
     const overlay = $('voice-studio-overlay');
     if (!overlay) return;
@@ -1072,10 +1306,41 @@
     }
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && $('voice-studio-overlay')?.classList.contains('open')) {
+      const studioOpen = $('voice-studio-overlay')?.classList.contains('open');
+      if (!studioOpen) return;
+      if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         closeStudio();
+        return;
+      }
+      if (e.key === ' ' || e.code === 'Space') {
+        const active = document.activeElement;
+        const tag = active?.tagName?.toUpperCase?.() || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable) {
+          return;
+        }
+        // Let other explicitly focused buttons handle Space natively.
+        if (
+          tag === 'BUTTON' &&
+          active.id !== 'voice-studio-start-btn' &&
+          active.id !== 'voice-studio-stop-btn'
+        ) {
+          return;
+        }
+        if (phase === 'idle') {
+          const startBtn = $('voice-studio-start-btn');
+          if (startBtn && !startBtn.disabled) {
+            e.preventDefault();
+            startCapture();
+          }
+        } else if (phase === 'recording') {
+          const stopBtn = $('voice-studio-stop-btn');
+          if (stopBtn && !stopBtn.disabled) {
+            e.preventDefault();
+            stopCaptureEarly();
+          }
+        }
       }
     });
 
@@ -1090,7 +1355,7 @@
     // Delegated handler for onboarding optional CTA (rendered dynamically).
     document.addEventListener('click', (e) => {
       const btn = e.target?.closest?.('#btn-onboarding-train-voice');
-      if (btn) openStudio('enroll', btn);
+      if (btn) openStudio(status?.selfEnrollment ? 'test' : 'enroll', btn);
     });
 
     // Expose tiny hook so Settings loader & tests can trigger refresh/open cleanly.

@@ -1556,7 +1556,39 @@ pub fn match_embedding(
     best_name
 }
 
-/// Save per-speaker embeddings as a sidecar file next to the meeting markdown.
+/// Versioned per-speaker embeddings sidecar saved beside a meeting markdown file.
+/// Supports reading both v2 model-tagged envelopes and legacy v1 bare maps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeetingEmbeddingsSidecar {
+    pub version: u32,
+    pub model_id: Option<String>,
+    pub embeddings: std::collections::HashMap<String, Vec<f32>>,
+}
+
+/// Outcome returned when a confirmed meeting speaker is learned into `voices.db`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConfirmedSpeakerEnrollResult {
+    pub person_slug: String,
+    pub name: String,
+    pub model_id: String,
+    pub sample_count: u32,
+}
+
+fn write_meeting_embeddings_bytes(sidecar: &std::path::Path, data: &[u8], speakers: usize) {
+    if let Err(e) = std::fs::write(sidecar, data) {
+        tracing::warn!(path = %sidecar.display(), error = %e, "failed to write meeting embeddings");
+    } else {
+        // Set 0600 permissions (embeddings are biometric-adjacent data)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(sidecar, std::fs::Permissions::from_mode(0o600)).ok();
+        }
+        tracing::debug!(path = %sidecar.display(), speakers, "meeting embeddings saved");
+    }
+}
+
+/// Save per-speaker embeddings as a legacy v1 sidecar file next to the meeting markdown.
 /// Path: ~/meetings/.2026-03-25-standup.embeddings (hidden file, same dir)
 pub fn save_meeting_embeddings(
     meeting_path: &std::path::Path,
@@ -1567,26 +1599,203 @@ pub fn save_meeting_embeddings(
     }
     let sidecar = meeting_embeddings_sidecar_path(meeting_path);
     let data = serde_json::to_vec(embeddings).unwrap_or_default();
-    if let Err(e) = std::fs::write(&sidecar, &data) {
-        tracing::warn!(path = %sidecar.display(), error = %e, "failed to write meeting embeddings");
-    } else {
-        // Set 0600 permissions (embeddings are biometric-adjacent data)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).ok();
-        }
-        tracing::debug!(path = %sidecar.display(), speakers = embeddings.len(), "meeting embeddings saved");
+    write_meeting_embeddings_bytes(&sidecar, &data, embeddings.len());
+}
+
+/// Save per-speaker embeddings with their exact speaker-embedding `model_id` (v2 format)
+/// so confirmed speaker learning never mixes embeddings across incompatible models.
+pub fn save_meeting_embeddings_for_model(
+    meeting_path: &std::path::Path,
+    model_id: &str,
+    embeddings: &std::collections::HashMap<String, Vec<f32>>,
+) {
+    if embeddings.is_empty() {
+        return;
     }
+    let sidecar = meeting_embeddings_sidecar_path(meeting_path);
+    let envelope = MeetingEmbeddingsSidecar {
+        version: 2,
+        model_id: Some(model_id.to_string()),
+        embeddings: embeddings.clone(),
+    };
+    let data = serde_json::to_vec(&envelope).unwrap_or_default();
+    write_meeting_embeddings_bytes(&sidecar, &data, embeddings.len());
+}
+
+/// Load a meeting's per-speaker embeddings sidecar, supporting both v2 model-tagged
+/// envelopes and legacy v1 bare speaker maps.
+pub fn load_meeting_embeddings_sidecar(
+    meeting_path: &std::path::Path,
+) -> Option<MeetingEmbeddingsSidecar> {
+    let sidecar = meeting_embeddings_sidecar_path(meeting_path);
+    let data = std::fs::read(&sidecar).ok()?;
+    if let Ok(v2) = serde_json::from_slice::<MeetingEmbeddingsSidecar>(&data) {
+        if v2.version >= 2 {
+            return Some(v2);
+        }
+    }
+    let legacy: std::collections::HashMap<String, Vec<f32>> = serde_json::from_slice(&data).ok()?;
+    Some(MeetingEmbeddingsSidecar {
+        version: 1,
+        model_id: None,
+        embeddings: legacy,
+    })
 }
 
 /// Load per-speaker embeddings from a meeting's sidecar file.
 pub fn load_meeting_embeddings(
     meeting_path: &std::path::Path,
 ) -> Option<std::collections::HashMap<String, Vec<f32>>> {
-    let sidecar = meeting_embeddings_sidecar_path(meeting_path);
-    let data = std::fs::read(&sidecar).ok()?;
-    serde_json::from_slice(&data).ok()
+    load_meeting_embeddings_sidecar(meeting_path).map(|sidecar| sidecar.embeddings)
+}
+
+fn expected_embedding_dim(model_id: &str) -> Option<usize> {
+    match model_id {
+        "pyannote_community-1_wespeaker_resnet34_v1" => Some(256),
+        "wespeaker_en_voxceleb_CAM++_v0.3" | "wespeaker_voxceleb_CAM++_LM_v0.3" => Some(512),
+        _ => None,
+    }
+}
+
+fn embedding_is_usable(embedding: &[f32]) -> bool {
+    if embedding.is_empty() || !embedding.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let norm_sq: f32 = embedding.iter().map(|v| v * v).sum();
+    norm_sq.is_finite() && norm_sq.sqrt() >= 1e-6
+}
+
+fn resolve_sidecar_model_id(
+    sidecar: &MeetingEmbeddingsSidecar,
+    embedding: &[f32],
+    config: &Config,
+) -> Option<String> {
+    if !embedding_is_usable(embedding) {
+        return None;
+    }
+    if let Some(model_id) = sidecar
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if let Some(expected) = expected_embedding_dim(model_id) {
+            if embedding.len() != expected {
+                return None;
+            }
+        }
+        return Some(model_id.to_string());
+    }
+    // Legacy v1 sidecar (no model_id): only infer when dimension uniquely matches
+    // the active configured model so CAM++ (512-d) and Community-1 (256-d) never mix.
+    let active_model = model_version(config);
+    let expected = expected_embedding_dim(active_model)?;
+    if embedding.len() == expected {
+        Some(active_model.to_string())
+    } else {
+        None
+    }
+}
+
+fn looks_like_placeholder_speaker_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "unknown"
+        || lower == "speaker"
+        || lower.starts_with("speaker_")
+        || lower.starts_with("speaker ")
+}
+
+/// Return sorted speaker labels from a meeting's `.embeddings` sidecar that have
+/// valid, model-compatible embeddings ready for confirmed voice learning.
+pub fn learnable_speakers_for_meeting(
+    meeting_path: &std::path::Path,
+    config: &Config,
+) -> Vec<String> {
+    let Some(sidecar) = load_meeting_embeddings_sidecar(meeting_path) else {
+        return Vec::new();
+    };
+    let mut labels: Vec<String> = sidecar
+        .embeddings
+        .iter()
+        .filter(|(_, emb)| resolve_sidecar_model_id(&sidecar, emb, config).is_some())
+        .map(|(label, _)| label.clone())
+        .collect();
+    labels.sort();
+    labels
+}
+
+/// Learn a speaker's voiceprint from a finished meeting's `.embeddings` sidecar
+/// after the user explicitly confirms who spoke (`TrustClass::ManuallyConfirmed`).
+pub fn enroll_confirmed_speaker_from_meeting(
+    conn: &Connection,
+    config: &Config,
+    meeting_path: &std::path::Path,
+    speaker_label: &str,
+    name: &str,
+) -> Result<ConfirmedSpeakerEnrollResult, VoiceError> {
+    let trimmed_name = name.trim();
+    if looks_like_placeholder_speaker_name(trimmed_name) {
+        return Err(VoiceError::Other(
+            "Use a real person name before saving a voiceprint.".to_string(),
+        ));
+    }
+    let slug = person_slug(trimmed_name);
+    if slug.is_empty() {
+        return Err(VoiceError::Other(
+            "Use a valid person name before saving a voiceprint.".to_string(),
+        ));
+    }
+
+    let sidecar = load_meeting_embeddings_sidecar(meeting_path).ok_or_else(|| {
+        VoiceError::Other("No voice embedding sidecar was found for this meeting.".to_string())
+    })?;
+    let embedding = sidecar.embeddings.get(speaker_label).ok_or_else(|| {
+        VoiceError::Other(format!(
+            "No voice embedding was saved for {speaker_label} in this meeting."
+        ))
+    })?;
+    let model_id = resolve_sidecar_model_id(&sidecar, embedding, config).ok_or_else(|| {
+        VoiceError::Other(
+            "This meeting's voiceprint was extracted with a different speaker model and cannot be mixed safely."
+                .to_string(),
+        )
+    })?;
+
+    migrate_legacy_profiles(conn)?;
+    let sample = VoiceSampleInput {
+        person_slug: slug.clone(),
+        name: trimmed_name.to_string(),
+        embedding: embedding.clone(),
+        model_id: model_id.clone(),
+        trust_class: TrustClass::ManuallyConfirmed,
+        meeting_path: Some(meeting_path.display().to_string()),
+        sidecar_speaker: Some(speaker_label.to_string()),
+        capture_source: Some("desktop-confirm".to_string()),
+        speech_seconds: 0.0,
+        segment_count: 1,
+        quality_json: None,
+        similarity: None,
+        top2_margin: None,
+        threshold_version: None,
+        sensitivity: "normal".to_string(),
+        created_at: None,
+    };
+    insert_voice_sample(conn, &sample)?;
+    let sample_count = list_voice_enrollments(conn)?
+        .into_iter()
+        .find(|entry| entry.person_slug == slug && entry.model_id == model_id)
+        .map(|entry| entry.sample_count)
+        .unwrap_or(1);
+    Ok(ConfirmedSpeakerEnrollResult {
+        person_slug: slug,
+        name: trimmed_name.to_string(),
+        model_id,
+        sample_count,
+    })
 }
 
 pub fn meeting_embeddings_sidecar_path(meeting_path: &std::path::Path) -> std::path::PathBuf {
@@ -2400,5 +2609,97 @@ mod tests {
             p.file_name().unwrap().to_str().unwrap(),
             ".2026-03-25-standup.embeddings"
         );
+    }
+
+    #[test]
+    fn meeting_embeddings_v2_roundtrip_and_confirmed_learning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let meeting = dir.path().join("2026-12-07-sync.md");
+        std::fs::write(&meeting, "---\ntitle: sync\n---\ntranscript").unwrap();
+
+        let mut embeddings = std::collections::HashMap::new();
+        embeddings.insert("SPEAKER_1".to_string(), vec![0.25f32; 256]);
+        save_meeting_embeddings_for_model(
+            &meeting,
+            "pyannote_community-1_wespeaker_resnet34_v1",
+            &embeddings,
+        );
+
+        let sidecar = load_meeting_embeddings_sidecar(&meeting).unwrap();
+        assert_eq!(sidecar.version, 2);
+        assert_eq!(
+            sidecar.model_id.as_deref(),
+            Some("pyannote_community-1_wespeaker_resnet34_v1")
+        );
+
+        let mut cfg = Config::default();
+        cfg.diarization.model = crate::diarize::DIARIZATION_MODEL_COMMUNITY_1.into();
+        assert_eq!(
+            learnable_speakers_for_meeting(&meeting, &cfg),
+            vec!["SPEAKER_1".to_string()]
+        );
+
+        let (conn, _db_tmp) = test_db();
+        let enrolled = enroll_confirmed_speaker_from_meeting(
+            &conn,
+            &cfg,
+            &meeting,
+            "SPEAKER_1",
+            "Alex Rivera",
+        )
+        .unwrap();
+        assert_eq!(enrolled.person_slug, "alex-rivera");
+        assert_eq!(
+            enrolled.model_id,
+            "pyannote_community-1_wespeaker_resnet34_v1"
+        );
+        assert_eq!(enrolled.sample_count, 1);
+
+        let profiles =
+            list_active_profiles(&conn, "pyannote_community-1_wespeaker_resnet34_v1").unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Alex Rivera");
+    }
+
+    #[test]
+    fn confirmed_learning_rejects_v1_model_dim_mismatch_and_placeholders() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let meeting = dir.path().join("2026-12-07-legacy.md");
+        std::fs::write(&meeting, "---\ntitle: legacy\n---\ntranscript").unwrap();
+
+        // Write a legacy v1 512-dim CAM++ sidecar
+        let mut embeddings = std::collections::HashMap::new();
+        embeddings.insert("SPEAKER_1".to_string(), vec![0.1f32; 512]);
+        save_meeting_embeddings(&meeting, &embeddings);
+
+        let (conn, _db_tmp) = test_db();
+
+        // Switching config to Community-1 (256-d) must refuse mixing a 512-d v1 sidecar
+        let mut community_cfg = Config::default();
+        community_cfg.diarization.model = crate::diarize::DIARIZATION_MODEL_COMMUNITY_1.into();
+        assert!(learnable_speakers_for_meeting(&meeting, &community_cfg).is_empty());
+        assert!(enroll_confirmed_speaker_from_meeting(
+            &conn,
+            &community_cfg,
+            &meeting,
+            "SPEAKER_1",
+            "Alex Rivera",
+        )
+        .is_err());
+
+        // On legacy CAM++ (512-d), placeholder names must still be rejected
+        let legacy_cfg = Config::default();
+        assert_eq!(
+            learnable_speakers_for_meeting(&meeting, &legacy_cfg),
+            vec!["SPEAKER_1".to_string()]
+        );
+        assert!(enroll_confirmed_speaker_from_meeting(
+            &conn,
+            &legacy_cfg,
+            &meeting,
+            "SPEAKER_1",
+            "SPEAKER_1",
+        )
+        .is_err());
     }
 }

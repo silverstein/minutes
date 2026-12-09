@@ -674,15 +674,26 @@ describe("stable corpus lease", () => {
   it("charges hook time against the one cumulative deadline", async () => {
     await withCorpus(async (root) => {
       writeFileSync(join(root, "meeting.md"), "deadline canary");
+
+      // Measure process startup, the corpus walk, and the other lease setup
+      // before choosing a budget. A fixed 2s budget could expire before the
+      // first hook on a loaded Windows runner (#802).
+      const setupStarted = performance.now();
+      await withStableCorpusLease(root, () => undefined, { timeoutMs: 60_000 });
+      const setupMs = performance.now() - setupStarted;
+
+      // One hook plus setup stays below the deadline; two hooks alone exceed
+      // it even if the second run's setup is near-instant. This avoids relying
+      // on cold-to-warm setup timing differences on Windows runners (#802).
+      const hookDelayMs = Math.max(1_000, Math.ceil(setupMs * 3));
+      const timeoutMs = Math.ceil(hookDelayMs * 1.75);
       let operationCalls = 0;
       let baselineCalls = 0;
       let manifestCalls = 0;
       // Two hooks, each comfortably inside the budget on its own, together
       // over it. A per-phase timeout would admit both and let the lease
       // proceed; only a shared cumulative deadline refuses. A single
-      // over-budget hook, which is what this test used to do, cannot tell
-      // those apart, because a fresh 2s timeout would have rejected a 3s hook
-      // just the same.
+      // over-budget hook cannot tell those apart.
       await expect(
         withStableCorpusLease(
           root,
@@ -690,14 +701,14 @@ describe("stable corpus lease", () => {
             operationCalls += 1;
           },
           {
-            timeoutMs: 2_000,
+            timeoutMs,
             afterBaseline: () => {
               baselineCalls += 1;
-              return new Promise((resolve) => setTimeout(resolve, 1_300));
+              return new Promise((resolve) => setTimeout(resolve, hookDelayMs));
             },
             beforeFinalManifest: () => {
               manifestCalls += 1;
-              return new Promise((resolve) => setTimeout(resolve, 1_300));
+              return new Promise((resolve) => setTimeout(resolve, hookDelayMs));
             },
           }
         )
@@ -708,7 +719,7 @@ describe("stable corpus lease", () => {
       expect(manifestCalls).toBe(1);
       expect(operationCalls).toBe(1);
     });
-  });
+  }, 120_000);
 
   it("still denies cleanly when the diagnostic sink is broken", async () => {
     await withCorpus(async (root) => {

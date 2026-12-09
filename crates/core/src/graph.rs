@@ -1705,6 +1705,7 @@ fn stable_vocabulary_people(
                 slug,
                 label: label.to_string(),
                 aliases: entry.aliases,
+                provenance: vec![],
             })
         })
         .collect();
@@ -7219,6 +7220,7 @@ Short meeting.
             slug: "junrei".into(),
             label: "Junrei".into(),
             aliases: vec!["Junlei".into(), "Jun-Rei".into()],
+            provenance: vec![],
         }];
         let stats = rebuild_index_at_with_vocabulary_entities(&config, &db, merged).unwrap();
         assert_eq!(
@@ -7464,6 +7466,7 @@ action_items:
             slug: "dan-benamoz".into(),
             label: "Dan Benamoz".into(),
             aliases: vec!["Dan".into()],
+            provenance: vec![],
         }];
 
         rebuild_index_at_with_vocabulary_entities(&config, &db, vocabulary_people).unwrap();
@@ -7519,6 +7522,7 @@ attendees: [Sarah Miller]
             slug: "sarah-chen".into(),
             label: "Sarah Chen".into(),
             aliases: vec!["SC".into()],
+            provenance: vec![],
         }];
 
         rebuild_index_at_with_vocabulary_entities(&config, &db, vocabulary_people).unwrap();

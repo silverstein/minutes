@@ -244,12 +244,14 @@ impl SelfReferenceResolver {
             return;
         }
         let mut aliases = BTreeSet::new();
+        let mut provenance = BTreeSet::new();
         let mut found = false;
         entities.people.retain(|entity| {
             if self.is_self_entity(entity, &canonical_slug) {
                 found = true;
                 aliases.insert(entity.label.to_lowercase());
                 aliases.extend(entity.aliases.iter().map(|alias| alias.to_lowercase()));
+                provenance.extend(entity.provenance.iter().copied());
                 false
             } else {
                 true
@@ -258,12 +260,18 @@ impl SelfReferenceResolver {
         if !found {
             return;
         }
+        if provenance.contains(&crate::markdown::PersonProvenance::Invited)
+            || provenance.contains(&crate::markdown::PersonProvenance::Spoke)
+        {
+            provenance.remove(&crate::markdown::PersonProvenance::Mentioned);
+        }
         aliases.insert(self.full_name.to_lowercase());
         aliases.insert(self.display_name().to_lowercase());
         entities.people.push(EntityRef {
             slug: canonical_slug,
             label: self.full_name.clone(),
             aliases: aliases.into_iter().collect(),
+            provenance: provenance.into_iter().collect(),
         });
         entities.people.sort_by(|a, b| a.slug.cmp(&b.slug));
     }
@@ -547,6 +555,7 @@ mod tests {
             slug: slug.into(),
             label: label.into(),
             aliases: strings(aliases),
+            provenance: vec![],
         }
     }
 

@@ -472,6 +472,12 @@ expression: schema
         "label": {
           "type": "string"
         },
+        "provenance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PersonProvenance"
+          }
+        },
         "slug": {
           "type": "string"
         }
@@ -593,6 +599,26 @@ expression: schema
           "description": "Transcription completed but one or more summarization-side steps\nfell back to empty output (e.g. agent timeout, empty summary).\nPer-step failures are recorded in [`Frontmatter::processing_warnings`].",
           "type": "string",
           "const": "degraded"
+        }
+      ]
+    },
+    "PersonProvenance": {
+      "description": "How a person entity is known to relate to this meeting (#1052, #1497).\n\nMultiple values can apply to the same person (for example `[invited, spoke]`\nwhen a calendar invitee was also confirmed as a high-confidence speaker).\nOmitted on project entities and legacy frontmatter files.",
+      "oneOf": [
+        {
+          "description": "Listed on the matched calendar invite.",
+          "type": "string",
+          "const": "invited"
+        },
+        {
+          "description": "Attributed as a high-confidence speaker in the transcript.",
+          "type": "string",
+          "const": "spoke"
+        },
+        {
+          "description": "Named only in summary/action-item/intent extraction without invite or speaker evidence.",
+          "type": "string",
+          "const": "mentioned"
         }
       ]
     },

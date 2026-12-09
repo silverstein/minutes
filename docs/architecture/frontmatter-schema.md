@@ -201,6 +201,7 @@ entities:
     - slug: alex-kim
       label: Alex Kim
       aliases: [alex, ak]
+      provenance: [invited, spoke]
   projects:
     - slug: sso-nested-groups
       label: SSO nested-groups support
@@ -211,8 +212,12 @@ entities:
 | `people` | list&lt;EntityRef&gt; | Person entities with stable slugs for graph lookups. |
 | `projects` | list&lt;EntityRef&gt; | Project/initiative entities. |
 
-Each `EntityRef` has `slug` (required), `label` (required), and `aliases`
-(optional list of alternate names).
+Each `EntityRef` has `slug` (required), `label` (required), `aliases` (optional
+list of alternate names), and `provenance` (optional list on `people` entries:
+`invited`, `spoke`, `mentioned`; omitted on `projects` and legacy files).
+Consumers can use `provenance` to distinguish confirmed speakers (`spoke`) from
+calendar-only invitees (`invited`) and people who were only discussed
+(`mentioned`).
 
 ### Speaker attribution
 

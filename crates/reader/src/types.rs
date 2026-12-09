@@ -256,12 +256,24 @@ impl EntityLinks {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonProvenance {
+    Invited,
+    Spoke,
+    Mentioned,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EntityRef {
     pub slug: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<PersonProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -6083,6 +6083,7 @@ where
     frontmatter.name_corrections = name_corrections;
     frontmatter.recording_health = merged_recording_health;
 
+    on_progress(PipelineStage::Saving);
     let mut result = if descriptor_authorized {
         markdown::rewrite_without_retry_path_guarded(
             &artifact.write_result.path,
@@ -6117,8 +6118,6 @@ where
             );
         },
     );
-
-    on_progress(PipelineStage::Saving);
 
     if frontmatter.r#type == ContentType::Meeting {
         log_attribution_decision(
@@ -6930,6 +6929,7 @@ where
     tracing::info!(step = "write", "writing markdown");
     crate::process_trace::stage("pipeline.write.start");
     let step_start = std::time::Instant::now();
+    on_progress(PipelineStage::Saving);
     let mut result = if descriptor_bound {
         markdown::write_without_retry_path(
             &frontmatter,
@@ -6948,7 +6948,6 @@ where
             config,
         )?
     };
-    on_progress(PipelineStage::Saving);
     apply_title_generation(
         diagnostic_audio_path,
         &mut result,

@@ -1696,6 +1696,54 @@ fn retries_with_whisper(job: &ProcessingJob, effective_engine: &str) -> bool {
     job.crashed_while_transcribing && effective_engine == "sherpa"
 }
 
+fn transcription_failure_message(
+    cause: &str,
+    audio_path: &Path,
+    existing_output_path: Option<&Path>,
+) -> String {
+    let transcript_status = existing_output_path.map_or_else(
+        || "no Markdown transcript was saved yet".to_string(),
+        |path| {
+            format!(
+                "the prior transcript-only Markdown was already saved at {}",
+                path.display()
+            )
+        },
+    );
+    format!(
+        "Processing failed while transcribing the captured audio. Capture completed and the audio is preserved at {}; {}. Underlying error: {}",
+        audio_path.display(),
+        transcript_status,
+        cause
+    )
+}
+
+fn enrichment_failure_stage(stage: Option<PipelineStage>) -> &'static str {
+    match stage {
+        None | Some(PipelineStage::Transcribing) => {
+            "preparing the transcribed artifact for enrichment"
+        }
+        Some(PipelineStage::Diarizing) => "separating speakers",
+        Some(PipelineStage::Summarizing) => "generating the summary",
+        Some(PipelineStage::Saving) => "saving the enriched artifact",
+    }
+}
+
+fn enrichment_failure_message(
+    cause: &str,
+    artifact: &pipeline::TranscriptArtifact,
+    audio_path: &Path,
+    stage: Option<PipelineStage>,
+) -> String {
+    format!(
+        "Processing failed while {}. Capture and transcription completed; the initial transcript-only Markdown was written to {} and the captured audio remains at {}. Underlying error: {}",
+        enrichment_failure_stage(stage),
+        artifact.write_result.path.display(),
+        audio_path.display(),
+        cause
+    )
+}
+
 type JobTranscriber<'a> = dyn FnMut(
         &Path,
         ContentType,
@@ -1752,30 +1800,40 @@ fn process_pending_jobs_with_transcriber(
         let artifact = match transcribe_outcome {
             Ok(Ok(artifact)) => artifact,
             Ok(Err(error)) => {
+                let message = transcription_failure_message(
+                    &error.to_string(),
+                    &audio_path,
+                    job.output_path.as_deref().map(Path::new),
+                );
                 let Some(failed_job) = update_job_state(&job.id, |job| {
                     job.state = JobState::Failed;
                     job.stage = JobState::Failed.default_stage();
                     job.finished_at = Some(Local::now());
-                    job.error = Some(error.to_string());
+                    job.error = Some(message.clone());
                     job.owner_pid = None;
                 })?
                 else {
                     sync_processing_status();
                     continue;
                 };
-                maybe_mark_context_session_failed(&failed_job, &error.to_string(), None);
+                maybe_mark_context_session_failed(&failed_job, &message, None);
                 sync_processing_status();
                 on_job_update(&failed_job);
                 continue;
             }
             Err(payload) => {
-                let message = format!(
+                let cause = format!(
                     "transcription worker panicked: {}",
                     describe_panic_payload(payload.as_ref())
                 );
+                let message = transcription_failure_message(
+                    &cause,
+                    &audio_path,
+                    job.output_path.as_deref().map(Path::new),
+                );
                 tracing::error!(
                     job_id = %job.id,
-                    error = %message,
+                    error = %cause,
                     "transcription worker caught panic"
                 );
                 let Some(failed_job) = update_job_state(&job.id, |job| {
@@ -1853,6 +1911,7 @@ fn process_pending_jobs_with_transcriber(
         // enrich path runs the LLM summarizer, diarization, and graph
         // updates, any of which can panic in native or third-party code.
         // We want a clean `Failed` job, not a crashed worker (issue #229).
+        let mut last_enrichment_stage = None;
         let enrich_outcome = catch_unwind(AssertUnwindSafe(|| {
             pipeline::enrich_transcript_artifact(
                 &audio_path,
@@ -1860,6 +1919,7 @@ fn process_pending_jobs_with_transcriber(
                 config,
                 &context,
                 |stage| {
+                    last_enrichment_stage = Some(stage);
                     let state = stage_state(stage);
                     if let Ok(Some(job)) = update_job_state(&job.id, |job| {
                         job.state = state;
@@ -1929,18 +1989,25 @@ fn process_pending_jobs_with_transcriber(
                 on_job_update(&final_job);
             }
             Err(error) => {
+                let failure_stage = last_enrichment_stage;
+                let message = enrichment_failure_message(
+                    &error.to_string(),
+                    &artifact,
+                    &audio_path,
+                    failure_stage,
+                );
                 let Some(failed_job) = update_job_state(&job.id, |job| {
                     job.state = JobState::Failed;
                     job.stage = JobState::Failed.default_stage();
                     job.finished_at = Some(Local::now());
-                    job.error = Some(error.to_string());
+                    job.error = Some(message.clone());
                     job.owner_pid = None;
                 })?
                 else {
                     sync_processing_status();
                     continue;
                 };
-                maybe_mark_context_session_failed(&failed_job, &error.to_string(), None);
+                maybe_mark_context_session_failed(&failed_job, &message, None);
                 sync_processing_status();
                 on_job_update(&failed_job);
             }
@@ -2050,6 +2117,43 @@ mod tests {
     }
 
     #[test]
+    fn transcription_failure_message_names_stage_and_completed_capture() {
+        let message =
+            transcription_failure_message("model missing", Path::new("/tmp/capture.wav"), None);
+
+        assert!(message.contains("while transcribing the captured audio"));
+        assert!(message.contains("Capture completed"));
+        assert!(message.contains("/tmp/capture.wav"));
+        assert!(message.contains("no Markdown transcript was saved yet"));
+        assert!(message.contains("model missing"));
+
+        let retry_message = transcription_failure_message(
+            "model missing",
+            Path::new("/tmp/capture.wav"),
+            Some(Path::new("/tmp/capture.md")),
+        );
+        assert!(retry_message.contains("prior transcript-only Markdown"));
+        assert!(retry_message.contains("/tmp/capture.md"));
+    }
+
+    #[test]
+    fn enrichment_failure_message_names_stage_and_saved_transcript() {
+        let artifact = fake_no_speech_artifact(Path::new("/tmp/capture.wav"));
+        let message = enrichment_failure_message(
+            "Access is denied",
+            &artifact,
+            Path::new("/tmp/capture.wav"),
+            Some(PipelineStage::Saving),
+        );
+
+        assert!(message.contains("while saving the enriched artifact"));
+        assert!(message.contains("Capture and transcription completed"));
+        assert!(message.contains("/tmp/capture.md"));
+        assert!(message.contains("/tmp/capture.wav"));
+        assert!(message.contains("Access is denied"));
+    }
+
+    #[test]
     fn stop_deadline_preserves_sample_bearing_wav_for_every_processing_failure_outcome() {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let test_thread = std::thread::spawn(move || {
@@ -2152,6 +2256,21 @@ mod tests {
                     assert_eq!(finalized.state, expected_state, "outcome {outcome:?}");
 
                     let preserved_wav = PathBuf::from(&finalized.audio_path);
+                    if expected_state == JobState::Failed {
+                        let error = finalized.error.as_deref().unwrap();
+                        assert!(
+                            error.contains("while transcribing the captured audio"),
+                            "failure must name the processing stage for {outcome:?}: {error}"
+                        );
+                        assert!(
+                            error.contains("Capture completed"),
+                            "failure must say what already completed for {outcome:?}: {error}"
+                        );
+                        assert!(
+                            error.contains(&preserved_wav.display().to_string()),
+                            "failure must point at the preserved capture for {outcome:?}: {error}"
+                        );
+                    }
                     assert!(preserved_wav.exists(), "WAV lost for {outcome:?}");
                     let mut reader = hound::WavReader::open(&preserved_wav).unwrap();
                     assert!(

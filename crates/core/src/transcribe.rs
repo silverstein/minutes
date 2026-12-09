@@ -160,7 +160,7 @@ impl FilterStats {
 /// for the whisper engine. The sherpa engine provides start only; end is
 /// inferred from the next segment's start (or total audio duration for the
 /// final segment).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TranscriptSegment {
     /// Segment start time in seconds.
     pub start: f64,
@@ -170,6 +170,7 @@ pub struct TranscriptSegment {
     pub text: String,
     /// Word spans on the same clock as `start`/`end`, when the engine gave
     /// trustworthy ones (#1413). Empty means unknown, never "no words".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<crate::word_timing::WordTiming>,
 }
 
@@ -178,9 +179,9 @@ pub struct TranscriptSegment {
 pub struct TranscribeResult {
     pub text: String,
     pub stats: FilterStats,
-    /// Per-segment timing and clean text. Populated by the whisper and sherpa
-    /// engines; empty for parakeet (which uses a subprocess-based format) and
-    /// for chunked whisper paths (where segments are aggregated into lines).
+    /// Per-segment timing and clean text on the source clock, including
+    /// word-level timings when the engine supplied them (#1413). Populated by
+    /// both single-shot and chunked whisper/sherpa meeting paths.
     pub segments: Vec<TranscriptSegment>,
     /// Language code detected by the ASR engine (e.g. `"en"`, `"es"`).
     /// `None` when the engine did not report a language or when the whisper
@@ -215,10 +216,16 @@ fn prepare_whisper_samples_with_map(
 
 /// The text of a `[m:ss] text` line, or of any line that starts with a
 /// bracketed label.
-#[cfg(any(feature = "whisper", test))]
 fn labelled_text(line: &str) -> Option<&str> {
     let (_, text) = line.trim().strip_prefix('[')?.split_once(']')?;
     Some(text.trim())
+}
+
+/// Format a timestamped transcript line (`[m:ss] text`) from seconds on the
+/// source clock, matching [`crate::diarize`]'s timestamp indexing.
+fn format_timestamped_line(secs: f64, text: &str) -> String {
+    let whole = secs.max(0.0).floor() as u64;
+    format!("[{}:{:02}] {}", whole / 60, whole % 60, text.trim())
 }
 
 /// The whole seconds of the `[m:ss]` label of a line.
@@ -236,7 +243,6 @@ fn label_secs(line: &str) -> Option<u64> {
 /// order. So a line is the next segment when it has the text of that segment.
 /// A changed line or an annotation has no segment and does not use one up:
 /// the lines after it keep their exact times.
-#[cfg(any(feature = "whisper", test))]
 fn line_segments(result: &TranscribeResult) -> Vec<(&str, Option<usize>)> {
     let mut next = 0usize;
     result
@@ -1027,12 +1033,93 @@ fn transcribe_chunk_ranges(
     Ok(finish_chunk_lines(chunks))
 }
 
+/// Shift segment and word timings forward by `offset_secs` onto the source clock.
+pub(crate) fn offset_segments(
+    mut segments: Vec<TranscriptSegment>,
+    offset_secs: f64,
+) -> Vec<TranscriptSegment> {
+    if offset_secs == 0.0 {
+        return segments;
+    }
+    for segment in &mut segments {
+        segment.start += offset_secs;
+        segment.end += offset_secs;
+        for word in &mut segment.words {
+            word.start += offset_secs;
+            word.end += offset_secs;
+        }
+    }
+    segments
+}
+
+/// Shift a chunk's timestamped lines and segments onto the source clock.
+///
+/// Lines that match a segment in `chunk_result.segments` are formatted from
+/// `segment.start + offset_secs` rather than adding `offset_secs` to the
+/// already-floored `[m:ss]` prefix. Without that, a fractional chunk offset
+/// (e.g. a VAD boundary at 10.7s) plus a fractional segment start (1.6s)
+/// would render `[0:11]` while the segment sits at `12.3s` (`0:12`), causing
+/// word-level speaker attribution to miss the segment lookup.
+fn offset_chunk_result(
+    chunk_result: TranscribeResult,
+    offset_secs: f64,
+    chunk_index: usize,
+) -> (Vec<String>, Vec<TranscriptSegment>) {
+    let mut lines = Vec::new();
+    for (line, segment_idx) in line_segments(&chunk_result) {
+        if let Some(idx) = segment_idx {
+            let segment = &chunk_result.segments[idx];
+            lines.push(format_timestamped_line(
+                segment.start + offset_secs,
+                &segment.text,
+            ));
+        } else {
+            lines.extend(offset_timestamped_lines(
+                std::iter::once(line),
+                offset_secs,
+                chunk_index,
+            ));
+        }
+    }
+    let segments = offset_segments(chunk_result.segments, offset_secs);
+    (lines, segments)
+}
+
+/// Keep only the segments whose `[m:ss] text` line survived the cross-chunk
+/// transcript cleanup pipeline, in document order.
+fn correlate_chunk_segments(
+    cleanup_lines: &[String],
+    segments: Vec<TranscriptSegment>,
+) -> Vec<TranscriptSegment> {
+    if segments.is_empty() || cleanup_lines.is_empty() {
+        return Vec::new();
+    }
+    let segment_lines: Vec<String> = segments
+        .iter()
+        .map(|seg| format_timestamped_line(seg.start, &seg.text))
+        .collect();
+    let mut slots: Vec<Option<TranscriptSegment>> = segments.into_iter().map(Some).collect();
+    let mut si = 0usize;
+    let mut kept = Vec::new();
+    for cleaned in cleanup_lines {
+        let Some(found) = segment_lines[si..].iter().position(|line| line == cleaned) else {
+            continue;
+        };
+        if let Some(seg) = slots[si + found].take() {
+            kept.push(seg);
+        }
+        si += found + 1;
+    }
+    kept
+}
+
 /// Timestamped lines from VAD chunks, before the transcript cleanup pipeline.
-/// Line times are on the source clock: `clock_offset` is the source sample at
-/// which `samples` starts. Cleanup looks across chunk boundaries, so it
-/// runs once over the whole recording in [`finish_chunk_lines`].
+/// Line and segment times are on the source clock: `clock_offset` is the source
+/// sample at which `samples` starts. Cleanup looks across chunk boundaries, so
+/// it runs once over the whole recording in [`finish_chunk_lines`].
 pub(crate) struct ChunkLines {
     pub(crate) lines: Vec<String>,
+    pub(crate) segments: Vec<TranscriptSegment>,
     pub(crate) stats: FilterStats,
 }
 
@@ -1083,6 +1170,7 @@ fn transcribe_chunk_lines_reporting(
     let mut session = BatchTranscriptionSession::new(config);
     let mut out = ChunkLines {
         lines: Vec::new(),
+        segments: Vec::new(),
         stats: FilterStats::default(),
     };
 
@@ -1098,6 +1186,7 @@ fn transcribe_chunk_lines_reporting(
         finished(chunk_index, &lines);
         out.add_stats(&lines.stats);
         out.lines.extend(lines.lines);
+        out.segments.extend(lines.segments);
     }
 
     Ok(out)
@@ -1115,6 +1204,7 @@ fn transcribe_one_chunk(
 ) -> Result<ChunkLines, TranscribeError> {
     let mut out = ChunkLines {
         lines: Vec::new(),
+        segments: Vec::new(),
         stats: FilterStats::default(),
     };
     let chunk_samples = &samples[start_sample..end_sample];
@@ -1143,8 +1233,10 @@ fn transcribe_one_chunk(
         Err(error) => return Err(error),
     };
     let chunk_offset_secs = (clock_offset + start_sample) as f64 / 16000.0;
-    out.stats = chunk_result.stats;
-    out.lines = offset_timestamped_lines(chunk_result.text.lines(), chunk_offset_secs, chunk_index);
+    out.stats = chunk_result.stats.clone();
+    let (lines, segments) = offset_chunk_result(chunk_result, chunk_offset_secs, chunk_index);
+    out.lines = lines;
+    out.segments = segments;
     Ok(out)
 }
 
@@ -1153,6 +1245,7 @@ fn transcribe_one_chunk(
 pub(crate) fn finish_chunk_lines(chunks: ChunkLines) -> Option<TranscribeResult> {
     let ChunkLines {
         lines: all_lines,
+        segments,
         stats: mut aggregate,
     } = chunks;
     if all_lines.is_empty() {
@@ -1166,6 +1259,8 @@ pub(crate) fn finish_chunk_lines(chunks: ChunkLines) -> Option<TranscribeResult>
     aggregate.after_noise_markers = cleanup.after(TranscriptCleanupStage::CollapseNoiseMarkers);
     aggregate.after_trailing_trim = cleanup.after(TranscriptCleanupStage::TrimTrailingNoise);
 
+    let segments = correlate_chunk_segments(&cleanup.lines, segments);
+
     let text = if cleanup.lines.is_empty() {
         String::new()
     } else {
@@ -1176,7 +1271,7 @@ pub(crate) fn finish_chunk_lines(chunks: ChunkLines) -> Option<TranscribeResult>
     Some(TranscribeResult {
         text,
         stats: aggregate,
-        segments: vec![],
+        segments,
         detected_language: None,
     })
 }
@@ -1287,6 +1382,7 @@ fn timed_lines(result: &TranscribeResult) -> Vec<crate::decode_groups::TimedText
                     start: segment.start,
                     end: segment.end,
                     text: segment.text.clone(),
+                    words: segment.words.clone(),
                 })
             }
             None => {
@@ -1295,6 +1391,7 @@ fn timed_lines(result: &TranscribeResult) -> Vec<crate::decode_groups::TimedText
                     start,
                     end: start + 1.0,
                     text: labelled_text(line)?.to_owned(),
+                    words: Vec::new(),
                 })
             }
         })
@@ -1371,6 +1468,7 @@ impl MeetingGroupDecoder {
         }
         let mut group_lines = ChunkLines {
             lines: Vec::new(),
+            segments: Vec::new(),
             stats: FilterStats::default(),
         };
         let mut ends = last_chunk_of.into_iter().peekable();
@@ -1383,12 +1481,14 @@ impl MeetingGroupDecoder {
             &mut |chunk, lines| {
                 group_lines.add_stats(&lines.stats);
                 group_lines.lines.extend(lines.lines.iter().cloned());
+                group_lines.segments.extend(lines.segments.iter().cloned());
                 if let Some(&(last, group)) = ends.peek() {
                     if last == chunk {
                         ends.next();
                         finished(group, &group_lines);
                         group_lines = ChunkLines {
                             lines: Vec::new(),
+                            segments: Vec::new(),
                             stats: FilterStats::default(),
                         };
                     }
@@ -7303,5 +7403,106 @@ Hello there.
         assert!(loud_once(&gate_b), "second gate must fire independently");
         assert!(!loud_once(&gate_a));
         assert!(!loud_once(&gate_b));
+    }
+
+    #[test]
+    fn chunk_offset_and_finish_preserve_word_timings_for_speaker_attribution() {
+        use crate::diarize::{apply_speakers_with_segments, DiarizationResult, SpeakerSegment};
+        use crate::word_timing::WordTiming;
+
+        // Chunk starts at a fractional VAD boundary (10.7s) and emits a segment
+        // starting at 1.6s inside the chunk. 1.6 + 10.7 = 12.3s ("0:12"),
+        // whereas flooring 1.6 -> 1.0 before adding 10.7 would yield "0:11" and
+        // cause word-level speaker lookup to miss the segment.
+        let chunk_result = TranscribeResult {
+            text: "[0:01] Alice opens Bob replies\n".to_string(),
+            stats: FilterStats {
+                raw_segments: 1,
+                ..Default::default()
+            },
+            segments: vec![TranscriptSegment {
+                start: 1.6,
+                end: 4.4,
+                text: "Alice opens Bob replies".to_string(),
+                words: vec![
+                    WordTiming {
+                        start: 1.6,
+                        end: 2.1,
+                        text: "Alice".to_string(),
+                    },
+                    WordTiming {
+                        start: 2.2,
+                        end: 2.8,
+                        text: "opens".to_string(),
+                    },
+                    WordTiming {
+                        start: 3.2,
+                        end: 3.7,
+                        text: "Bob".to_string(),
+                    },
+                    WordTiming {
+                        start: 3.8,
+                        end: 4.4,
+                        text: "replies".to_string(),
+                    },
+                ],
+            }],
+            detected_language: None,
+        };
+
+        let (mut lines, mut segments) = offset_chunk_result(chunk_result, 10.7, 0);
+        assert_eq!(lines, vec!["[0:12] Alice opens Bob replies"]);
+        assert_eq!(segments.len(), 1);
+        assert!((segments[0].start - 12.3).abs() < 1e-6);
+        assert!((segments[0].words[2].start - 13.9).abs() < 1e-6);
+
+        // A hallucination loop (3+ consecutive identical lines) across chunks is
+        // collapsed with an annotation line by cleanup; correlate_chunk_segments
+        // must drop the removed duplicates' segments and skip the annotation.
+        lines.push("[0:12] Alice opens Bob replies".to_string());
+        segments.push(segments[0].clone());
+        lines.push("[0:12] Alice opens Bob replies".to_string());
+        segments.push(segments[0].clone());
+
+        let finished = finish_chunk_lines(ChunkLines {
+            lines,
+            segments,
+            stats: FilterStats {
+                raw_segments: 3,
+                ..Default::default()
+            },
+        })
+        .expect("non-empty chunk lines produce a TranscribeResult");
+
+        assert_eq!(
+            finished.text,
+            "[0:12] Alice opens Bob replies\n[...] [repeated audio removed - 2 identical segments collapsed]\n"
+        );
+        assert_eq!(finished.segments.len(), 1);
+        assert_eq!(finished.segments[0].words.len(), 4);
+
+        let diarization = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".to_string(),
+                    start: 12.0,
+                    end: 13.7,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_2".to_string(),
+                    start: 13.7,
+                    end: 16.0,
+                },
+            ],
+            num_speakers: 2,
+            ..Default::default()
+        };
+
+        let labeled =
+            apply_speakers_with_segments(&finished.text, &finished.segments, &diarization);
+        assert_eq!(
+            labeled,
+            "[SPEAKER_1 0:12] Alice opens\n[SPEAKER_2 0:13] Bob replies\n[...] [repeated audio removed - 2 identical segments collapsed]\n"
+        );
     }
 }

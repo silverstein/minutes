@@ -8727,7 +8727,7 @@ fn setup_plan_for(
         SetupPlan {
             whisper_model: configured_model.into(),
             install_sherpa: false,
-            reason: format!("this Apple Silicon build includes sherpa but its plugin is missing, so setup will keep Whisper {configured_model}. Install `minutes-macos-arm64-sherpa.tar.gz` or the signed desktop app to get the plugin and Parakeet v3."),
+            reason: format!("this Apple Silicon build includes sherpa but its plugin is missing, so setup will keep Whisper {configured_model}. Install `minutes-macos-arm64-sherpa-shared.tar.gz` or the signed desktop app to get the plugin and Parakeet v3."),
         }
     } else {
         SetupPlan {
@@ -9363,7 +9363,7 @@ fn cmd_setup_sherpa(config: &Config, select_sherpa: bool) -> Result<()> {
              Parakeet v3. Nothing was downloaded and your config was not changed.\n\n\
              The Homebrew formula builds without it today, so `brew install` produces such a \
              build. To use sherpa, install the signed desktop app or \
-             `minutes-macos-arm64-sherpa.tar.gz` from a release, or build from source with \
+             `minutes-macos-arm64-sherpa-shared.tar.gz` from a release, or build from source with \
              `cargo install --path crates/cli --features engine-sherpa`.\n\n\
              Whisper handles multilingual audio in the meantime: `minutes setup --model large-v3`."
         );
@@ -9418,7 +9418,7 @@ fn cmd_setup_sherpa(config: &Config, select_sherpa: bool) -> Result<()> {
     if select_sherpa && !minutes_core::sherpa_plugin::plugin_available() {
         eprintln!(
             "Note: the sherpa plugin library is not installed, so transcription falls back to \
-             whisper until it is. Install `minutes-macos-arm64-sherpa.tar.gz` or the signed \
+             whisper until it is. Install `minutes-macos-arm64-sherpa-shared.tar.gz` or the signed \
              desktop app, or build `crates/sherpa-plugin`."
         );
     }
@@ -11680,7 +11680,7 @@ life (qmd://life/)
         assert!(!plugin_missing.install_sherpa);
         assert!(plugin_missing
             .reason
-            .contains("minutes-macos-arm64-sherpa.tar.gz"));
+            .contains("minutes-macos-arm64-sherpa-shared.tar.gz"));
         assert!(plugin_missing.reason.contains("desktop app"));
 
         let fallback = setup_plan_for(None, "large-v3", false, false);

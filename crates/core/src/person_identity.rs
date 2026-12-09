@@ -862,6 +862,7 @@ mod tests {
             slug: "dan-benamoz".into(),
             label: "Dan Benamoz".into(),
             aliases: vec!["Dan".into(), "dan".into()],
+            provenance: vec![],
         }]
     }
 
@@ -889,11 +890,13 @@ mod tests {
                     slug: "dan-benamoz".into(),
                     label: "Dan Benamoz".into(),
                     aliases: vec!["Dan".into(), "DB".into(), "Daniel".into()],
+                    provenance: vec![],
                 },
                 EntityRef {
                     slug: "dan-smith".into(),
                     label: "Dan Smith".into(),
                     aliases: vec!["Dan".into()],
+                    provenance: vec![],
                 },
             ],
             ["Dan", "Dan Benamoz", "DB"],
@@ -918,11 +921,13 @@ mod tests {
                     slug: "dan-benamoz".into(),
                     label: "Dan Benamoz".into(),
                     aliases: vec!["Dan".into()],
+                    provenance: vec![],
                 },
                 EntityRef {
                     slug: "dan-smith".into(),
                     label: "Dan Smith".into(),
                     aliases: vec!["Dan".into()],
+                    provenance: vec![],
                 },
             ],
             ["Dan"],
@@ -940,11 +945,13 @@ mod tests {
                 slug: "alex-north".into(),
                 label: "Alex".into(),
                 aliases: vec!["A".into()],
+                provenance: vec![],
             },
             EntityRef {
                 slug: "alex-south".into(),
                 label: "Alex".into(),
                 aliases: vec!["A".into()],
+                provenance: vec![],
             },
         ];
         let resolver = PersonCanonicalizer::new(&entities, std::iter::empty::<&str>());
@@ -966,11 +973,13 @@ mod tests {
                 slug: "alex-rivera".into(),
                 label: "Alex".into(),
                 aliases: vec![],
+                provenance: vec![],
             },
             EntityRef {
                 slug: "alice-jones".into(),
                 label: "Alice Jones".into(),
                 aliases: vec!["Alex".into()],
+                provenance: vec![],
             },
         ];
         let resolver = PersonCanonicalizer::new(
@@ -1295,6 +1304,7 @@ mod tests {
             slug: "geert-speaker-0".into(),
             label: "Geert speaker 0".into(),
             aliases: vec![],
+            provenance: vec![],
         };
         let identity = normalize_entity_identity(&entity).expect("should produce identity");
         assert_eq!(identity.slug, "geert");
@@ -1307,6 +1317,7 @@ mod tests {
                 slug: bad.into(),
                 label: String::new(),
                 aliases: vec![],
+                provenance: vec![],
             };
             assert!(
                 normalize_entity_identity(&entity).is_none(),
@@ -1321,6 +1332,7 @@ mod tests {
             slug: "junlei-tech-lead".into(),
             label: "Junlei, tech lead".into(),
             aliases: vec![],
+            provenance: vec![],
         };
         let identity = normalize_entity_identity(&entity).expect("should produce identity");
         assert_eq!(identity.slug, "junlei");
@@ -1333,6 +1345,7 @@ mod tests {
             slug: "junrei-core-team".into(),
             label: "Junrei (core team)".into(),
             aliases: vec![],
+            provenance: vec![],
         };
         let identity = normalize_entity_identity(&entity).expect("should produce identity");
         assert_eq!(identity.slug, "junrei");
@@ -1345,6 +1358,7 @@ mod tests {
             slug: "junlei-tech-lead".into(),
             label: "Junlei Tech Lead".into(),
             aliases: vec![],
+            provenance: vec![],
         };
         let identity = normalize_entity_identity(&entity).expect("should produce identity");
         assert_eq!(identity.slug, "junlei");
@@ -1357,6 +1371,7 @@ mod tests {
             slug: "junlei-tech-lead".into(),
             label: "".into(),
             aliases: vec![],
+            provenance: vec![],
         };
         let identity = normalize_entity_identity(&entity).expect("should produce identity");
         assert_eq!(identity.slug, "junlei");
@@ -1368,6 +1383,7 @@ mod tests {
             slug: "dan-benamoz".into(),
             label: "Dan Benamoz".into(),
             aliases: vec!["Dan".into()],
+            provenance: vec![],
         };
         let identity = normalize_entity_identity(&entity).expect("should produce identity");
         assert_eq!(identity.slug, "dan-benamoz");
@@ -1381,11 +1397,13 @@ mod tests {
                 slug: "junlei-tech-lead".into(),
                 label: "Junlei, tech lead".into(),
                 aliases: vec![],
+                provenance: vec![],
             },
             EntityRef {
                 slug: "junrei-core-team".into(),
                 label: "Junrei (core team)".into(),
                 aliases: vec![],
+                provenance: vec![],
             },
         ];
         let resolver = PersonCanonicalizer::new(&entities, ["Junlei", "Junrei"]);

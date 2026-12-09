@@ -7,9 +7,9 @@
 //!    Conservative prompt: "only extract explicitly stated facts, never infer."
 
 use crate::knowledge::{Confidence, Fact, PersonFacts};
-use crate::markdown::Frontmatter;
+use crate::markdown::{Frontmatter, PersonProvenance};
 use crate::person_identity::{PersonCanonicalizer, PersonIdentity};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Extract facts from structured frontmatter only (phase 1 — zero hallucination risk).
 /// This is the default mode when `[knowledge] engine = "none"`.
@@ -24,6 +24,24 @@ pub fn extract_from_frontmatter(fm: &Frontmatter, meeting_path: &str) -> Vec<Per
 
     let canonical_people = build_canonical_person_index(fm);
     let mut person_map: HashMap<String, PersonFacts> = HashMap::new();
+
+    // Build speaker/invite provenance index when entities carry explicit
+    // provenance (#1052, #1497). Legacy files without provenance keep existing
+    // Strong-confidence behavior on `attendees`.
+    let mut spoke_slugs: HashSet<String> = HashSet::new();
+    let mut invited_slugs: HashSet<String> = HashSet::new();
+    for entity in &fm.entities.people {
+        let Some(identity) = canonical_people.resolve_entity(entity) else {
+            continue;
+        };
+        if entity.provenance.contains(&PersonProvenance::Spoke) {
+            spoke_slugs.insert(identity.slug.clone());
+        }
+        if entity.provenance.contains(&PersonProvenance::Invited) {
+            invited_slugs.insert(identity.slug);
+        }
+    }
+    let has_confirmed_speakers = !spoke_slugs.is_empty();
 
     // Extract from action_items (high-value: explicit assignee + task)
     for item in &fm.action_items {
@@ -73,10 +91,22 @@ pub fn extract_from_frontmatter(fm: &Frontmatter, meeting_path: &str) -> Vec<Per
                 .as_deref()
                 .map(|t| format!(" [{}]", t))
                 .unwrap_or_default();
+            // #1052: When confirmed speaker attribution exists for this call,
+            // only speakers get Strong decision attribution; calendar-only
+            // invitees who did not speak get Inferred so quiet/absent invitees
+            // are not asserted as confirmed parties to decisions.
+            let confidence = if has_confirmed_speakers
+                && !spoke_slugs.contains(&identity.slug)
+                && invited_slugs.contains(&identity.slug)
+            {
+                Confidence::Inferred
+            } else {
+                Confidence::Strong
+            };
             entry.facts.push(Fact {
                 text: format!("Decision{}: {}", topic_str, decision.text),
                 category: "decision".into(),
-                confidence: Confidence::Strong,
+                confidence,
                 source_meeting: meeting_slug.clone(),
                 source_date: date.clone(),
             });
@@ -110,24 +140,38 @@ pub fn extract_from_frontmatter(fm: &Frontmatter, meeting_path: &str) -> Vec<Per
         // Only create the entry if they don't already have facts from above.
         // Avoids cluttering with "was in meeting" for people we already have richer data on.
         if !person_map.contains_key(&identity.slug) {
-            let attended = attending.contains(&identity.slug);
+            let spoke = entity.provenance.contains(&PersonProvenance::Spoke)
+                || spoke_slugs.contains(&identity.slug);
+            let invited_only = !spoke
+                && has_confirmed_speakers
+                && (entity.provenance.contains(&PersonProvenance::Invited)
+                    || invited_slugs.contains(&identity.slug));
+            let attended = spoke || (!invited_only && attending.contains(&identity.slug));
+            let (text, confidence) = if attended {
+                (
+                    format!("Attended meeting: {}", fm.title),
+                    Confidence::Strong,
+                )
+            } else if invited_only {
+                (
+                    format!("Invited to meeting: {}", fm.title),
+                    Confidence::Inferred,
+                )
+            } else {
+                (
+                    format!("Mentioned in meeting: {}", fm.title),
+                    Confidence::Inferred,
+                )
+            };
             person_map.insert(
                 identity.slug.clone(),
                 PersonFacts {
                     slug: identity.slug.clone(),
                     name: identity.name.clone(),
                     facts: vec![Fact {
-                        text: if attended {
-                            format!("Attended meeting: {}", fm.title)
-                        } else {
-                            format!("Mentioned in meeting: {}", fm.title)
-                        },
+                        text,
                         category: "context".into(),
-                        confidence: if attended {
-                            Confidence::Strong
-                        } else {
-                            Confidence::Inferred
-                        },
+                        confidence,
                         source_meeting: meeting_slug.clone(),
                         source_date: date.clone(),
                     }],
@@ -225,11 +269,13 @@ mod tests {
                         slug: "mat".into(),
                         label: "Mat".into(),
                         aliases: vec![],
+                        provenance: vec![],
                     },
                     EntityRef {
                         slug: "dan-benamoz".into(),
                         label: "Dan Benamoz".into(),
                         aliases: vec!["Dan".into(), "dan".into()],
+                        provenance: vec![],
                     },
                 ],
                 projects: vec![],
@@ -293,6 +339,7 @@ mod tests {
             slug: "marcus".into(),
             label: "Marcus".into(),
             aliases: vec![],
+            provenance: vec![],
         });
 
         let results = extract_from_frontmatter(&fm, "2026-04-03-strategy.md");
@@ -336,6 +383,7 @@ mod tests {
             slug: "priya".into(),
             label: "Priya".into(),
             aliases: vec![],
+            provenance: vec![],
         });
 
         let results = extract_from_frontmatter(&fm, "2026-04-03-strategy.md");
@@ -413,6 +461,7 @@ mod tests {
             slug: "jex-musa".into(),
             label: "Jex Musa".into(),
             aliases: vec![],
+            provenance: vec![],
         });
 
         let results = extract_from_frontmatter(&fm, "test.md");
@@ -449,11 +498,13 @@ mod tests {
                 slug: "dan-benamoz".into(),
                 label: "Dan Benamoz".into(),
                 aliases: vec![],
+                provenance: vec![],
             },
             EntityRef {
                 slug: "dan-smith".into(),
                 label: "Dan Smith".into(),
                 aliases: vec![],
+                provenance: vec![],
             },
         ];
         let identities = build_canonical_person_index(&fm);
@@ -461,5 +512,66 @@ mod tests {
         let fallback = resolve_person_identity("Dan", &identities).expect("fallback identity");
         assert_eq!(fallback.slug, "dan");
         assert_eq!(fallback.name, "Dan");
+    }
+
+    #[test]
+    fn invited_only_attendee_gets_inferred_decision_and_invited_fact_when_speakers_confirmed() {
+        // Issue #1052: When confirmed speaker attribution exists, a calendar
+        // invitee who did not speak must not receive Strong decision or
+        // Attended claims.
+        let mut fm = test_frontmatter();
+        fm.action_items.clear();
+        fm.attendees = vec!["Mat".into(), "Dan".into(), "Priya".into()];
+        fm.entities.people = vec![
+            EntityRef {
+                slug: "mat".into(),
+                label: "Mat".into(),
+                aliases: vec![],
+                provenance: vec![PersonProvenance::Invited, PersonProvenance::Spoke],
+            },
+            EntityRef {
+                slug: "dan-benamoz".into(),
+                label: "Dan Benamoz".into(),
+                aliases: vec!["Dan".into()],
+                provenance: vec![PersonProvenance::Invited],
+            },
+            EntityRef {
+                slug: "priya".into(),
+                label: "Priya".into(),
+                aliases: vec![],
+                provenance: vec![PersonProvenance::Invited],
+            },
+            EntityRef {
+                slug: "marcus".into(),
+                label: "Marcus".into(),
+                aliases: vec![],
+                provenance: vec![PersonProvenance::Mentioned],
+            },
+        ];
+
+        let results = extract_from_frontmatter(&fm, "2026-04-03-strategy.md");
+
+        let mat = results.iter().find(|pf| pf.slug == "mat").unwrap();
+        assert_eq!(mat.facts[0].category, "decision");
+        assert_eq!(mat.facts[0].confidence, Confidence::Strong);
+
+        let dan = results.iter().find(|pf| pf.slug == "dan-benamoz").unwrap();
+        assert_eq!(dan.facts[0].category, "decision");
+        assert_eq!(dan.facts[0].confidence, Confidence::Inferred);
+
+        // Now clear decisions to verify the presence fact for an invited-only person.
+        fm.decisions.clear();
+        let presence = extract_from_frontmatter(&fm, "2026-04-03-strategy.md");
+        let mat_p = presence.iter().find(|pf| pf.slug == "mat").unwrap();
+        assert!(mat_p.facts[0].text.starts_with("Attended meeting"));
+        assert_eq!(mat_p.facts[0].confidence, Confidence::Strong);
+
+        let priya_p = presence.iter().find(|pf| pf.slug == "priya").unwrap();
+        assert!(priya_p.facts[0].text.starts_with("Invited to meeting"));
+        assert_eq!(priya_p.facts[0].confidence, Confidence::Inferred);
+
+        let marcus_p = presence.iter().find(|pf| pf.slug == "marcus").unwrap();
+        assert!(marcus_p.facts[0].text.starts_with("Mentioned in meeting"));
+        assert_eq!(marcus_p.facts[0].confidence, Confidence::Inferred);
     }
 }

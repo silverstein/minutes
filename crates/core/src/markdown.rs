@@ -1513,12 +1513,32 @@ impl EntityLinks {
     }
 }
 
+/// How a person entity is known to relate to this meeting (#1052, #1497).
+///
+/// Multiple values can apply to the same person (for example `[invited, spoke]`
+/// when a calendar invitee was also confirmed as a high-confidence speaker).
+/// Omitted on project entities and legacy frontmatter files.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonProvenance {
+    /// Listed on the matched calendar invite.
+    Invited,
+    /// Attributed as a high-confidence speaker in the transcript.
+    Spoke,
+    /// Named only in summary/action-item/intent extraction without invite or speaker evidence.
+    Mentioned,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EntityRef {
     pub slug: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<PersonProvenance>,
 }
 
 /// A structured action item extracted from a meeting.
@@ -3684,11 +3704,13 @@ mod tests {
                 slug: "sarah-chen".into(),
                 label: "Alex Chen".into(),
                 aliases: vec!["sarah".into()],
+                provenance: vec![PersonProvenance::Invited, PersonProvenance::Spoke],
             }],
             projects: vec![EntityRef {
                 slug: "pricing-review".into(),
                 label: "Pricing Review".into(),
                 aliases: vec!["pricing".into()],
+                provenance: vec![],
             }],
         };
 
@@ -3697,6 +3719,9 @@ mod tests {
         assert!(content.contains("entities:"));
         assert!(content.contains("slug: sarah-chen"));
         assert!(content.contains("label: Alex Chen"));
+        assert!(content.contains("provenance:"));
+        assert!(content.contains("- invited"));
+        assert!(content.contains("- spoke"));
         assert!(content.contains("slug: pricing-review"));
     }
 

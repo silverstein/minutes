@@ -5344,7 +5344,7 @@ fn write_transcript_artifact_with_authority(
         }
     });
 
-    let entities = build_entity_links(
+    let mut entities = build_entity_links(
         &auto_title,
         context.pre_context.as_deref(),
         &attendees,
@@ -5354,6 +5354,7 @@ fn write_transcript_artifact_with_authority(
         &[],
         Some(&config.identity),
     );
+    annotate_person_provenance(&mut entities, &attendees, &[], Some(&config.identity));
     let people = entities
         .people
         .iter()
@@ -5982,6 +5983,12 @@ where
     if let Some(resolver) = self_references.as_ref() {
         resolver.canonicalize_entities(&mut entities);
     }
+    annotate_person_provenance(
+        &mut entities,
+        &artifact.frontmatter.attendees,
+        &speaker_map,
+        Some(&config.identity),
+    );
     log_structured_llm_step(
         "entity_extract",
         diagnostic_audio_path,
@@ -6760,6 +6767,12 @@ where
     if let Some(resolver) = self_references.as_ref() {
         resolver.canonicalize_entities(&mut entities);
     }
+    annotate_person_provenance(
+        &mut entities,
+        &calendar_attendees,
+        &speaker_map,
+        Some(&config.identity),
+    );
     log_structured_llm_step(
         "entity_extract",
         diagnostic_audio_path,
@@ -9085,6 +9098,7 @@ pub(crate) fn build_entity_links(
     if let Some(identity) = identity {
         fold_user_identity(&mut people, identity);
     }
+    fold_unambiguous_first_names(&mut people, identity);
 
     for decision in decisions {
         if crate::summary_semantics::is_absence_item("decisions", &decision.text) {
@@ -9111,6 +9125,7 @@ pub(crate) fn build_entity_links(
                 slug,
                 label,
                 aliases: aliases.into_iter().collect(),
+                provenance: vec![],
             })
             .collect(),
         projects: projects
@@ -9119,8 +9134,188 @@ pub(crate) fn build_entity_links(
                 slug,
                 label,
                 aliases: aliases.into_iter().collect(),
+                provenance: vec![],
             })
             .collect(),
+    }
+}
+
+/// Fold a bare single-segment first-name entity (`alex`) onto a multi-segment
+/// entity (`alex-wu`) ONLY when `alex-wu` is the unique `alex-*` person in this
+/// meeting (#1497).
+///
+/// Obeys "a wrong merge is worse than none": if both `alex-wu` and `alex-kim`
+/// appear in the same meeting, or if the prefix is a 1-character initial or
+/// non-person token, nothing is merged. Never overrides the configured
+/// `identity.name` canonical slug (which `fold_user_identity` handles first).
+fn fold_unambiguous_first_names(
+    people: &mut BTreeMap<String, (String, BTreeSet<String>)>,
+    identity: Option<&IdentityConfig>,
+) {
+    let protected_user_slug = identity
+        .and_then(|id| id.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(slugify);
+
+    let mut targets_by_first: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for slug in people.keys() {
+        let Some((first, rest)) = slug.split_once('-') else {
+            continue;
+        };
+        if rest.is_empty()
+            || first.chars().count() < 2
+            || !first.chars().all(char::is_alphabetic)
+            || !is_plausible_person_name(first)
+        {
+            continue;
+        }
+        targets_by_first
+            .entry(first.to_string())
+            .or_default()
+            .push(slug.clone());
+    }
+
+    let folds: Vec<(String, String)> = targets_by_first
+        .into_iter()
+        .filter_map(|(first, targets)| {
+            if targets.len() != 1 || !people.contains_key(&first) {
+                return None;
+            }
+            if protected_user_slug.as_deref() == Some(first.as_str()) {
+                return None;
+            }
+            Some((first, targets[0].clone()))
+        })
+        .collect();
+
+    for (short_slug, target_slug) in folds {
+        if let Some((short_label, short_aliases)) = people.remove(&short_slug) {
+            if let Some(target) = people.get_mut(&target_slug) {
+                target.1.insert(short_label.to_lowercase());
+                target.1.extend(short_aliases);
+            }
+        }
+    }
+}
+
+/// Tag each person in `entities.people` with provenance (`invited`, `spoke`, or
+/// `mentioned`) based on trusted calendar invitees and high-confidence speaker
+/// attributions (#1052, #1497).
+///
+/// A person matched to both a calendar invitee and a high-confidence speaker
+/// carries `[invited, spoke]`. Anyone matched to neither carries `[mentioned]`.
+pub(crate) fn annotate_person_provenance(
+    entities: &mut markdown::EntityLinks,
+    calendar_attendees: &[String],
+    speaker_map: &[diarize::SpeakerAttribution],
+    identity: Option<&IdentityConfig>,
+) {
+    use markdown::PersonProvenance;
+
+    if entities.people.is_empty() {
+        return;
+    }
+
+    fn collect_evidence_keys(
+        raw_list: &[String],
+        identity: Option<&IdentityConfig>,
+    ) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        let user_slug = identity
+            .and_then(|id| id.name.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(slugify);
+        let user_alias_keys: BTreeSet<String> = identity
+            .map(|id| {
+                id.all_user_aliases()
+                    .into_iter()
+                    .flat_map(|alias| {
+                        let canonical = strip_contamination(strip_email_domain(
+                            strip_name_disambiguation(alias.trim()),
+                        ));
+                        let mut out = vec![alias.trim().to_lowercase()];
+                        if !canonical.is_empty() {
+                            out.push(canonical.to_lowercase());
+                            out.push(slugify(canonical));
+                        }
+                        out
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for raw in raw_list {
+            for reference in crate::person_identity::split_person_references(raw) {
+                let trimmed = reference.trim().trim_start_matches('@').trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_lowercase();
+                keys.insert(lower.clone());
+                let name_part = strip_email_domain(strip_name_disambiguation(trimmed)).trim();
+                let canonical = strip_contamination(name_part);
+                if !canonical.is_empty() {
+                    let canonical_lower = canonical.to_lowercase();
+                    let slug = slugify(canonical);
+                    keys.insert(canonical_lower.clone());
+                    if !slug.is_empty() {
+                        keys.insert(slug.clone());
+                    }
+                    if let Some(ref u_slug) = user_slug {
+                        if user_alias_keys.contains(&lower)
+                            || user_alias_keys.contains(&canonical_lower)
+                            || user_alias_keys.contains(&slug)
+                        {
+                            keys.insert(u_slug.clone());
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    let invited_keys = collect_evidence_keys(calendar_attendees, identity);
+    let high_speakers: Vec<String> = speaker_map
+        .iter()
+        .filter(|attribution| attribution.confidence == diarize::Confidence::High)
+        .map(|attribution| attribution.name.clone())
+        .collect();
+    let spoke_keys = collect_evidence_keys(&high_speakers, identity);
+
+    for entity in &mut entities.people {
+        let mut entity_keys = BTreeSet::new();
+        entity_keys.insert(entity.slug.clone());
+        entity_keys.insert(entity.label.to_lowercase());
+        let label_slug = slugify(&entity.label);
+        if !label_slug.is_empty() {
+            entity_keys.insert(label_slug);
+        }
+        for alias in &entity.aliases {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() {
+                entity_keys.insert(trimmed.to_lowercase());
+                let slug = slugify(trimmed);
+                if !slug.is_empty() {
+                    entity_keys.insert(slug);
+                }
+            }
+        }
+
+        let mut provenance = Vec::new();
+        if entity_keys.iter().any(|key| invited_keys.contains(key)) {
+            provenance.push(PersonProvenance::Invited);
+        }
+        if entity_keys.iter().any(|key| spoke_keys.contains(key)) {
+            provenance.push(PersonProvenance::Spoke);
+        }
+        if provenance.is_empty() {
+            provenance.push(PersonProvenance::Mentioned);
+        }
+        entity.provenance = provenance;
     }
 }
 
@@ -9288,6 +9483,7 @@ fn add_single_person_entity(
     }
 
     let name_part = strip_email_domain(strip_name_disambiguation(&trimmed)).trim();
+    let had_email_domain = name_part != strip_name_disambiguation(&trimmed).trim();
     // Strip role/title and diarization speaker-label contamination (to a fixpoint),
     // then reject non-person tokens (groups/roles/generics) before creating the
     // entity (#385).
@@ -9296,11 +9492,7 @@ fn add_single_person_entity(
         return;
     }
 
-    let label = canonical
-        .split_whitespace()
-        .map(capitalize_token)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let label = format_person_entity_label(canonical, had_email_domain);
     let slug = slugify(&label);
     if slug.is_empty() {
         return;
@@ -9333,6 +9525,35 @@ fn strip_name_disambiguation(s: &str) -> &str {
         return head.trim_end();
     }
     s
+}
+
+/// Format a canonical person label, expanding purely-alphabetic dotted or
+/// underscored email local parts (`alex.wu` → `"Alex Wu"`) so calendar email
+/// invitees render cleanly alongside spoken names while their raw email and
+/// local part stay preserved in `aliases` (#1497).
+fn format_person_entity_label(canonical: &str, had_email_domain: bool) -> String {
+    if had_email_domain
+        && !canonical.contains(char::is_whitespace)
+        && (canonical.contains('.') || canonical.contains('_'))
+    {
+        let parts: Vec<&str> = canonical.split(['.', '_']).collect();
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .all(|part| part.chars().count() >= 2 && part.chars().all(char::is_alphabetic))
+        {
+            return parts
+                .into_iter()
+                .map(capitalize_token)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+    canonical
+        .split_whitespace()
+        .map(capitalize_token)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// If the string is an email address (`local@domain.tld`), return just the
@@ -12826,6 +13047,131 @@ mod tests {
             alex.aliases.iter().any(|a| a == "alex / alexander"),
             "original slash form preserved as alias: {:?}",
             alex.aliases
+        );
+    }
+
+    #[test]
+    fn build_entity_links_folds_unambiguous_dotted_email_and_first_name() {
+        // #1497 part 3: `alex.wu@example.org` + spoken `Alex` + `Alex（錄音者）`
+        // collapse into a single `alex-wu` entity with clean label `Alex Wu`
+        // when only one `alex-*` person appears in the meeting.
+        let entities = build_entity_links(
+            "Quarterly Review",
+            None,
+            &[
+                "alex.wu@example.org".into(),
+                "Alex".into(),
+                "Alex（錄音者）".into(),
+                "李四／lisi".into(),
+                "全體".into(),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+        );
+
+        let slugs: Vec<&str> = entities.people.iter().map(|e| e.slug.as_str()).collect();
+        assert_eq!(
+            slugs,
+            vec!["alex-wu", "李四"],
+            "unexpected slugs: {:?}",
+            slugs
+        );
+
+        let alex = entities
+            .people
+            .iter()
+            .find(|e| e.slug == "alex-wu")
+            .unwrap();
+        assert_eq!(alex.label, "Alex Wu");
+        assert!(alex.aliases.iter().any(|a| a == "alex"));
+        assert!(alex.aliases.iter().any(|a| a == "alex.wu@example.org"));
+    }
+
+    #[test]
+    fn build_entity_links_never_folds_first_name_when_multiple_matches_exist() {
+        // Proven decision: a wrong merge is worse than none. Two Alexes in the
+        // same meeting must keep `alex`, `alex-kim`, and `alex-wu` separate.
+        let entities = build_entity_links(
+            "Sync",
+            None,
+            &[
+                "alex.wu@example.org".into(),
+                "alex.kim@example.org".into(),
+                "Alex".into(),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+        );
+
+        let slugs: Vec<&str> = entities.people.iter().map(|e| e.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["alex", "alex-kim", "alex-wu"]);
+    }
+
+    #[test]
+    fn annotate_person_provenance_distinguishes_invited_spoke_and_mentioned() {
+        use markdown::PersonProvenance;
+
+        let calendar_attendees = vec![
+            "alex.wu@example.org".to_string(),
+            "dana@example.org".to_string(),
+        ];
+        let merged_attendees = vec![
+            "alex.wu@example.org".to_string(),
+            "dana@example.org".to_string(),
+            "Alex".to_string(),
+            "王五（被提及）".to_string(),
+            "Sam".to_string(),
+        ];
+        let speaker_map = vec![
+            diarize::SpeakerAttribution {
+                speaker_label: "SPEAKER_0".into(),
+                name: "Alex".into(),
+                confidence: diarize::Confidence::High,
+                source: diarize::AttributionSource::Enrollment,
+            },
+            diarize::SpeakerAttribution {
+                speaker_label: "SPEAKER_1".into(),
+                name: "Sam".into(),
+                confidence: diarize::Confidence::High,
+                source: diarize::AttributionSource::Manual,
+            },
+        ];
+
+        let mut entities = build_entity_links(
+            "Design Review",
+            None,
+            &merged_attendees,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        annotate_person_provenance(&mut entities, &calendar_attendees, &speaker_map, None);
+
+        let by_slug = |slug: &str| {
+            entities
+                .people
+                .iter()
+                .find(|e| e.slug == slug)
+                .unwrap_or_else(|| panic!("missing person {slug}"))
+        };
+
+        assert_eq!(
+            by_slug("alex-wu").provenance,
+            vec![PersonProvenance::Invited, PersonProvenance::Spoke]
+        );
+        assert_eq!(by_slug("dana").provenance, vec![PersonProvenance::Invited]);
+        assert_eq!(by_slug("sam").provenance, vec![PersonProvenance::Spoke]);
+        assert_eq!(
+            by_slug("王五").provenance,
+            vec![PersonProvenance::Mentioned]
         );
     }
 

@@ -25,6 +25,193 @@ pub(super) struct Clustered {
     pub embeddings: Vec<Vec<f32>>,
 }
 
+pub(super) struct RefinedClusters {
+    /// Assigned core-cluster root for each core observation, or `None` when a
+    /// tiny outlier shard abstained to `UNKNOWN`.
+    pub core_roots: Vec<Option<usize>>,
+    /// Whether each core observation remained in its original core cluster
+    /// (reassigned shards do not supply enrollment/recognition evidence).
+    pub core_evidence: Vec<bool>,
+    /// Assigned core-cluster root for each short-turn candidate, or `None`
+    /// when abstaining to `UNKNOWN`.
+    pub short_roots: Vec<Option<usize>>,
+    /// Frozen core cluster centroids indexed by root.
+    pub embeddings: Vec<Vec<f32>>,
+}
+
+/// Minimum core observations in a meeting before outlier-shard consolidation
+/// activates. Short recordings keep every cluster so a brief second speaker in
+/// a short call is never consolidated.
+const MIN_CORE_OBS_FOR_SHARD_CONSOLIDATION: usize = 15;
+/// A cluster with at least this many core observations (or at least
+/// [`SHARD_MAX_SPEECH_SHARE`] of total reliable clean speech) is a major
+/// speaker and is never consolidated.
+const MIN_MAJOR_CLUSTER_OBS: usize = 3;
+const SHARD_MAX_SPEECH_SHARE: f64 = 0.03;
+/// Minimum cosine similarity for reassigning a shard observation to a
+/// window-compatible major cluster; below this it abstains to `UNKNOWN`.
+const SHARD_REASSIGN_MIN_SIM: f32 = 0.25;
+/// Strict similarity floor and runner-up margin for assigning a short clean
+/// turn (`0.6..1.5s`) to an already-formed frozen speaker cluster.
+const SHORT_ASSIGN_MIN_SIM: f32 = 0.30;
+const SHORT_ASSIGN_MARGIN: f32 = 0.08;
+
+/// Post-clustering refinement (#1508):
+/// 1. On multi-minute meetings (`observations.len() >= 15`), consolidate tiny
+///    outlier shards (`< 3` observations and `< 3%` of reliable clean speech)
+///    into their best window-compatible major cluster when cosine similarity
+///    meets [`SHARD_REASSIGN_MIN_SIM`], or abstain to `UNKNOWN` otherwise.
+/// 2. Assign short clean turns (`short_observations`) to frozen core centroids
+///    only when a window-compatible speaker clears [`SHORT_ASSIGN_MIN_SIM`]
+///    and beats the runner-up by at least [`SHORT_ASSIGN_MARGIN`].
+///
+/// Neither stage mutates core centroids or creates new speaker labels.
+pub(super) fn refine_and_assign_short_turns(
+    observations: &[Observation],
+    short_observations: &[Observation],
+    clustered: Clustered,
+) -> RefinedClusters {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let n = observations.len();
+    let mut core_roots: Vec<Option<usize>> = clustered.roots.iter().copied().map(Some).collect();
+    let mut core_evidence = vec![true; n];
+
+    let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut cluster_windows: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut cluster_secs: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut total_core_secs = 0.0_f64;
+
+    for (idx, &root) in clustered.roots.iter().enumerate() {
+        members.entry(root).or_default().push(idx);
+        cluster_windows
+            .entry(root)
+            .or_default()
+            .insert(observations[idx].window);
+        *cluster_secs.entry(root).or_insert(0.0) += observations[idx].seconds;
+        total_core_secs += observations[idx].seconds;
+    }
+
+    // Stage 2A: consolidate tiny outlier shards on multi-minute meetings.
+    if n >= MIN_CORE_OBS_FOR_SHARD_CONSOLIDATION {
+        let min_major_secs = total_core_secs * SHARD_MAX_SPEECH_SHARE;
+        let major: Vec<usize> = members
+            .iter()
+            .filter_map(|(&root, idxs)| {
+                let secs = cluster_secs.get(&root).copied().unwrap_or(0.0);
+                (idxs.len() >= MIN_MAJOR_CLUSTER_OBS || secs >= min_major_secs).then_some(root)
+            })
+            .collect();
+
+        if !major.is_empty() {
+            let shards: Vec<usize> = members
+                .keys()
+                .copied()
+                .filter(|root| !major.contains(root))
+                .collect();
+
+            for shard in shards {
+                cluster_windows.remove(&shard);
+                if let Some(shard_members) = members.get(&shard) {
+                    for &obs_idx in shard_members {
+                        core_evidence[obs_idx] = false;
+                        let window = observations[obs_idx].window;
+                        let best = major
+                            .iter()
+                            .copied()
+                            .filter(|mc| {
+                                !cluster_windows
+                                    .get(mc)
+                                    .is_some_and(|wins| wins.contains(&window))
+                            })
+                            .map(|mc| {
+                                (
+                                    crate::voice::cosine_similarity(
+                                        &observations[obs_idx].embedding,
+                                        &clustered.embeddings[mc],
+                                    ),
+                                    mc,
+                                )
+                            })
+                            .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+
+                        match best {
+                            Some((sim, mc)) if sim >= SHARD_REASSIGN_MIN_SIM => {
+                                core_roots[obs_idx] = Some(mc);
+                                cluster_windows.entry(mc).or_default().insert(window);
+                            }
+                            _ => {
+                                core_roots[obs_idx] = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2B: assign short clean turns against frozen active centroids.
+    let active_roots: Vec<usize> = cluster_windows.keys().copied().collect();
+    let mut short_roots = vec![None; short_observations.len()];
+    if !active_roots.is_empty() && !short_observations.is_empty() {
+        let mut order: Vec<usize> = (0..short_observations.len()).collect();
+        order.sort_by(|&a, &b| {
+            short_observations[b]
+                .seconds
+                .total_cmp(&short_observations[a].seconds)
+                .then(a.cmp(&b))
+        });
+
+        for obs_idx in order {
+            let obs = &short_observations[obs_idx];
+            let mut best: Option<(f32, usize)> = None;
+            let mut second_sim = -1.0_f32;
+
+            for &cid in &active_roots {
+                if cluster_windows
+                    .get(&cid)
+                    .is_some_and(|wins| wins.contains(&obs.window))
+                {
+                    continue;
+                }
+                let sim =
+                    crate::voice::cosine_similarity(&obs.embedding, &clustered.embeddings[cid]);
+                match best {
+                    None => best = Some((sim, cid)),
+                    Some((b_sim, b_cid)) if sim.total_cmp(&b_sim).then(b_cid.cmp(&cid)).is_gt() => {
+                        second_sim = b_sim;
+                        best = Some((sim, cid));
+                    }
+                    Some(_) => {
+                        if sim > second_sim {
+                            second_sim = sim;
+                        }
+                    }
+                }
+            }
+
+            if let Some((best_sim, best_cid)) = best {
+                if best_sim >= SHORT_ASSIGN_MIN_SIM
+                    && (best_sim - second_sim) >= SHORT_ASSIGN_MARGIN
+                {
+                    short_roots[obs_idx] = Some(best_cid);
+                    cluster_windows
+                        .entry(best_cid)
+                        .or_default()
+                        .insert(obs.window);
+                }
+            }
+        }
+    }
+
+    RefinedClusters {
+        core_roots,
+        core_evidence,
+        short_roots,
+        embeddings: clustered.embeddings,
+    }
+}
+
 #[derive(PartialEq)]
 struct Pair {
     similarity: f32,
@@ -370,5 +557,124 @@ mod tests {
     fn rejects_bad_classes_and_fragment_budget() {
         assert!(decode_window(0, 160_000, &[7], 100).is_err());
         assert!(decode_window(0, 160_000, &[1, 0, 1], 3).is_err());
+    }
+
+    #[test]
+    fn short_recording_never_consolidates_brief_second_speaker() {
+        // Only 5 core observations total (< MIN_CORE_OBS_FOR_SHARD_CONSOLIDATION):
+        // Speaker B has a single observation and must remain its own speaker.
+        let obs = vec![
+            observation(&[1., 0.], 0),
+            observation(&[1., 0.], 1),
+            observation(&[1., 0.], 2),
+            observation(&[1., 0.], 3),
+            observation(&[0., 1.], 4),
+        ];
+        let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
+        let refined = refine_and_assign_short_turns(&obs, &[], clustered);
+        assert_eq!(refined.core_roots[0], refined.core_roots[3]);
+        assert!(refined.core_roots[4].is_some());
+        assert_ne!(refined.core_roots[0], refined.core_roots[4]);
+        assert!(refined.core_evidence.iter().all(|&keep| keep));
+    }
+
+    #[test]
+    fn multi_minute_meeting_consolidates_outlier_shards_without_polluting_evidence() {
+        // Two major speakers (10 + 5 = 15 observations) plus two 1-obs shards:
+        // - shard A (window 20): similar to speaker 1 (sim = 0.35), no window conflict -> reassigned
+        // - shard B (window 21): orthogonal to both speakers (sim = 0.0) -> abstains to UNKNOWN
+        // - shard C (window 0): similar to speaker 1, but shares window 0 with speaker 1 -> abstains
+        let mut obs = Vec::new();
+        for w in 0..10 {
+            obs.push(observation(&[1., 0., 0.], w));
+        }
+        for w in 10..15 {
+            obs.push(observation(&[0., 1., 0.], w));
+        }
+        let shard_a = obs.len();
+        obs.push(Observation {
+            embedding: vec![0.35, 0.0, 0.9367],
+            window: 20,
+            seconds: 1.8,
+        });
+        let shard_b = obs.len();
+        obs.push(Observation {
+            embedding: vec![0.0, 0.0, 1.0],
+            window: 21,
+            seconds: 1.8,
+        });
+        let shard_c = obs.len();
+        obs.push(Observation {
+            embedding: vec![0.9, 0.0, 0.4359],
+            window: 0,
+            seconds: 1.8,
+        });
+
+        let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
+        let major_a = clustered.roots[0];
+        let major_b = clustered.roots[10];
+        assert_ne!(major_a, major_b);
+
+        let refined = refine_and_assign_short_turns(&obs, &[], clustered);
+        assert_eq!(refined.core_roots[shard_a], Some(major_a));
+        assert_eq!(refined.core_roots[shard_b], None);
+        assert_eq!(refined.core_roots[shard_c], None);
+        // Reassigned or abstained shards must not pollute enrollment evidence.
+        assert!(!refined.core_evidence[shard_a]);
+        assert!(!refined.core_evidence[shard_b]);
+        assert!(!refined.core_evidence[shard_c]);
+        // Core major observations keep their enrollment evidence.
+        assert!(refined.core_evidence[0]);
+        assert!(refined.core_evidence[10]);
+    }
+
+    #[test]
+    fn short_turns_require_confidence_margin_and_window_exclusivity() {
+        let obs = vec![
+            observation(&[1., 0., 0.], 0),
+            observation(&[1., 0., 0.], 1),
+            observation(&[1., 0., 0.], 2),
+            observation(&[0., 1., 0.], 3),
+            observation(&[0., 1., 0.], 4),
+            observation(&[0., 1., 0.], 5),
+        ];
+        let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
+        let spk_a = clustered.roots[0];
+        let centroid_a_before = clustered.embeddings[spk_a].clone();
+
+        let shorts = vec![
+            // Clear match to speaker A in a free window -> assigned to speaker A.
+            Observation {
+                embedding: vec![0.9, 0.1, 0.424],
+                window: 10,
+                seconds: 1.0,
+            },
+            // Ambiguous midpoint between A and B (margin < 0.08) -> abstains.
+            Observation {
+                embedding: vec![0.707, 0.707, 0.0],
+                window: 11,
+                seconds: 1.0,
+            },
+            // Strong match to A, but A already occupies window 0 -> cannot collide.
+            Observation {
+                embedding: vec![0.95, 0.05, 0.308],
+                window: 0,
+                seconds: 1.0,
+            },
+            // Below similarity floor -> abstains.
+            Observation {
+                embedding: vec![0.2, 0.0, 0.98],
+                window: 12,
+                seconds: 1.0,
+            },
+        ];
+
+        let refined = refine_and_assign_short_turns(&obs, &shorts, clustered);
+        assert_eq!(refined.short_roots[0], Some(spk_a));
+        assert_eq!(refined.short_roots[1], None);
+        assert_eq!(refined.short_roots[2], None);
+        assert_eq!(refined.short_roots[3], None);
+        // Frozen core centroids must never be mutated by short-turn assignment.
+        assert_eq!(refined.embeddings[spk_a], centroid_a_before);
     }
 }

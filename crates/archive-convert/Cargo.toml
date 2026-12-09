@@ -29,7 +29,7 @@ thiserror = { workspace = true }
 zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.7"
+mach2 = "0.8"
 
 [[bin]]
 name = "minutes-archive-convert-worker"

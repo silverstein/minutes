@@ -580,40 +580,46 @@ mod tests {
 
     #[test]
     fn multi_minute_meeting_consolidates_outlier_shards_without_polluting_evidence() {
-        // Two major speakers (10 + 5 = 15 observations) plus two 1-obs shards:
-        // - shard A (window 20): similar to speaker 1 (sim = 0.35), no window conflict -> reassigned
-        // - shard B (window 21): orthogonal to both speakers (sim = 0.0) -> abstains to UNKNOWN
+        // Two major speakers (12 + 8 = 20 observations, 60s total) plus three 1-obs shards
+        // (1.8s each, ~2.75% < 3% share) on orthogonal residual axes so they remain separate
+        // singleton shards after Stage 1:
+        // - shard A (window 30): similar to speaker 1 (sim = 0.35), no window conflict -> reassigned
+        // - shard B (window 31): orthogonal to both speakers (sim = 0.0) -> abstains to UNKNOWN
         // - shard C (window 0): similar to speaker 1, but shares window 0 with speaker 1 -> abstains
         let mut obs = Vec::new();
-        for w in 0..10 {
-            obs.push(observation(&[1., 0., 0.], w));
+        for w in 0..12 {
+            obs.push(observation(&[1., 0., 0., 0., 0.], w));
         }
-        for w in 10..15 {
-            obs.push(observation(&[0., 1., 0.], w));
+        for w in 12..20 {
+            obs.push(observation(&[0., 1., 0., 0., 0.], w));
         }
         let shard_a = obs.len();
         obs.push(Observation {
-            embedding: vec![0.35, 0.0, 0.9367],
-            window: 20,
+            embedding: vec![0.35, 0.0, 0.9367, 0.0, 0.0],
+            window: 30,
             seconds: 1.8,
         });
         let shard_b = obs.len();
         obs.push(Observation {
-            embedding: vec![0.0, 0.0, 1.0],
-            window: 21,
+            embedding: vec![0.0, 0.0, 0.0, 1.0, 0.0],
+            window: 31,
             seconds: 1.8,
         });
         let shard_c = obs.len();
         obs.push(Observation {
-            embedding: vec![0.9, 0.0, 0.4359],
+            embedding: vec![0.9, 0.0, 0.0, 0.0, 0.4359],
             window: 0,
             seconds: 1.8,
         });
 
         let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
         let major_a = clustered.roots[0];
-        let major_b = clustered.roots[10];
+        let major_b = clustered.roots[12];
         assert_ne!(major_a, major_b);
+        assert_ne!(clustered.roots[shard_a], major_a);
+        assert_ne!(clustered.roots[shard_a], clustered.roots[shard_b]);
+        assert_ne!(clustered.roots[shard_a], clustered.roots[shard_c]);
+        assert_ne!(clustered.roots[shard_b], clustered.roots[shard_c]);
 
         let refined = refine_and_assign_short_turns(&obs, &[], clustered);
         assert_eq!(refined.core_roots[shard_a], Some(major_a));
@@ -625,7 +631,7 @@ mod tests {
         assert!(!refined.core_evidence[shard_c]);
         // Core major observations keep their enrollment evidence.
         assert!(refined.core_evidence[0]);
-        assert!(refined.core_evidence[10]);
+        assert!(refined.core_evidence[12]);
     }
 
     #[test]

@@ -250,7 +250,10 @@ pub fn parakeet_v3_fits_language(language: Option<&str>, ui_language: &str) -> b
             let base = code.split(['-', '_']).next().unwrap_or("");
             PARAKEET_V3_LANGUAGES.contains(&base)
         }
-        None => crate::i18n::resolve_locale(ui_language) != crate::i18n::Locale::ZhCn,
+        None => !matches!(
+            crate::i18n::resolve_locale(ui_language),
+            crate::i18n::Locale::ZhCn | crate::i18n::Locale::ZhTw
+        ),
     }
 }
 

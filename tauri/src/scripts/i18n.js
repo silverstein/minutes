@@ -31,9 +31,15 @@
   var attrState = new WeakMap(); // element  -> { [attr]: { en, rendered } }
 
   // Every non-English locale that ships a catalog. 'en' is implicit (identity).
-  var SUPPORTED = ['zh-CN', 'pt-BR'];
-  // Locales whose script needs a CJK font fallback appended to the Latin stack.
-  var CJK_LOCALES = { 'zh-CN': 1 };
+  var SUPPORTED = ['zh-CN', 'pt-BR', 'zh-TW'];
+  // Locales whose script needs a CJK font fallback appended to the Latin stack,
+  // mapped to the system CJK families for that script. Simplified and
+  // Traditional Chinese need different families: the SC fonts draw mainland
+  // glyph forms, which read as wrong to Taiwan readers.
+  var CJK_LOCALES = {
+    'zh-CN': { sans: '"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC"', serif: '"Songti SC", "SimSun"' },
+    'zh-TW': { sans: '"PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC"', serif: '"Songti TC", "PMingLiU"' }
+  };
 
   var currentLocale = 'en';
   var catalogs = {};             // tag -> { exact: Map, patterns: [{re, to}] }
@@ -198,23 +204,29 @@
   // ── Apply / observe ───────────────────────────────────────────────────────
   var FONT_CLASS = 'i18n-cjk-font';
   var fontStyleEl = null;
+  var fontStyleLocale = null;
 
   // Scoped CJK font fallback. Geist / Instrument Serif / Geist Mono have no CJK
   // glyphs, so Chinese text would otherwise render in a system default that may
   // clash with the design. This injects a rule that keeps the app's original
-  // Latin font first and adds a system CJK stack after it — only when the UI is
-  // in Chinese, so the Latin design is untouched in English.
-  function ensureCjkFontRule() {
-    if (fontStyleEl) return;
-    fontStyleEl = document.createElement('style');
-    fontStyleEl.setAttribute('data-i18n-font', '');
+  // Latin font first and adds the locale's system CJK stack after it — only
+  // when the UI is in Chinese, so the Latin design is untouched in English.
+  // The rule is rewritten when switching between CJK locales.
+  function ensureCjkFontRule(locale) {
+    var fonts = CJK_LOCALES[locale];
+    if (!fonts || fontStyleLocale === locale) return;
+    if (!fontStyleEl) {
+      fontStyleEl = document.createElement('style');
+      fontStyleEl.setAttribute('data-i18n-font', '');
+      (document.head || document.documentElement).appendChild(fontStyleEl);
+    }
     fontStyleEl.textContent =
       '.' + FONT_CLASS + ' {\n' +
-      '  --font-sans: \'Geist\', -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;\n' +
-      '  --font-display: \'Instrument Serif\', ui-serif, "Iowan Old Style", Georgia, "Songti SC", "SimSun", serif;\n' +
+      '  --font-sans: \'Geist\', -apple-system, BlinkMacSystemFont, ' + fonts.sans + ', sans-serif;\n' +
+      '  --font-display: \'Instrument Serif\', ui-serif, "Iowan Old Style", Georgia, ' + fonts.serif + ', serif;\n' +
       '  --font-mono: \'Geist Mono\', \'SF Mono\', Menlo, Consolas, monospace;\n' +
       '}\n';
-    (document.head || document.documentElement).appendChild(fontStyleEl);
+    fontStyleLocale = locale;
   }
 
   function updateFontClass() {
@@ -228,7 +240,7 @@
     if (document.documentElement) {
       document.documentElement.lang = isSupported(locale) ? locale : 'en';
     }
-    if (CJK_LOCALES[locale]) ensureCjkFontRule();
+    if (CJK_LOCALES[locale]) ensureCjkFontRule(locale);
     updateFontClass();
     walk(document.documentElement);
   }
@@ -257,13 +269,23 @@
   }
 
   // ── Locale resolution / backend reconciliation ────────────────────────────
+  // Mirrors is_taiwan_chinese in crates/core/src/i18n.rs. The zh-TW catalog
+  // uses Taiwan vocabulary, so Hong Kong and Macau (and an explicit Hans
+  // script) stay zh-CN; otherwise the TW region or the Hant script selects
+  // zh-TW. Takes a lowercased tag.
+  function isTaiwanZh(tag) {
+    var parts = tag.split(/[-_]/).slice(1);
+    if (parts.indexOf('hk') !== -1 || parts.indexOf('mo') !== -1 || parts.indexOf('hans') !== -1) return false;
+    return parts.indexOf('tw') !== -1 || parts.indexOf('hant') !== -1;
+  }
+
   function initialLocale() {
     try {
       var saved = localStorage.getItem(LS_KEY);
       if (isSupported(saved)) return saved;
     } catch (_) { /* ignore */ }
     var nav = (navigator.language || '').toLowerCase();
-    if (nav.indexOf('zh') === 0) return 'zh-CN';
+    if (nav.indexOf('zh') === 0) return isTaiwanZh(nav) ? 'zh-TW' : 'zh-CN';
     if (nav.indexOf('pt') === 0) return 'pt-BR';
     return 'en';
   }

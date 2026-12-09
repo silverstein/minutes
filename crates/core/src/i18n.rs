@@ -41,11 +41,14 @@ pub enum Locale {
     ZhCn,
     /// Brazilian Portuguese.
     PtBr,
+    /// Traditional Chinese (Taiwan).
+    ZhTw,
 }
 
 const LOCALE_EN: u8 = 0;
 const LOCALE_ZH_CN: u8 = 1;
 const LOCALE_PT_BR: u8 = 2;
+const LOCALE_ZH_TW: u8 = 3;
 
 /// Process-wide active locale. Lock-free: it is just an enum discriminant, read
 /// on every [`tr`] call and written by [`set_locale`] (startup + language switch).
@@ -55,6 +58,8 @@ static CURRENT: AtomicU8 = AtomicU8::new(LOCALE_EN);
 const ZH_CN_JSON: &str = include_str!("locales/zh-CN.json");
 /// Embedded Brazilian Portuguese catalog (`{ "English": "Português" }`).
 const PT_BR_JSON: &str = include_str!("locales/pt-BR.json");
+/// Embedded Traditional Chinese (Taiwan) catalog (`{ "English": "繁體中文" }`).
+const ZH_TW_JSON: &str = include_str!("locales/zh-TW.json");
 
 /// Parses and caches a catalog on first use. A malformed catalog degrades
 /// gracefully to English (empty map) rather than panicking.
@@ -75,12 +80,39 @@ fn pt_br_catalog() -> &'static HashMap<String, String> {
     CATALOG.get_or_init(|| parse_catalog("pt-BR", PT_BR_JSON))
 }
 
+fn zh_tw_catalog() -> &'static HashMap<String, String> {
+    static CATALOG: OnceLock<HashMap<String, String>> = OnceLock::new();
+    CATALOG.get_or_init(|| parse_catalog("zh-TW", ZH_TW_JSON))
+}
+
+/// Whether a lowercased `zh*` tag should use the Taiwan catalog.
+///
+/// The catalog uses Taiwan vocabulary, so Hong Kong and Macau tags (`HK`,
+/// `MO`) keep resolving to [`Locale::ZhCn`] as before, even with the `Hant`
+/// script. An explicit `Hans` script stays Simplified. Otherwise the `TW`
+/// region or the `Hant` script selects it. `-` and `_` separators are both
+/// accepted, and a POSIX `.encoding` suffix such as `zh_TW.UTF-8` (a `LANG`
+/// value copied into `MINUTES_LANG`) is ignored.
+fn is_taiwan_chinese(lower: &str) -> bool {
+    let tag = lower.split('.').next().unwrap_or("");
+    let subtags: Vec<&str> = tag.split(['-', '_']).skip(1).collect();
+    if subtags
+        .iter()
+        .any(|part| matches!(*part, "hk" | "mo" | "hans"))
+    {
+        return false;
+    }
+    subtags.iter().any(|part| matches!(*part, "tw" | "hant"))
+}
+
 /// Resolves a configured language preference into a concrete [`Locale`].
 ///
 /// Precedence: the `MINUTES_LANG` environment variable (if non-empty) overrides
 /// `language`; a value of `"auto"` is resolved from the OS locale via
-/// [`sys_locale`]. Anything whose language tag starts with `zh` (e.g. `zh`,
-/// `zh-CN`, `zh-Hans`) maps to [`Locale::ZhCn`]; anything starting with `pt`
+/// [`sys_locale`]. A `zh` tag with the `TW` region or the `Hant` script (e.g.
+/// `zh-TW`, `zh-Hant`, `zh-Hant-TW`) maps to [`Locale::ZhTw`], except Hong Kong
+/// and Macau tags; any other tag starting with `zh` (e.g. `zh`, `zh-CN`,
+/// `zh-Hans`, `zh-HK`, `zh-Hant-HK`) maps to [`Locale::ZhCn`]; anything starting with `pt`
 /// (e.g. `pt`, `pt-BR`, `pt-PT`) maps to [`Locale::PtBr`]; everything else falls
 /// back to [`Locale::En`].
 pub fn resolve_locale(language: &str) -> Locale {
@@ -97,7 +129,11 @@ pub fn resolve_locale(language: &str) -> Locale {
 
     let lower = effective.to_ascii_lowercase();
     if lower.starts_with("zh") {
-        Locale::ZhCn
+        if is_taiwan_chinese(&lower) {
+            Locale::ZhTw
+        } else {
+            Locale::ZhCn
+        }
     } else if lower.starts_with("pt") {
         Locale::PtBr
     } else {
@@ -111,12 +147,13 @@ pub fn set_locale(locale: Locale) {
         Locale::En => LOCALE_EN,
         Locale::ZhCn => LOCALE_ZH_CN,
         Locale::PtBr => LOCALE_PT_BR,
+        Locale::ZhTw => LOCALE_ZH_TW,
     };
     CURRENT.store(v, Ordering::Relaxed);
 }
 
 /// Resolves a language preference string (`"auto"` / `"en"` / `"zh-CN"` /
-/// `"pt-BR"`) and sets the active locale. Call once at startup with
+/// `"pt-BR"` / `"zh-TW"`) and sets the active locale. Call once at startup with
 /// `config.ui.language`, and again when the user switches languages.
 pub fn set_locale_from_str(language: &str) {
     set_locale(resolve_locale(language));
@@ -127,6 +164,7 @@ pub fn current_locale() -> Locale {
     match CURRENT.load(Ordering::Relaxed) {
         LOCALE_ZH_CN => Locale::ZhCn,
         LOCALE_PT_BR => Locale::PtBr,
+        LOCALE_ZH_TW => Locale::ZhTw,
         _ => Locale::En,
     }
 }
@@ -147,6 +185,7 @@ pub fn tr(en: &str) -> Cow<'_, str> {
         Locale::En => return Cow::Borrowed(en),
         Locale::ZhCn => zh_cn_catalog(),
         Locale::PtBr => pt_br_catalog(),
+        Locale::ZhTw => zh_tw_catalog(),
     };
     match catalog.get(en) {
         Some(translated) => Cow::Borrowed(translated.as_str()),
@@ -176,6 +215,20 @@ mod tests {
         assert_eq!(resolve_locale("pt"), Locale::PtBr);
         assert_eq!(resolve_locale("pt_BR"), Locale::PtBr);
         assert_eq!(resolve_locale("pt-PT"), Locale::PtBr);
+    }
+
+    #[test]
+    fn resolve_locale_maps_taiwan_zh_variants() {
+        assert_eq!(resolve_locale("zh-TW"), Locale::ZhTw);
+        assert_eq!(resolve_locale("zh_TW"), Locale::ZhTw);
+        assert_eq!(resolve_locale("zh-Hant"), Locale::ZhTw);
+        // The catalog is Taiwan vocabulary: Hong Kong and Macau keep zh-CN.
+        assert_eq!(resolve_locale("zh-Hant-HK"), Locale::ZhCn);
+        assert_eq!(resolve_locale("zh-Hant-MO"), Locale::ZhCn);
+        // An explicit Simplified script stays Simplified.
+        assert_eq!(resolve_locale("zh-Hans-TW"), Locale::ZhCn);
+        // A POSIX LANG value copied into MINUTES_LANG.
+        assert_eq!(resolve_locale("zh_TW.UTF-8"), Locale::ZhTw);
     }
 
     #[test]
@@ -213,9 +266,18 @@ mod tests {
     }
 
     #[test]
+    fn tr_translates_known_zh_tw_string() {
+        set_locale(Locale::ZhTw);
+        assert_eq!(tr("Stop Recording"), "停止錄音");
+        set_locale(Locale::En);
+    }
+
+    #[test]
     fn catalog_parses() {
         // Fails loudly if a shipped catalog is malformed JSON.
         let _ = zh_cn_catalog();
         let _ = pt_br_catalog();
+        // parse_catalog degrades to an empty map, so assert the new catalog loaded.
+        assert!(!zh_tw_catalog().is_empty());
     }
 }

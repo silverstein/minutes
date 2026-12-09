@@ -99,6 +99,8 @@ impl WorkspaceConfig {
 ///   back to English when the OS locale isn't a supported language.
 /// - `"en"`: force English (the untranslated source strings).
 /// - `"zh-CN"`: Simplified Chinese.
+/// - `"pt-BR"`: Brazilian Portuguese.
+/// - `"zh-TW"`: Traditional Chinese (Taiwan).
 ///
 /// The `MINUTES_LANG` environment variable overrides this field at runtime,
 /// which is handy for one-off CLI invocations. `#[serde(default)]` keeps old
@@ -109,7 +111,7 @@ impl WorkspaceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    /// Display language: `"auto"`, `"en"`, or `"zh-CN"`.
+    /// Display language: `"auto"`, `"en"`, `"zh-CN"`, `"pt-BR"`, or `"zh-TW"`.
     pub language: String,
     /// Remembered edge anchor for the movable dictation HUD.
     pub dictation_hud_anchor: String,

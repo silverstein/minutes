@@ -25,6 +25,75 @@ const ROLE_TITLE_SUFFIXES: &[&str] = &[
     "team member",
     "team lead",
     "tech lead",
+    "技術主管",
+    "技术主管",
+    "工程師",
+    "工程师",
+    "專案經理",
+    "项目经理",
+    "產品經理",
+    "产品经理",
+    "核心團隊",
+    "核心团队",
+];
+
+/// Summarizer provenance/status annotations occasionally appended in a trailing
+/// parenthetical (e.g. `"王五（被提及）"`, `"Alex（錄音者）"`). Kept separate from
+/// [`ROLE_TITLE_SUFFIXES`] so these only strip inside trailing parens (#1497).
+const TRAILING_PAREN_ANNOTATIONS: &[&str] = &[
+    "mentioned",
+    "not present",
+    "absent",
+    "recorder",
+    "recording",
+    "host",
+    "organizer",
+    "speaker",
+    "被提及",
+    "提及",
+    "未出席",
+    "不在場",
+    "不在场",
+    "錄音者",
+    "录音者",
+    "記錄者",
+    "记录者",
+    "主持人",
+    "主講人",
+    "主讲人",
+    "發言人",
+    "发言人",
+    "與會者",
+    "与会者",
+    "參加者",
+    "参加者",
+    "負責人",
+    "负责人",
+    "言及",
+    "録音者",
+    "司会",
+    "언급",
+    "녹음자",
+    "사회자",
+];
+
+/// Trailing parenthetical markers that explicitly state the speaker/assignee's
+/// name is unknown (e.g. `"驗收簡報負責人（姓名未明）"`). The whole entry is not
+/// a named person and must be dropped rather than keeping the role prefix (#1497).
+const UNNAMED_PAREN_MARKERS: &[&str] = &[
+    "name unknown",
+    "name not given",
+    "unknown name",
+    "unidentified",
+    "unnamed",
+    "姓名未明",
+    "未具名",
+    "姓名不詳",
+    "姓名不详",
+    "未知",
+    "不明",
+    "匿名",
+    "미상",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,16 +351,36 @@ fn trailing_fragment_is_role(fragment: &str) -> bool {
     ROLE_TITLE_SUFFIXES.iter().any(|&role| text.contains(role))
 }
 
+fn trailing_paren_is_unnamed(fragment: &str) -> bool {
+    let normalized = normalize_for_match(fragment);
+    UNNAMED_PAREN_MARKERS
+        .iter()
+        .any(|&marker| normalized.contains(marker))
+}
+
+fn trailing_paren_is_annotation(fragment: &str) -> bool {
+    if trailing_fragment_is_role(fragment) {
+        return true;
+    }
+    let normalized = normalize_for_match(fragment);
+    TRAILING_PAREN_ANNOTATIONS
+        .iter()
+        .any(|&token| normalized.contains(token))
+}
+
 /// Strip a trailing role or title descriptor from a person name string.
 ///
 /// Each structural separator (comma, parenthetical, dash, connectors) only fires when
-/// the trailing fragment actually contains a [`ROLE_TITLE_SUFFIXES`] token, avoiding
-/// false positives on nicknames (`"Robert (Bob) Smith"`), generational suffixes
-/// (`"Sammy Davis, Jr."`), or names with connective words (`"Winnie the Pooh"`).
+/// the trailing fragment actually contains a [`ROLE_TITLE_SUFFIXES`] (or trailing
+/// parenthetical annotation) token, avoiding false positives on nicknames
+/// (`"Robert (Bob) Smith"`), generational suffixes (`"Sammy Davis, Jr."`), or
+/// names with connective words (`"Winnie the Pooh"`).
 ///
 /// Examples:
 /// - `"Junlei, tech lead"` → `"Junlei"`
 /// - `"Junrei (core team)"` → `"Junrei"`
+/// - `"王五（被提及）"` → `"王五"`
+/// - `"Alex（錄音者）"` → `"Alex"`
 /// - `"Sam the tech lead"` → `"Sam"`
 /// - `"Junrei from the core team"` → `"Junrei"`
 /// - `"Alex — engineering lead"` → `"Alex"`
@@ -302,19 +391,37 @@ fn trailing_fragment_is_role(fragment: &str) -> bool {
 /// - `"Winnie the Pooh"` → `"Winnie the Pooh"` (unchanged)
 /// - `"Dan Benamoz"` → `"Dan Benamoz"` (unchanged)
 pub(crate) fn strip_role_suffix(name: &str) -> &str {
-    // 1. Comma: "Name, role" — only when what follows is a known role.
-    if let Some(pos) = name.find(", ") {
-        if trailing_fragment_is_role(&name[pos + 2..]) {
-            return name[..pos].trim();
+    // 1. Comma (ASCII ", " or full-width "，"): "Name, role" — only when what
+    // follows is a known role.
+    for sep in [", ", "，"] {
+        if let Some(pos) = name.find(sep) {
+            if trailing_fragment_is_role(&name[pos + sep.len()..]) {
+                return name[..pos].trim();
+            }
         }
     }
-    // 2. Parenthetical at end: "Name (role)" — the ends_with(')') guard excludes
-    // "Name (nickname) Surname" patterns where the paren is not terminal.
-    if name.ends_with(')') {
-        if let Some(pos) = name.find(" (") {
-            let inside = name[pos + 2..name.len() - 1].trim();
-            if trailing_fragment_is_role(inside) {
-                return name[..pos].trim();
+    // 2. Parenthetical at end: "Name (role)" or CJK "Name（annotation）" — the
+    // terminal closing-paren guard excludes "Name (nickname) Surname" patterns.
+    for (open, close) in [(" (", ')'), ("（", '）'), ("(", ')')] {
+        if let Some(without_close) = name.strip_suffix(close) {
+            // Only allow spaceless ASCII "(" when preceded by a non-ASCII char
+            // (e.g. "王五(被提及)") so we don't perturb ASCII idioms.
+            if let Some(pos) = without_close.rfind(open) {
+                if open == "("
+                    && without_close[..pos]
+                        .chars()
+                        .last()
+                        .is_none_or(|c| c.is_ascii())
+                {
+                    continue;
+                }
+                let inside = without_close[pos + open.len()..].trim();
+                if trailing_paren_is_unnamed(inside) {
+                    return "";
+                }
+                if trailing_paren_is_annotation(inside) {
+                    return without_close[..pos].trim();
+                }
             }
         }
     }
@@ -412,6 +519,38 @@ const NON_PERSON_NAMES: &[&str] = &[
     "new member",
     "new qa member",
     "additional devops team members",
+    // CJK group/placeholder words (#1497)
+    "全體",
+    "全体",
+    "大家",
+    "所有人",
+    "全員",
+    "全员",
+    "各位",
+    "團隊",
+    "团队",
+    "小組",
+    "小组",
+    "與會者",
+    "与会者",
+    "參加者",
+    "参加者",
+    "未知",
+    "未具名",
+    "姓名未明",
+    "未指定",
+    "待定",
+    "待確認",
+    "待确认",
+    "皆さん",
+    "みなさん",
+    "参加者",
+    "不明",
+    "모두",
+    "전체",
+    "전원",
+    "참석자",
+    "미상",
 ];
 
 /// Normalize a name for non-person matching: lowercase, hyphens -> spaces, collapse
@@ -1262,5 +1401,34 @@ mod tests {
             .resolve("Junlei, tech lead")
             .expect("contaminated form should still resolve");
         assert_eq!(junlei_full.slug, "junlei");
+    }
+
+    #[test]
+    fn cjk_fullwidth_annotations_and_non_person_tokens_cleaned() {
+        // Full-width parens and commas (#1497)
+        assert_eq!(strip_contamination("王五（被提及）"), "王五");
+        assert_eq!(strip_contamination("Alex（錄音者）"), "Alex");
+        assert_eq!(strip_contamination("Alex（tech lead）"), "Alex");
+        assert_eq!(strip_contamination("李四，技術主管"), "李四");
+        assert_eq!(strip_contamination("李四，tech lead"), "李四");
+        assert_eq!(strip_contamination("王五(被提及)"), "王五");
+
+        // Explicit unnamed-person annotation drops the entire entry.
+        assert_eq!(strip_contamination("驗收簡報負責人（姓名未明）"), "");
+        assert_eq!(strip_contamination("Project Owner (name unknown)"), "");
+
+        // Non-annotation CJK nickname parens and real CJK names survive.
+        assert_eq!(strip_contamination("王小明（小王）"), "王小明（小王）");
+        assert!(is_plausible_person_name("李四"));
+        assert!(is_plausible_person_name("王五"));
+
+        // CJK group/placeholder words rejected.
+        for non_person in ["全體", "大家", "所有人", "全員", "各位", "皆さん", "모두"]
+        {
+            assert!(
+                !is_plausible_person_name(non_person),
+                "{non_person} should be rejected as non-person"
+            );
+        }
     }
 }

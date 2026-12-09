@@ -5708,27 +5708,7 @@ fn extract_paste_text(content: &str, kind: &str) -> Result<String, String> {
 pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-
-        let mut child = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Could not start pbcopy: {}", e))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("Could not write to clipboard: {}", e))?;
-        }
-
-        let status = child
-            .wait()
-            .map_err(|e| format!("Could not finish clipboard write: {}", e))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("pbcopy failed to update the clipboard.".into())
-        }
+        minutes_core::write_macos_clipboard(text)
     }
 
     #[cfg(not(target_os = "macos"))]

@@ -2087,24 +2087,7 @@ fn process_utterance(
 /// Write text to the system clipboard.
 #[cfg(target_os = "macos")]
 fn write_to_clipboard(text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut child = crate::engine_process::command("pbcopy")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn pbcopy: {}", e))?;
-
-    let write_result = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())
-    } else {
-        Ok(())
-    };
-
-    // Always wait for the child to prevent zombies
-    let _ = child.wait();
-
-    write_result.map_err(|e| format!("failed to write to pbcopy: {}", e))?;
+    crate::engine_process::write_macos_clipboard(text)?;
     tracing::debug!(len = text.len(), "text written to clipboard");
     Ok(())
 }

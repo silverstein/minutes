@@ -135,11 +135,13 @@ pub fn worker_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("MINUTES_EMBED_WORKER").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let beside = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join(WORKER_FILENAME);
-    beside.is_file().then_some(beside)
+    for dir in crate::engine_process::exe_candidate_dirs() {
+        let beside = dir.join(WORKER_FILENAME);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    None
 }
 
 /// A running embedding worker. Dropping it stops the process.

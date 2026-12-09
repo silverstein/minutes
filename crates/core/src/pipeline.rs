@@ -9319,15 +9319,20 @@ fn add_single_person_entity(
     }
 }
 
-/// Strip a " / Other" disambiguation suffix, returning the canonical head.
-/// Example: `"Mat / Matthew"` → `"Mat"`. If no separator is present, returns
-/// the input unchanged. The LLM sometimes produces hedged names during
-/// speaker attribution; the head is always the best guess.
+/// Strip a " / Other" or full-width "／Other" disambiguation suffix, returning
+/// the canonical head.
+/// Example: `"Mat / Matthew"` → `"Mat"`, `"李四／lisi"` → `"李四"`. If no
+/// separator is present, returns the input unchanged. The LLM sometimes
+/// produces hedged names during speaker attribution; the head is always the
+/// best guess.
 fn strip_name_disambiguation(s: &str) -> &str {
-    match s.split_once(" / ") {
-        Some((head, _)) => head.trim_end(),
-        None => s,
+    if let Some((head, _)) = s.split_once(" / ") {
+        return head.trim_end();
     }
+    if let Some((head, _)) = s.split_once('／') {
+        return head.trim_end();
+    }
+    s
 }
 
 /// If the string is an email address (`local@domain.tld`), return just the
@@ -13153,6 +13158,8 @@ mod tests {
     #[test]
     fn strip_name_disambiguation_handles_common_shapes() {
         assert_eq!(strip_name_disambiguation("Mat / Matthew"), "Mat");
+        assert_eq!(strip_name_disambiguation("李四／lisi"), "李四");
+        assert_eq!(strip_name_disambiguation("李四 ／ lisi"), "李四");
         assert_eq!(strip_name_disambiguation("Mat"), "Mat");
         // No surrounding spaces around "/" means it's not a disambiguation hedge.
         assert_eq!(strip_name_disambiguation("A/B Testing"), "A/B Testing");

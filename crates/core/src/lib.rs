@@ -299,6 +299,8 @@ pub mod hotkey_macos;
 
 // Re-export commonly used types
 pub use config::Config;
+#[cfg(target_os = "macos")]
+pub use engine_process::write_macos_clipboard;
 pub use error::{MinutesError, Result};
 pub use markdown::{ContentType, WriteResult};
 pub use pid::CaptureMode;

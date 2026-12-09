@@ -621,6 +621,32 @@ fn vad_segmented_ranges(
     })
 }
 
+/// Whether this build and configuration will segment Sherpa audio with neural
+/// Silero VAD inside `transcription_ranges` (rather than falling back to fixed
+/// windows). Matches the exact feature/path gates used by `transcription_ranges`.
+pub(crate) fn silero_vad_available(config: &Config) -> bool {
+    #[cfg(all(feature = "engine-sherpa", feature = "whisper"))]
+    {
+        crate::transcribe::resolve_vad_model_path(config).is_some()
+    }
+    #[cfg(all(
+        feature = "engine-sherpa",
+        feature = "vad-ort",
+        not(feature = "whisper")
+    ))]
+    {
+        resolve_silero_onnx_path(config).is_some()
+    }
+    #[cfg(not(all(
+        feature = "engine-sherpa",
+        any(feature = "whisper", feature = "vad-ort")
+    )))]
+    {
+        let _ = config;
+        false
+    }
+}
+
 #[cfg(feature = "engine-sherpa")]
 fn transcription_ranges(samples: &[f32], config: &Config) -> Vec<SherpaTranscriptionRange> {
     #[cfg(any(feature = "whisper", feature = "vad-ort"))]

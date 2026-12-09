@@ -85,7 +85,7 @@ import {
   validatePathInDirectories,
   validatePathInDirectory,
 } from "./paths.js";
-import { isCliCompatible, parseVersion } from "./version.js";
+import { compareVersions, isCliCompatible } from "./version.js";
 import { nodeChildEnvironment, resolveNodeHelperRuntime, NodeHelperRuntimeError } from "./node-child.js";
 import {
   hasFeature,
@@ -3710,12 +3710,8 @@ export type AgentTrustReadiness = {
 const AGENT_READINESS_MIN_CLI_VERSION = "0.25.0";
 
 function isOlderVersion(installed: string, minimum: string): boolean {
-  const found = parseVersion(installed);
-  const required = parseVersion(minimum);
-  if (!found || !required) return false;
-  if (found.major !== required.major) return found.major < required.major;
-  if (found.minor !== required.minor) return found.minor < required.minor;
-  return found.patch < required.patch;
+  const comparison = compareVersions(installed, minimum);
+  return comparison !== null && comparison < 0;
 }
 
 function rejectedUnknownSubcommand(error: any, subcommand: string): boolean {

@@ -3444,9 +3444,9 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mach2"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
+checksum = "76f73e6a42c27a75b23b28b48d624c604198b62333d1c88b9939fed29fc63cb3"
 
 [[package]]
 name = "markup5ever"
@@ -3619,7 +3619,7 @@ dependencies = [
  "flate2",
  "libc",
  "lopdf",
- "mach2 0.7.0",
+ "mach2 0.8.0",
  "minutes-archive-worker-control",
  "pdf-extract",
  "quick-xml 0.42.0",
@@ -3656,7 +3656,7 @@ name = "minutes-archive-ocr"
 version = "0.40.1"
 dependencies = [
  "libc",
- "mach2 0.7.0",
+ "mach2 0.8.0",
  "minutes-archive-worker-control",
  "objc2",
  "objc2-foundation",
@@ -3672,7 +3672,7 @@ name = "minutes-archive-semantic"
 version = "0.40.1"
 dependencies = [
  "libc",
- "mach2 0.7.0",
+ "mach2 0.8.0",
  "minutes-archive-worker-control",
  "objc2",
  "objc2-foundation",
@@ -3742,7 +3742,7 @@ dependencies = [
  "knf-rs",
  "libc",
  "libloading 0.9.1",
- "mach2 0.7.0",
+ "mach2 0.8.0",
  "ndarray",
  "nnnoiseless",
  "notify",

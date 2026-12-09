@@ -803,12 +803,10 @@ fn query_overlap_via_eventkit_with_helper(
 /// time so it works regardless of where the user cloned the repo.
 #[cfg(target_os = "macos")]
 fn find_calendar_helper() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let beside = dir.join("calendar-events");
-            if beside.exists() {
-                return Some(beside);
-            }
+    for dir in crate::engine_process::exe_candidate_dirs() {
+        let beside = dir.join("calendar-events");
+        if beside.exists() {
+            return Some(beside);
         }
     }
     // CARGO_MANIFEST_DIR points at crates/core; the workspace root is two up.

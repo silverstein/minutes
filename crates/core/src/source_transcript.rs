@@ -99,14 +99,62 @@ fn source_lines(source: CaptureSource, result: &TranscribeResult) -> Vec<SourceL
     lines
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        // CJK Unified Ideographs + Extension A + Compatibility Ideographs
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            // CJK Unified Ideographs Extensions B-G
+            | 0x20000..=0x3FFFF
+            // Hiragana, Katakana, Katakana Phonetic Extensions, Halfwidth Katakana
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0xFF66..=0xFF9F
+            // Hangul Jamo, Compatibility Jamo, Syllables
+            | 0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xAC00..=0xD7AF
+    )
+}
+
 fn normalized_words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|word| !word.is_empty())
-        .collect()
+    let mut words = Vec::new();
+    for chunk in text.split_whitespace() {
+        if !chunk.chars().any(is_cjk_char) {
+            let normalized = chunk
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if !normalized.is_empty() {
+                words.push(normalized);
+            }
+            continue;
+        }
+        // CJK transcripts omit spaces between words, so emit one token per
+        // CJK/Kana/Hangul character while keeping contiguous non-CJK runs
+        // (e.g. "Zoom", "Q3") intact (#1496).
+        let mut run = String::new();
+        for c in chunk.chars() {
+            if is_cjk_char(c) {
+                if !run.is_empty() {
+                    words.push(std::mem::take(&mut run));
+                }
+                words.push(c.to_string());
+            } else if c.is_alphanumeric() {
+                for lc in c.to_lowercase() {
+                    run.push(lc);
+                }
+            } else if !run.is_empty() {
+                words.push(std::mem::take(&mut run));
+            }
+        }
+        if !run.is_empty() {
+            words.push(run);
+        }
+    }
+    words
 }
 
 #[derive(Clone, Copy, Default)]
@@ -790,5 +838,43 @@ mod tests {
                 "{local}"
             );
         }
+    }
+
+    #[test]
+    fn suppresses_cjk_and_mixed_script_echo_while_keeping_distinct_or_short_turns() {
+        assert_eq!(
+            normalized_words("今天下午，我們用Zoom討論Q3計畫。"),
+            vec![
+                "今", "天", "下", "午", "我", "們", "用", "zoom", "討", "論", "q3", "計", "畫"
+            ]
+        );
+
+        // Near-verbatim Mandarin echo with no whitespace should be suppressed (#1496).
+        let (merged, _) = merge_sources(
+            timed(&[(1.0, 4.0, "我們今天下午兩點半開會討論第三季的計畫")]),
+            timed(&[(1.0, 4.0, "我們今天下午兩點半開會討論第三季計畫。")]),
+        );
+        assert_eq!(merged.stats.cross_source_echo_suppressed, 1);
+
+        // Mixed CJK + English echo should be suppressed.
+        let (merged, _) = merge_sources(
+            timed(&[(2.0, 5.0, "請在Zoom裡面分享Q3的OKR")]),
+            timed(&[(2.0, 5.0, "請在 Zoom 裡面分享 Q3 的 OKR")]),
+        );
+        assert_eq!(merged.stats.cross_source_echo_suppressed, 1);
+
+        // Short 3-character CJK backchannel stays below the 4-token guard.
+        let (merged, _) = merge_sources(
+            timed(&[(1.0, 2.0, "沒問題")]),
+            timed(&[(1.0, 2.0, "沒問題")]),
+        );
+        assert_eq!(merged.stats.cross_source_echo_suppressed, 0);
+
+        // Distinct overlapping Mandarin turn is never suppressed.
+        let (merged, _) = merge_sources(
+            timed(&[(1.0, 4.0, "我這邊確認一下明天的議程")]),
+            timed(&[(1.0, 4.0, "我們今天下午兩點半開會討論第三季計畫")]),
+        );
+        assert_eq!(merged.stats.cross_source_echo_suppressed, 0);
     }
 }

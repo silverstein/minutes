@@ -673,24 +673,7 @@ struct ClipboardSnapshot {
 pub fn write_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-        let mut child = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("Could not start pbcopy: {error}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|error| format!("Could not write to clipboard: {error}"))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|error| format!("Could not finish clipboard write: {error}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("pbcopy failed to update the clipboard.".into())
-        }
+        minutes_core::write_macos_clipboard(text)
     }
 
     #[cfg(target_os = "linux")]

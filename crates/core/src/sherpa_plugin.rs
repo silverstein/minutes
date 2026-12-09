@@ -104,10 +104,8 @@ pub fn candidate_paths(config: &Config) -> Vec<PathBuf> {
             candidates.push(PathBuf::from(explicit));
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(plugin_file_name()));
-        }
+    for dir in crate::engine_process::exe_candidate_dirs() {
+        candidates.push(dir.join(plugin_file_name()));
     }
     candidates.push(
         crate::sherpa_engine::installs_root(config)

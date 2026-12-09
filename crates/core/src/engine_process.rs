@@ -21,6 +21,77 @@ pub(crate) fn command<S: AsRef<OsStr>>(program: S) -> Command {
     Command::new(program)
 }
 
+/// Candidate directories containing the running executable, preferring the
+/// canonical (symlink-resolved) target directory and falling back to the raw
+/// invocation directory (#1493).
+///
+/// On macOS, `std::env::current_exe()` preserves the symlink path when the CLI
+/// is invoked via a symlink (for example `~/.local/bin/minutes` pointing into
+/// `/Applications/Minutes.app/Contents/MacOS/minutes`). Checking the canonical
+/// directory first lets sibling helpers and plugins resolve inside the app bundle.
+pub(crate) fn exe_candidate_dirs() -> Vec<std::path::PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    exe_candidate_dirs_for(&exe)
+}
+
+pub(crate) fn exe_candidate_dirs_for(exe: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(canonical) = std::fs::canonicalize(exe) {
+        if let Some(dir) = canonical.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(dir) = exe.parent() {
+        let dir = dir.to_path_buf();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn pbcopy_command() -> Command {
+    // Launchd-started GUI apps have no LANG or LC_CTYPE, causing pbcopy to
+    // decode stdin as Mac Roman and produce mojibake for non-ASCII text (#1498).
+    let mut cmd = command("pbcopy");
+    cmd.env("LANG", "en_US.UTF-8").env("LC_CTYPE", "UTF-8");
+    cmd
+}
+
+/// Write UTF-8 text to the macOS clipboard via `pbcopy` with an explicit UTF-8
+/// locale so non-ASCII text is preserved even when `LANG` is unset (#1498).
+#[cfg(target_os = "macos")]
+pub fn write_macos_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = pbcopy_command()
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start pbcopy: {e}"))?;
+
+    let write_result = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())
+    } else {
+        Ok(())
+    };
+
+    // Always reap the child even if writing stdin failed.
+    let status = child
+        .wait()
+        .map_err(|e| format!("Could not finish clipboard write: {e}"))?;
+
+    write_result.map_err(|e| format!("Could not write to clipboard: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("pbcopy failed to update the clipboard.".into())
+    }
+}
+
 /// Run a command to completion, killing and reaping it after `timeout`.
 ///
 /// Stdout and stderr are drained concurrently so output larger than the OS
@@ -226,5 +297,43 @@ mod tests {
         assert!(output.status.success());
         assert!(output.stdout.len() >= 2 * 1024 * 1024);
         assert!(output.stderr.len() >= 2 * 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exe_candidate_dirs_prefers_canonical_symlink_target_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("bundle");
+        let link_dir = root.path().join("bin");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+
+        let real_bin = real_dir.join("minutes");
+        let helper = real_dir.join("calendar-events");
+        std::fs::write(&real_bin, b"").unwrap();
+        std::fs::write(&helper, b"").unwrap();
+
+        let link_bin = link_dir.join("minutes");
+        symlink(&real_bin, &link_bin).unwrap();
+
+        let dirs = exe_candidate_dirs_for(&link_bin);
+        let expected_real_dir = std::fs::canonicalize(&real_dir).unwrap();
+        assert_eq!(dirs.first(), Some(&expected_real_dir));
+        assert!(dirs.iter().any(|dir| dir.join("calendar-events").is_file()));
+        assert!(dirs.contains(&link_dir));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pbcopy_command_sets_utf8_locale_env() {
+        let cmd = pbcopy_command();
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(envs.get("LANG"), Some(&"en_US.UTF-8"));
+        assert_eq!(envs.get("LC_CTYPE"), Some(&"UTF-8"));
     }
 }

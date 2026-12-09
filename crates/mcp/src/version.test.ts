@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isCliCompatible, parseVersion } from "./version.js";
+import { compareVersions, isCliCompatible, parseVersion } from "./version.js";
 
 describe("parseVersion", () => {
   it("parses a bare semver string", () => {
@@ -26,6 +26,38 @@ describe("parseVersion", () => {
   it("returns null on garbage input", () => {
     expect(parseVersion("not a version")).toBeNull();
     expect(parseVersion("")).toBeNull();
+  });
+
+  it("rejects versions embedded in larger or malformed tokens", () => {
+    expect(parseVersion("0.14.0not-a-release")).toBeNull();
+    expect(parseVersion("0.14.0.1")).toBeNull();
+    expect(parseVersion("minutes 0.14.0+")).toBeNull();
+    expect(parseVersion("minutes0.14.0")).toBeNull();
+  });
+});
+
+describe("compareVersions", () => {
+  it("orders numeric core versions", () => {
+    expect(compareVersions("0.13.3", "0.14.0")).toBe(-1);
+    expect(compareVersions("0.14.0", "0.13.3")).toBe(1);
+    expect(compareVersions("0.14.0", "0.14.0")).toBe(0);
+  });
+
+  it("orders a prerelease before the same GA triple", () => {
+    expect(compareVersions("0.25.0-rc1", "0.25.0")).toBe(-1);
+    expect(compareVersions("0.25.0", "0.25.0-rc1")).toBe(1);
+  });
+
+  it("uses semver prerelease identifier precedence", () => {
+    expect(compareVersions("0.25.0-alpha", "0.25.0-alpha.1")).toBe(-1);
+    expect(compareVersions("0.25.0-alpha.2", "0.25.0-alpha.10")).toBe(-1);
+    expect(compareVersions("0.25.0-1", "0.25.0-alpha")).toBe(-1);
+    expect(compareVersions("0.25.0-beta", "0.25.0-alpha")).toBe(1);
+  });
+
+  it("ignores build metadata and returns null for unparseable input", () => {
+    expect(compareVersions("0.25.0-rc1+build.2", "0.25.0-rc1+build.9")).toBe(0);
+    expect(compareVersions("unknown", "0.25.0")).toBeNull();
   });
 });
 

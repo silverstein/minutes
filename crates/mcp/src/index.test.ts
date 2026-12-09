@@ -6989,6 +6989,18 @@ describe("stale Claude Desktop extension detection (#1220)", () => {
     expect(findStaleMinutesExtension([root], "0.34.2")).toBeNull();
   });
 
+  it("treats a prerelease of the server version as older than the release", () => {
+    const root = extensionRoot();
+    writeExtension(root, "ant.dir.gh.silverstein.minutes", {
+      name: "minutes",
+      version: "0.34.2-rc.1",
+      repository,
+    });
+    expect(findStaleMinutesExtension([root], "0.34.2")).toEqual({
+      version: "0.34.2-rc.1",
+    });
+  });
+
   it("ignores another project's extension called minutes", () => {
     const root = extensionRoot();
     writeExtension(root, "org.other.minutes", {

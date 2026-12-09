@@ -31,22 +31,81 @@ export type CompatibilityResult = {
 export function parseVersion(raw: string): VersionParts | null {
   // Core triple plus optional semver prerelease (-rc1, -beta.2) and build
   // metadata (+git.abc123). Pre-#185 this matched only the triple, so
-  // "0.14.0-rc1" silently passed as GA 0.14.0.
-  const match = raw
-    .trim()
-    .match(
-      /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?/
-    );
-  if (!match) return null;
-  const [, major, minor, patch, prerelease, build] = match;
-  const parts: VersionParts = {
-    major: Number.parseInt(major, 10),
-    minor: Number.parseInt(minor, 10),
-    patch: Number.parseInt(patch, 10),
-  };
-  if (prerelease) parts.prerelease = prerelease;
-  if (build) parts.build = build;
-  return parts;
+  // "0.14.0-rc1" silently passed as GA 0.14.0. Labels such as "minutes" and
+  // a leading v are accepted, but a candidate embedded in a larger token is
+  // not: without those boundaries "0.14.0not-a-release" used to pass as GA.
+  const candidate =
+    /[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?/g;
+  const trimmed = raw.trim();
+  for (const match of trimmed.matchAll(candidate)) {
+    const index = match.index ?? 0;
+    const end = index + match[0].length;
+    const before = trimmed[index - 1];
+    const after = trimmed[end];
+    if (before && /[\w.]/.test(before)) continue;
+    if (after && /[\w.+-]/.test(after)) continue;
+
+    const [, major, minor, patch, prerelease, build] = match;
+    const parts: VersionParts = {
+      major: Number.parseInt(major, 10),
+      minor: Number.parseInt(minor, 10),
+      patch: Number.parseInt(patch, 10),
+    };
+    if (prerelease) parts.prerelease = prerelease;
+    if (build) parts.build = build;
+    return parts;
+  }
+  return null;
+}
+
+function compareNumericIdentifier(left: string, right: string): number {
+  const normalizedLeft = left.replace(/^0+/, "") || "0";
+  const normalizedRight = right.replace(/^0+/, "") || "0";
+  if (normalizedLeft.length !== normalizedRight.length) {
+    return normalizedLeft.length < normalizedRight.length ? -1 : 1;
+  }
+  if (normalizedLeft !== normalizedRight) return normalizedLeft < normalizedRight ? -1 : 1;
+  return 0;
+}
+
+function comparePrerelease(left: string | undefined, right: string | undefined): number {
+  if (!left && !right) return 0;
+  if (!left) return 1;
+  if (!right) return -1;
+
+  const leftIdentifiers = left.split(".");
+  const rightIdentifiers = right.split(".");
+  const shared = Math.min(leftIdentifiers.length, rightIdentifiers.length);
+  for (let index = 0; index < shared; index += 1) {
+    const leftIdentifier = leftIdentifiers[index];
+    const rightIdentifier = rightIdentifiers[index];
+    if (leftIdentifier === rightIdentifier) continue;
+
+    const leftNumeric = /^\d+$/.test(leftIdentifier);
+    const rightNumeric = /^\d+$/.test(rightIdentifier);
+    if (leftNumeric && rightNumeric) {
+      return compareNumericIdentifier(leftIdentifier, rightIdentifier);
+    }
+    if (leftNumeric) return -1;
+    if (rightNumeric) return 1;
+    return leftIdentifier < rightIdentifier ? -1 : 1;
+  }
+  if (leftIdentifiers.length !== rightIdentifiers.length) {
+    return leftIdentifiers.length < rightIdentifiers.length ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Compare two parseable versions using semver precedence. Build metadata is ignored. */
+export function compareVersions(leftRaw: string, rightRaw: string): number | null {
+  const left = parseVersion(leftRaw);
+  const right = parseVersion(rightRaw);
+  if (!left || !right) return null;
+
+  for (const part of ["major", "minor", "patch"] as const) {
+    if (left[part] !== right[part]) return left[part] < right[part] ? -1 : 1;
+  }
+  return comparePrerelease(left.prerelease, right.prerelease);
 }
 
 const UPGRADE_ADVICE =

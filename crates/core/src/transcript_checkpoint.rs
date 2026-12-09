@@ -52,7 +52,7 @@ pub enum CheckpointSource {
 }
 
 /// Transcript lines for samples `[start_sample, end_sample)` of one source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointSpan {
     pub source: CheckpointSource,
     pub start_sample: u64,
@@ -63,13 +63,17 @@ pub struct CheckpointSpan {
     pub pcm_sha256: String,
     /// `[m:ss] text` lines on the source clock, before transcript cleanup.
     pub lines: Vec<String>,
+    /// Timed segments on the source clock, including word timings when
+    /// available (#1413). Empty in older checkpoints on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<transcribe::TranscriptSegment>,
     /// Whisper completed audio in this span after a Sherpa dispatch failure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sherpa_fell_back_to_whisper: bool,
 }
 
 /// The spans a host transcribed while recording. Order does not matter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptCheckpoint {
     pub version: u32,
     pub spans: Vec<CheckpointSpan>,
@@ -333,6 +337,7 @@ impl SpanTranscriber {
             settings: settings_fingerprint(&config, &hints),
             pcm_sha256: pcm_digest(samples),
             lines: result.lines,
+            segments: result.segments,
             sherpa_fell_back_to_whisper: result.stats.sherpa_fell_back_to_whisper,
         })
     }
@@ -506,7 +511,7 @@ impl<'a> SourcePass<'a> {
             &self.plan,
             accepted,
             decode,
-            |range, lines, sherpa_fell_back_to_whisper| {
+            |range, lines, segments, sherpa_fell_back_to_whisper| {
                 let Some(file) = progress.as_mut() else {
                     return;
                 };
@@ -517,6 +522,7 @@ impl<'a> SourcePass<'a> {
                     settings: self.settings.clone(),
                     pcm_sha256: pcm_digest(&self.samples[range.clone()]),
                     lines,
+                    segments,
                     sherpa_fell_back_to_whisper,
                 };
                 match file.add(span) {
@@ -579,10 +585,16 @@ fn assemble_source(
         &[DecodeGroup],
         &mut dyn FnMut(usize, &transcribe::ChunkLines),
     ) -> Result<transcribe::ChunkLines, TranscribeError>,
-    mut finished: impl FnMut(std::ops::Range<usize>, Vec<String>, bool),
+    mut finished: impl FnMut(
+        std::ops::Range<usize>,
+        Vec<String>,
+        Vec<transcribe::TranscriptSegment>,
+        bool,
+    ),
 ) -> Result<transcribe::ChunkLines, TranscribeError> {
     let mut out = transcribe::ChunkLines {
         lines: Vec::new(),
+        segments: Vec::new(),
         stats: transcribe::FilterStats {
             audio_duration_secs: samples.len() as f64 / SAMPLE_RATE as f64,
             ..Default::default()
@@ -603,16 +615,19 @@ fn assemble_source(
             let last = next - 1;
             let mut from = if first == 0 { 0 } else { cuts[first - 1] }.max(covered);
             let mut lines = Vec::new();
+            let mut segments = Vec::new();
             let mut sherpa_fell_back_to_whisper = false;
             let gap = decode(&groups[first..next], &mut |index, group| {
                 let g = first + index;
                 lines.extend(group.lines.iter().cloned());
+                segments.extend(group.segments.iter().cloned());
                 sherpa_fell_back_to_whisper |= group.stats.sherpa_fell_back_to_whisper;
                 let to = cuts[g].min(gap_end);
                 if to.saturating_sub(from) >= SAVE_EVERY_SAMPLES || g == last {
                     finished(
                         from..to,
                         std::mem::take(&mut lines),
+                        std::mem::take(&mut segments),
                         std::mem::take(&mut sherpa_fell_back_to_whisper),
                     );
                     from = to;
@@ -620,9 +635,11 @@ fn assemble_source(
             })?;
             out.add_stats(&gap.stats);
             out.lines.extend(gap.lines);
+            out.segments.extend(gap.segments);
         }
         if let Some(span) = span {
             out.lines.extend(span.lines.iter().cloned());
+            out.segments.extend(span.segments.iter().cloned());
             out.stats.sherpa_fell_back_to_whisper |= span.sherpa_fell_back_to_whisper;
             covered = span.end_sample as usize;
             while next < groups.len() && groups[next].start() < span.end_sample as usize {
@@ -745,6 +762,7 @@ mod tests {
             settings: settings.into(),
             pcm_sha256: pcm_digest(samples),
             lines: vec![format!("[0:{:02}] span at {start}", start / SAMPLE_RATE)],
+            segments: Vec::new(),
             sherpa_fell_back_to_whisper: false,
         }
     }
@@ -1060,6 +1078,7 @@ mod tests {
         let all: Vec<String> = first.lines.iter().chain(&second.lines).cloned().collect();
         let expected = transcribe::finish_chunk_lines(transcribe::ChunkLines {
             lines: all,
+            segments: Vec::new(),
             stats: Default::default(),
         })
         .unwrap();
@@ -1702,5 +1721,101 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, TranscribeError::EmptyAudio));
+    }
+
+    #[test]
+    fn checkpoint_roundtrip_preserves_word_timings_and_accepts_legacy_spans() {
+        use crate::decode_groups::{DecodedAudio, TimedText};
+        use crate::word_timing::WordTiming;
+
+        // Legacy checkpoints written before `segments` existed must still load.
+        let legacy_json = serde_json::json!({
+            "version": CHECKPOINT_VERSION,
+            "spans": [{
+                "source": "recording",
+                "start_sample": 0,
+                "end_sample": 16000,
+                "settings": "s",
+                "pcm_sha256": "abc",
+                "lines": ["[0:00] hello"],
+                "sherpa_fell_back_to_whisper": false
+            }]
+        });
+        let legacy: TranscriptCheckpoint = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.spans.len(), 1);
+        assert!(legacy.spans[0].segments.is_empty());
+
+        // Word-timed segments survive checkpoint save/load and are reassembled
+        // alongside newly decoded gap groups in source-clock order.
+        let audio = bursts(240.0);
+        let plan = DecodePlan::for_source(&audio, GROUP);
+        assert!(plan.groups().len() >= 2, "need at least two groups");
+
+        let mut word_decoder =
+            |chunk_audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+                let secs = chunk_audio.len() as f64 / RATE as f64;
+                Ok(Some(DecodedAudio {
+                    segments: vec![TimedText {
+                        start: 0.2,
+                        end: (secs - 0.1).max(1.0),
+                        text: "hello world".to_string(),
+                        words: vec![
+                            WordTiming {
+                                start: 0.2,
+                                end: 0.5,
+                                text: "hello".to_string(),
+                            },
+                            WordTiming {
+                                start: 0.6,
+                                end: 0.9,
+                                text: "world".to_string(),
+                            },
+                        ],
+                    }],
+                    stats: transcribe::FilterStats::default(),
+                }))
+            };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("word-timings.checkpoint.json");
+        let pass = SourcePass::new(&audio, CheckpointSource::Recording, "s".into(), GROUP);
+
+        let mut file = CheckpointFile::open(&path);
+        let first = pass
+            .assemble(&[], Some(&mut file), |groups, finished| {
+                crate::decode_groups::decode_groups_reporting(
+                    &mut word_decoder,
+                    &audio,
+                    groups,
+                    0,
+                    finished,
+                )
+            })
+            .unwrap();
+        assert_eq!(first.segments.len(), first.lines.len());
+        assert!(first.segments.iter().all(|s| s.words.len() == 2));
+
+        // Reload checkpoint from disk, drop the last span so assemble mixes a
+        // reused span with a newly decoded gap, and verify segments match.
+        let mut saved = load_checkpoint_file(&path).unwrap();
+        assert!(saved.spans.len() >= 2);
+        assert!(saved.spans.iter().all(|s| !s.segments.is_empty()));
+        saved.spans.pop();
+
+        let accepted = pass.accept(&saved.spans_for(CheckpointSource::Recording));
+        let reassembled = pass
+            .assemble(&accepted, None, |groups, finished| {
+                crate::decode_groups::decode_groups_reporting(
+                    &mut word_decoder,
+                    &audio,
+                    groups,
+                    0,
+                    finished,
+                )
+            })
+            .unwrap();
+
+        assert_eq!(reassembled.lines, first.lines);
+        assert_eq!(reassembled.segments, first.segments);
     }
 }

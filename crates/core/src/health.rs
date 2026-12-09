@@ -316,7 +316,7 @@ pub fn model_status(config: &Config) -> HealthItem {
         return HealthItem {
             label: "Speech model".into(),
             state: "attention".into(),
-            detail: "The sherpa plugin is not installed beside this binary. Install `minutes-macos-arm64-sherpa.tar.gz` or the signed desktop app to use Parakeet v3; this install will use Whisper instead.".into(),
+            detail: "The sherpa plugin is not installed beside this binary. Install `minutes-macos-arm64-sherpa-shared.tar.gz` or the signed desktop app to use Parakeet v3; this install will use Whisper instead.".into(),
             optional: false,
         };
     }
@@ -1107,7 +1107,9 @@ mod tests {
             std::env::remove_var("MINUTES_SHERPA_PLUGIN");
         }
         assert_eq!(status.state, "attention");
-        assert!(status.detail.contains("minutes-macos-arm64-sherpa.tar.gz"));
+        assert!(status
+            .detail
+            .contains("minutes-macos-arm64-sherpa-shared.tar.gz"));
         assert!(status.detail.contains("signed desktop app"));
         assert!(!status.detail.contains("Parakeet v3 is not installed"));
     }

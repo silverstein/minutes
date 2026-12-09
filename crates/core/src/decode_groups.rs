@@ -43,7 +43,8 @@
 //! Other engines keep one call per chunk: their plan has one chunk per group.
 
 use crate::error::TranscribeError;
-use crate::transcribe::{ChunkLines, FilterStats};
+use crate::transcribe::{ChunkLines, FilterStats, TranscriptSegment};
+use crate::word_timing::WordTiming;
 use whisper_guard::segments::{find_repetition_loop, LOOP_MIN_REPEATS, LOOP_MIN_WORDS};
 
 const RATE: usize = 16_000;
@@ -280,6 +281,7 @@ pub(crate) struct TimedText {
     pub(crate) start: f64,
     pub(crate) end: f64,
     pub(crate) text: String,
+    pub(crate) words: Vec<WordTiming>,
 }
 
 /// What a decoder returned for one call.
@@ -351,6 +353,7 @@ pub(crate) fn decode_groups_reporting(
 ) -> Result<ChunkLines, TranscribeError> {
     let mut out = ChunkLines {
         lines: Vec::new(),
+        segments: Vec::new(),
         stats: FilterStats::default(),
     };
     let mut tally = Tally::default();
@@ -359,6 +362,7 @@ pub(crate) fn decode_groups_reporting(
         finished(index, &lines);
         out.add_stats(&lines.stats);
         out.lines.extend(lines.lines);
+        out.segments.extend(lines.segments);
     }
     tracing::info!(
         groups = groups.len(),
@@ -425,6 +429,7 @@ fn decode_group(
         );
         let mut lines = ChunkLines {
             lines: Vec::new(),
+            segments: Vec::new(),
             stats: FilterStats::default(),
         };
         for chunk in &group.chunks {
@@ -433,6 +438,7 @@ fn decode_group(
             let one = one.into_lines(clock_offset);
             lines.add_stats(&one.stats);
             lines.lines.extend(one.lines);
+            lines.segments.extend(one.segments);
         }
         if lines
             .lines
@@ -459,6 +465,7 @@ fn decode_group(
     );
     let mut lines = ChunkLines {
         lines: Vec::new(),
+        segments: Vec::new(),
         stats: call.stats.clone(),
     };
     for (index, chunk) in group.chunks.iter().enumerate() {
@@ -468,13 +475,12 @@ fn decode_group(
             let one = one.into_lines(clock_offset);
             lines.add_stats(&one.stats);
             lines.lines.extend(one.lines);
+            lines.segments.extend(one.segments);
         } else {
-            lines.lines.extend(
-                call.lines
-                    .iter()
-                    .filter(|line| line.chunk == index)
-                    .map(|line| line.label(clock_offset)),
-            );
+            for line in call.lines.iter().filter(|line| line.chunk == index) {
+                lines.lines.push(line.label(clock_offset));
+                lines.segments.push(line.to_segment(clock_offset));
+            }
         }
     }
     Ok(lines)
@@ -529,11 +535,15 @@ fn group_runs(chunks: &[(usize, usize)]) -> Vec<Run> {
 struct PlacedLine {
     /// Where the line starts, in samples of the planned audio.
     at: f64,
+    /// Where the line ends, in seconds of the planned audio.
+    end_secs: f64,
     /// The index of the chunk of the call that the line belongs to.
     chunk: usize,
     /// The index of the speech stretch of the call that the line starts in.
     stretch: Option<usize>,
     text: String,
+    /// Word timings in seconds of the planned audio (before adding `clock_offset`).
+    words: Vec<WordTiming>,
 }
 
 impl PlacedLine {
@@ -542,6 +552,32 @@ impl PlacedLine {
         let secs = (clock_offset as f64 + self.at) / RATE as f64;
         let secs = secs.max(0.0).floor() as u64;
         format!("[{}:{:02}] {}", secs / 60, secs % 60, self.text)
+    }
+
+    /// The timed segment on the source clock, matching [`label`](Self::label).
+    fn to_segment(&self, clock_offset: usize) -> TranscriptSegment {
+        let clock_secs = clock_offset as f64 / RATE as f64;
+        let start = ((clock_offset as f64 + self.at) / RATE as f64).max(0.0);
+        let end = (clock_secs + self.end_secs).max(start);
+        let words = self
+            .words
+            .iter()
+            .map(|word| {
+                let w_start = (clock_secs + word.start).clamp(start, end);
+                let w_end = (clock_secs + word.end).clamp(w_start, end);
+                WordTiming {
+                    start: w_start,
+                    end: w_end,
+                    text: word.text.clone(),
+                }
+            })
+            .collect();
+        TranscriptSegment {
+            start,
+            end,
+            text: self.text.clone(),
+            words,
+        }
     }
 }
 
@@ -554,12 +590,19 @@ struct DecodedCall {
 
 impl DecodedCall {
     fn into_lines(self, clock_offset: usize) -> ChunkLines {
+        let lines = self
+            .lines
+            .iter()
+            .map(|line| line.label(clock_offset))
+            .collect();
+        let segments = self
+            .lines
+            .iter()
+            .map(|line| line.to_segment(clock_offset))
+            .collect();
         ChunkLines {
-            lines: self
-                .lines
-                .iter()
-                .map(|line| line.label(clock_offset))
-                .collect(),
+            lines,
+            segments,
             stats: self.stats,
         }
     }
@@ -622,11 +665,31 @@ fn decode_chunks(
                     .rposition(|&(start, _)| start as f64 <= at)
                     .unwrap_or(0),
             };
+            let start_secs = at / RATE as f64;
+            let end_secs =
+                joined_secs_to_planned_secs(&runs, segment.end.max(segment.start)).max(start_secs);
+            let words = segment
+                .words
+                .into_iter()
+                .map(|word| {
+                    let w_start =
+                        joined_secs_to_planned_secs(&runs, word.start).clamp(start_secs, end_secs);
+                    let w_end =
+                        joined_secs_to_planned_secs(&runs, word.end).clamp(w_start, end_secs);
+                    WordTiming {
+                        start: w_start,
+                        end: w_end,
+                        text: word.text,
+                    }
+                })
+                .collect();
             PlacedLine {
                 at,
+                end_secs,
                 chunk,
                 stretch,
                 text: segment.text,
+                words,
             }
         })
         .collect();
@@ -694,6 +757,19 @@ fn place_segment(speech: &[Stretch], runs: &[Run], segment: &TimedText) -> (f64,
             (at, None)
         }
     }
+}
+
+/// Map a timestamp in seconds on the joined decoder audio back to planned-audio
+/// seconds, respecting pauses omitted between runs.
+fn joined_secs_to_planned_secs(runs: &[Run], joined_secs: f64) -> f64 {
+    let sample = (joined_secs * RATE as f64).max(0.0);
+    let run = runs
+        .iter()
+        .rev()
+        .find(|run| run.joined as f64 <= sample)
+        .unwrap_or(&runs[0]);
+    let offset_in_run = (sample - run.joined as f64).clamp(0.0, run.len as f64);
+    (run.source as f64 + offset_in_run) / RATE as f64
 }
 
 /// Where the source sample `source` is in the decoder audio. `source` must be
@@ -856,6 +932,7 @@ pub(crate) mod fake {
                     start: index as f64 / RATE as f64,
                     end: end as f64 / RATE as f64,
                     text: format!("w{id}"),
+                    words: Vec::new(),
                 });
             }
             if segments.is_empty() {
@@ -1101,6 +1178,7 @@ mod tests {
             start,
             end,
             text: "x".into(),
+            words: Vec::new(),
         };
         let speech: Vec<Stretch> = speech
             .iter()
@@ -1315,6 +1393,7 @@ mod tests {
                         start,
                         end: start + 1.0,
                         text: text.to_string(),
+                        words: Vec::new(),
                     })
                     .collect(),
                 stats: FilterStats::default(),
@@ -1386,6 +1465,7 @@ mod tests {
                 start,
                 end: start + 0.5,
                 text: text.into(),
+                words: Vec::new(),
             };
             Ok(Some(DecodedAudio {
                 segments: if audio.len() > 6 * S {
@@ -1423,6 +1503,7 @@ mod tests {
                 start,
                 end,
                 text: text.into(),
+                words: Vec::new(),
             };
             Ok(Some(DecodedAudio {
                 segments: vec![
@@ -1548,5 +1629,106 @@ mod tests {
         assert!(plan.groups().is_empty());
         assert_eq!(plan.cuts(), &[samples.len()]);
         assert!(plan.matches_span(&samples[S..40 * S], S, 30 * S));
+    }
+
+    #[test]
+    fn decode_groups_preserve_word_timings_across_omitted_pauses_and_clock_offset() {
+        use crate::diarize::{apply_speakers_with_segments, DiarizationResult, SpeakerSegment};
+        use crate::transcribe::finish_chunk_lines;
+
+        // Two chunks separated by a 60s pause: group_runs cuts the pause down to
+        // 1s (0.5s after chunk 1 + 0.5s before chunk 2), so chunk 2 starts at
+        // joined time 4.0s while sitting at planned time 70.0s.
+        let samples = burst_audio(76.0, &[(2.0, 3.0, 1), (70.0, 4.0, 2)]);
+        let chunks = chunks_of(&[(2.0, 5.0), (70.0, 74.0)]);
+        let groups = pack_groups(&chunks, 30 * S);
+        assert_eq!(groups.len(), 1);
+        let clock_offset = 100 * S;
+
+        let mut decoder = |_audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+            Ok(Some(DecodedAudio {
+                segments: vec![
+                    TimedText {
+                        start: 0.2,
+                        end: 2.2,
+                        text: "First chunk".to_string(),
+                        words: vec![
+                            WordTiming {
+                                start: 0.2,
+                                end: 1.0,
+                                text: "First".to_string(),
+                            },
+                            WordTiming {
+                                start: 1.2,
+                                end: 2.2,
+                                text: "chunk".to_string(),
+                            },
+                        ],
+                    },
+                    // Joined time 4.2..7.4 maps across the omitted pause to
+                    // planned time 70.2..73.4 (+100s clock_offset => 170.2..173.4).
+                    TimedText {
+                        start: 4.2,
+                        end: 7.4,
+                        text: "Alice asks Bob answers".to_string(),
+                        words: vec![
+                            WordTiming {
+                                start: 4.2,
+                                end: 4.8,
+                                text: "Alice".to_string(),
+                            },
+                            WordTiming {
+                                start: 4.9,
+                                end: 5.5,
+                                text: "asks".to_string(),
+                            },
+                            WordTiming {
+                                start: 6.1,
+                                end: 6.7,
+                                text: "Bob".to_string(),
+                            },
+                            WordTiming {
+                                start: 6.8,
+                                end: 7.4,
+                                text: "answers".to_string(),
+                            },
+                        ],
+                    },
+                ],
+                stats: FilterStats::default(),
+            }))
+        };
+
+        let chunk_lines = decode_groups(&mut decoder, &samples, &groups, clock_offset).unwrap();
+        assert_eq!(chunk_lines.lines.len(), 2);
+        assert_eq!(chunk_lines.segments.len(), 2);
+        assert!((chunk_lines.segments[0].start - 102.2).abs() < 0.05);
+        assert!((chunk_lines.segments[1].start - 170.2).abs() < 0.05);
+        assert!((chunk_lines.segments[1].end - 173.4).abs() < 0.05);
+        assert!((chunk_lines.segments[1].words[2].start - 172.1).abs() < 0.05);
+
+        let result = finish_chunk_lines(chunk_lines).expect("decoded lines");
+        let diarization = DiarizationResult {
+            segments: vec![
+                SpeakerSegment {
+                    speaker: "SPEAKER_1".to_string(),
+                    start: 100.0,
+                    end: 171.8,
+                },
+                SpeakerSegment {
+                    speaker: "SPEAKER_2".to_string(),
+                    start: 171.8,
+                    end: 176.0,
+                },
+            ],
+            num_speakers: 2,
+            ..Default::default()
+        };
+
+        let labeled = apply_speakers_with_segments(&result.text, &result.segments, &diarization);
+        assert_eq!(
+            labeled,
+            "[SPEAKER_1 1:42] First chunk\n[SPEAKER_1 2:50] Alice asks\n[SPEAKER_2 2:52] Bob answers\n"
+        );
     }
 }

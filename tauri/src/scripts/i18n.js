@@ -118,8 +118,19 @@
     return rec;
   }
 
+  // Chinese typography puts no space beside full-width punctuation. The
+  // whitespace around a text node is there for the English source, so drop it
+  // on whichever side a translation starts or ends with full-width punctuation.
+  var FULLWIDTH_PUNCT = /[，。、；：？！「」『』（）《》〈〉【】⋯]/;
+
   function renderText(node, rec) {
-    var out = rec.lead + valueFor(currentLocale, rec.en) + rec.trail;
+    var value = valueFor(currentLocale, rec.en);
+    var lead = rec.lead, trail = rec.trail;
+    if (value !== rec.en) {
+      if (FULLWIDTH_PUNCT.test(value.charAt(0))) lead = '';
+      if (FULLWIDTH_PUNCT.test(value.charAt(value.length - 1))) trail = '';
+    }
+    var out = lead + value + trail;
     if (node.nodeValue !== out) node.nodeValue = out;
     rec.rendered = out; // remember exactly what we wrote (locale-independent bookkeeping)
   }

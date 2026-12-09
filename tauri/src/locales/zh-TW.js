@@ -679,7 +679,7 @@ window.__MINUTES_I18N['zh-TW'] = {
     "Fix typing": "修復輸入功能",
     "Check Minutes in Accessibility": "請在「輔助使用」中開啟 Minutes",
     "Could not open Accessibility settings": "無法開啟「輔助使用」設定",
-    "Copied · Accessibility off": "已複製 · 「輔助使用」未開啟",
+    "Copied · Accessibility off": "已複製 · 輔助使用權限未開啟",
 
     // ── Command palette ──
     "press Enter to run": "按 Enter 執行",
@@ -1602,7 +1602,7 @@ window.__MINUTES_I18N['zh-TW'] = {
     "to your": "到你的",
     "folder, then reopen and try again.": "資料夾，然後重新開啟再試一次。",
     "You installed via": "你是透過",
-    ". Update it yourself with:": "安裝的，請自行用以下指令更新：",
+    ". Update it yourself with:": " 安裝的，請自行用以下指令更新：",
     "You installed via Homebrew. Update it yourself with:": "你是透過 Homebrew 安裝的，請自行用以下指令更新：",
     "Using": "目前使用",
     ". Older copies further down your PATH are ignored:": "。PATH 中排在後面的舊版本會被忽略：",

@@ -3970,17 +3970,20 @@ fn diarize_with_pyannote_rs(
     // Local slots reset at every window; only acoustic evidence links them.
     let mut extractor = BoundedEmbeddingExtractor::new(&emb_model, emb_info)?;
     let threshold = config.diarization.threshold;
-    let min_embed_samples = (sample_rate as f64 * 1.5) as usize;
+    let min_core_samples = (sample_rate as f64 * 1.5) as usize;
+    let min_short_samples = (sample_rate as f64 * 0.6) as usize;
     let mut assignments = vec![None; speech_segments.len()];
     let mut evidence = Vec::with_capacity(speech_segments.len());
+    let mut short_evidence = Vec::with_capacity(speech_segments.len());
 
     for track in &speech_segments {
         cancellation.check()?;
         let clean_samples: usize = track.clean_regions.iter().map(|r| r.len()).sum();
-        if clean_samples < min_embed_samples {
+        if clean_samples < min_short_samples {
             // No cross-speaker temporal inheritance. A brief interjection or
             // overlap-only speaker cannot supply reliable identity evidence.
             evidence.push(None);
+            short_evidence.push(None);
             continue;
         }
         let mut audio = zeroize::Zeroizing::new(Vec::with_capacity(clean_samples));
@@ -3996,7 +3999,14 @@ fn diarize_with_pyannote_rs(
             return Err("invalid diarization embedding".into());
         }
         let embedding = l2_normalize(&raw);
-        evidence.push(Some((embedding, clean_samples as f64 / sample_rate as f64)));
+        let clean_secs = clean_samples as f64 / sample_rate as f64;
+        if clean_samples >= min_core_samples {
+            evidence.push(Some((embedding, clean_secs)));
+            short_evidence.push(None);
+        } else {
+            evidence.push(None);
+            short_evidence.push(Some((embedding, clean_secs)));
+        }
     }
 
     let mut indices = Vec::new();
@@ -4011,14 +4021,40 @@ fn diarize_with_pyannote_rs(
             });
         }
     }
-    let clusters = speaker_tracks::cluster_embeddings(
+    let mut short_indices = Vec::new();
+    let mut short_observations = Vec::new();
+    for (index, item) in short_evidence.iter().enumerate() {
+        if let Some((embedding, seconds)) = item {
+            short_indices.push(index);
+            short_observations.push(speaker_tracks::Observation {
+                embedding: embedding.clone(),
+                window: speech_segments[index].window,
+                seconds: *seconds,
+            });
+        }
+    }
+    let clustered = speaker_tracks::cluster_embeddings(
         &observations,
         threshold,
         MAX_SPEAKER_TEMPLATES,
         || cancellation.is_cancelled(),
     )?;
-    for (index, root) in indices.into_iter().zip(&clusters.roots) {
-        assignments[index] = Some(*root);
+    let refined = speaker_tracks::refine_and_assign_short_turns(
+        &observations,
+        &short_observations,
+        clustered,
+    );
+    let mut keep_evidence = vec![false; speech_segments.len()];
+    for ((index, root), keep) in indices
+        .into_iter()
+        .zip(&refined.core_roots)
+        .zip(&refined.core_evidence)
+    {
+        assignments[index] = *root;
+        keep_evidence[index] = *keep && root.is_some();
+    }
+    for (index, root) in short_indices.into_iter().zip(&refined.short_roots) {
+        assignments[index] = *root;
     }
 
     let mut labels = std::collections::HashMap::new();
@@ -4046,20 +4082,21 @@ fn diarize_with_pyannote_rs(
                 end: region.end as f64 / sample_rate as f64,
             });
         }
-        if let Some((embedding, seconds)) = evidence[index].take() {
-            speaker_embedding_segments
-                .entry(label)
-                .or_default()
-                .push(SpeakerEmbeddingSegment {
-                    embedding,
-                    embedding_seconds: seconds,
-                    speech_seconds: track.regions.iter().map(|r| r.len()).sum::<usize>() as f64
-                        / sample_rate as f64,
-                });
+        if keep_evidence[index] {
+            if let Some((embedding, seconds)) = evidence[index].take() {
+                speaker_embedding_segments.entry(label).or_default().push(
+                    SpeakerEmbeddingSegment {
+                        embedding,
+                        embedding_seconds: seconds,
+                        speech_seconds: track.regions.iter().map(|r| r.len()).sum::<usize>() as f64
+                            / sample_rate as f64,
+                    },
+                );
+            }
         }
     }
     for (root, label) in &labels {
-        speaker_embeddings.insert(label.clone(), l2_normalize(&clusters.embeddings[*root]));
+        speaker_embeddings.insert(label.clone(), l2_normalize(&refined.embeddings[*root]));
     }
     segments.sort_by(|a, b| {
         a.start

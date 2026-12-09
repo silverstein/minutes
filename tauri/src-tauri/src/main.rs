@@ -1089,11 +1089,14 @@ fn apply_tray_activity(
     let appearance = current_tray_appearance(app);
     if let Some(tray) = app.tray_by_id("minutes-tray") {
         if let Ok(icon) = tauri::image::Image::from_bytes(activity.icon_bytes(appearance)) {
-            tray.set_icon(Some(icon)).ok();
             // Active-state icons (recording/live/dictation) render with
             // template tinting OFF so their colored dot is visible; idle
             // uses the template so the M adopts the menu-bar tint.
-            tray.set_icon_as_template(!activity.is_active()).ok();
+            if activity.is_active() {
+                tray.set_icon(Some(icon)).ok();
+            } else {
+                tray.set_icon_templated(Some(icon)).ok();
+            }
         }
         tray.set_tooltip(Some(minutes_core::i18n::tr(activity.tooltip())))
             .ok();
@@ -2847,8 +2850,7 @@ fn main() {
                 .expect("load tray icon");
 
             let _tray = TrayIconBuilder::with_id("minutes-tray")
-                .icon(icon)
-                .icon_as_template(true)
+                .icon_templated(icon)
                 .menu(&menu)
                 .tooltip("Minutes")
                 .on_menu_event(move |app, event| {

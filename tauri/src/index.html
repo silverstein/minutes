@@ -14,6 +14,7 @@
   <script src="scripts/ui-zoom.js"></script>
   <script src="locales/zh-CN.js"></script>
   <script src="locales/pt-BR.js"></script>
+  <script src="locales/zh-TW.js"></script>
   <script src="scripts/i18n.js"></script>
   <link rel="stylesheet" href="styles/ui-zoom-tokens.css">
   <link rel="stylesheet" href="styles/dictation-experience.css">
@@ -7699,6 +7700,7 @@
               <option value="en">English</option>
               <option value="zh-CN">简体中文</option>
               <option value="pt-BR">Português (Brasil)</option>
+              <option value="zh-TW">繁體中文（臺灣）</option>
             </select>
             <div class="about-controls-meta">Display language for the app, menus, and notifications.</div>
           </div>
@@ -14899,7 +14901,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         setSettingsToggle('settings-notifications', notifyEnabled);
         copilotCriticalAlertsEnabled = s?.notifications?.copilot_critical_enabled === true;
         setSettingsToggle('settings-copilot-notifications', copilotCriticalAlertsEnabled);
-        // UI language — show the raw preference (auto/en/zh-CN/pt-BR), not the resolved locale.
+        // UI language — show the raw preference (auto/en/zh-CN/pt-BR/zh-TW), not the resolved locale.
         const uiLangSelect = document.getElementById('settings-ui-language');
         if (uiLangSelect && s?.ui?.language) uiLangSelect.value = s.ui.language;
         // Cues are localStorage-only (no config section).
@@ -16359,7 +16361,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       window.MinutesDictationReadiness?.refresh();
     });
     // UI language: persist via config + rebuild native shell, then apply to the
-    // frontend in place (cmd returns the resolved locale, "en" | "zh-CN" | "pt-BR").
+    // frontend in place (cmd returns the resolved locale, "en" | "zh-CN" | "pt-BR" | "zh-TW").
     document.getElementById('settings-ui-language').addEventListener('change', async (e) => {
       try {
         const resolved = await invoke('cmd_set_ui_language', { language: e.target.value });

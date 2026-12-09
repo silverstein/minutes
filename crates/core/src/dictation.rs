@@ -2934,6 +2934,7 @@ mod tests {
         // Auto-detect: a Chinese interface keeps Whisper.
         assert!(!parakeet_v3_fits_language(None, "zh-CN"));
         assert!(!parakeet_v3_fits_language(Some("auto"), "zh-CN"));
+        assert!(!parakeet_v3_fits_language(None, "zh-TW"));
         assert!(parakeet_v3_fits_language(None, "pt-BR"));
         assert!(parakeet_v3_fits_language(None, "en"));
     }

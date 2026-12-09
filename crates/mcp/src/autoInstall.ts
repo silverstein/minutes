@@ -1,4 +1,4 @@
-import { createHash } from "crypto";
+import { createHash, createPublicKey, verify as verifyEd25519 } from "crypto";
 import { gunzip } from "zlib";
 import { promisify } from "util";
 import { basename, dirname, join } from "path";
@@ -42,6 +42,129 @@ export type Sha256Entry = {
   filename: string;
   sha256: string;
 };
+
+// The same minisign public key as `tauri/src-tauri/tauri.conf.json`'s updater
+// configuration. It is not a secret: publishing it here lets the MCP installer
+// verify that SHA256SUMS.txt itself came from the release signing key before
+// trusting any checksum in it.
+export const UPDATER_PUBLIC_KEY_BASE64 =
+  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUyMjA0OUE4OTg1RjhCNDYKUldSR2kxK1lxRWtnNHRKQ2ZxenRqN1V6cFhCSUFDT0tZVTBHUk1LdGJuOFJzdTVkd2xsNjZFQTUK";
+const SHA256SUMS_ASSET = "SHA256SUMS.txt";
+const SHA256SUMS_SIGNATURE_ASSET = `${SHA256SUMS_ASSET}.sig`;
+
+export type MinisignPublicKey = {
+  keyId: Buffer;
+  publicKey: Buffer;
+};
+
+function minisignText(encodedOrText: string, kind: string): string {
+  const trimmed = encodedOrText.trim();
+  if (trimmed.startsWith("untrusted comment:")) return trimmed;
+  const decoded = Buffer.from(trimmed, "base64").toString("utf8").trim();
+  if (!decoded.startsWith("untrusted comment:")) {
+    throw new Error(`invalid ${kind}: expected a minisign text or base64-encoded minisign text`);
+  }
+  return decoded;
+}
+
+function base64Lines(
+  lines: string[],
+  index: number,
+  expectedLength: number,
+  kind: string
+): Buffer {
+  const value = Buffer.from(lines[index]?.trim() ?? "", "base64");
+  if (value.length !== expectedLength) {
+    throw new Error(`invalid ${kind}: malformed base64 payload`);
+  }
+  return value;
+}
+
+export function parseMinisignPublicKey(encodedOrText: string): MinisignPublicKey {
+  const lines = minisignText(encodedOrText, "public key").split(/\r?\n/);
+  if (lines.length < 2) {
+    throw new Error("invalid public key: missing key payload");
+  }
+  const key = base64Lines(lines, 1, 42, "public key");
+  if (key.subarray(0, 2).toString("ascii") !== "Ed") {
+    throw new Error("invalid public key: unsupported algorithm");
+  }
+  return {
+    keyId: Buffer.from(key.subarray(2, 10)),
+    publicKey: Buffer.from(key.subarray(10)),
+  };
+}
+
+function ed25519Key(publicKey: Buffer) {
+  return createPublicKey({
+    key: {
+      kty: "OKP",
+      crv: "Ed25519",
+      x: publicKey.toString("base64url"),
+    },
+    format: "jwk",
+  });
+}
+
+/**
+ * Verify a Tauri/minisign signature over exact bytes.
+ *
+ * Tauri writes `.sig` as base64-encoded minisign text. The inner signature uses
+ * the modern `ED` form: Ed25519 over the BLAKE2b-512 digest of the artifact.
+ * The fourth line is a second Ed25519 signature over the artifact signature
+ * plus the trusted comment, which is what makes the embedded `file:` metadata
+ * tamper-evident. Legacy unhashed `Ed` signatures are intentionally rejected.
+ */
+export function verifyMinisignSignedContent(options: {
+  content: Buffer;
+  signature: string;
+  publicKey: MinisignPublicKey;
+  expectedFileName?: string;
+}): void {
+  const lines = minisignText(options.signature, "signature").split(/\r?\n/);
+  if (lines.length !== 4 || !lines[2].startsWith("trusted comment: ")) {
+    throw new Error("invalid signature: expected a four-line minisign signature");
+  }
+  const signed = base64Lines(lines, 1, 74, "signature");
+  if (signed.subarray(0, 2).toString("ascii") !== "ED") {
+    throw new Error("invalid signature: unsupported or legacy algorithm");
+  }
+  const keyId = signed.subarray(2, 10);
+  if (!keyId.equals(options.publicKey.keyId)) {
+    throw new Error("signature verification failed: key id mismatch");
+  }
+  const signature = signed.subarray(10);
+  const trustedComment = lines[2].slice("trusted comment: ".length);
+  const globalSignature = base64Lines(lines, 3, 64, "signature");
+  const key = ed25519Key(options.publicKey.publicKey);
+
+  if (
+    options.expectedFileName !== undefined &&
+    !new RegExp(
+      `(?:^|\\t)file:${options.expectedFileName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\t|$)`
+    ).test(trustedComment)
+  ) {
+    throw new Error("signature verification failed: trusted file name mismatch");
+  }
+  if (
+    !verifyEd25519(
+      null,
+      Buffer.concat([signature, Buffer.from(trustedComment, "utf8")]),
+      key,
+      globalSignature
+    )
+  ) {
+    throw new Error("signature verification failed: trusted comment mismatch");
+  }
+  const digest = createHash("blake2b-512").update(options.content).digest();
+  if (!verifyEd25519(null, digest, key, signature)) {
+    throw new Error("signature verification failed: content mismatch");
+  }
+}
+
+function updaterPublicKey(): MinisignPublicKey {
+  return parseMinisignPublicKey(UPDATER_PUBLIC_KEY_BASE64);
+}
 
 export function parseSha256Sums(raw: string): Sha256Entry[] {
   const entries: Sha256Entry[] = [];
@@ -373,20 +496,35 @@ export async function downloadReleaseBinaryWithChecksum(options: {
   targetPath: string;
   execFileAsync: ExecFileAsync;
   baseUrl?: string;
+  updaterKey?: MinisignPublicKey;
 }): Promise<void> {
   const { binaryName, targetPath, execFileAsync } = options;
   const baseUrl =
     options.baseUrl ?? "https://github.com/silverstein/minutes/releases/latest/download";
-  const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
+  const sumsUrl = `${baseUrl}/${SHA256SUMS_ASSET}`;
+  const sumsSignatureUrl = `${baseUrl}/${SHA256SUMS_SIGNATURE_ASSET}`;
   const binaryUrl = `${baseUrl}/${binaryName}`;
   const tempSumsPath = `${targetPath}.SHA256SUMS.tmp`;
+  const tempSumsSignaturePath = `${targetPath}.SHA256SUMS.sig.tmp`;
   const tempBinaryPath = `${targetPath}.download`;
 
   try {
     await execFileAsync("curl", ["-fSL", "-o", tempSumsPath, sumsUrl], {
       timeout: 30000,
     });
-    const sums = await readFile(tempSumsPath, "utf8");
+    await execFileAsync("curl", ["-fSL", "-o", tempSumsSignaturePath, sumsSignatureUrl], {
+      timeout: 30000,
+    });
+    const sumsBytes = await readFile(tempSumsPath);
+    const sumsSignature = await readFile(tempSumsSignaturePath, "utf8");
+    verifyMinisignSignedContent({
+      content: sumsBytes,
+      signature: sumsSignature,
+      publicKey: options.updaterKey ?? updaterPublicKey(),
+      expectedFileName: SHA256SUMS_ASSET,
+    });
+
+    const sums = sumsBytes.toString("utf8");
     const expectedSha256 = findSha256ForAsset(sums, binaryName);
     if (!expectedSha256) {
       throw new ReleaseAssetUnavailableError(
@@ -416,5 +554,6 @@ export async function downloadReleaseBinaryWithChecksum(options: {
     throw error;
   } finally {
     await rm(tempSumsPath, { force: true }).catch(() => {});
+    await rm(tempSumsSignaturePath, { force: true }).catch(() => {});
   }
 }

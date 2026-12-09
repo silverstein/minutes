@@ -510,7 +510,12 @@ jobs:
     needs: [release_readiness, build, macos_sherpa_archive, mcpb]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
+    # The updater signing key is environment-scoped. Keep it out of the
+    # unsigned build jobs and expose it only to this final checksum step.
+    environment: production-release
     steps:
+      - uses: actions/checkout@v7
+
       - name: Download CLI artifacts
         uses: actions/download-artifact@v8
         with:
@@ -526,8 +531,33 @@ jobs:
           done > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload checksum release asset
+      - name: Add cargo bin directory to PATH
+        shell: bash
+        run: echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+      - name: Install Tauri CLI
+        run: .github/scripts/install-tauri-cli.sh "2.10.1"
+
+      - name: Sign SHA256SUMS.txt
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Missing required updater signing secret: TAURI_SIGNING_PRIVATE_KEY"
+            exit 1
+          fi
+          cargo tauri signer sign SHA256SUMS.txt \
+            --private-key "$TAURI_SIGNING_PRIVATE_KEY" \
+            --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          test -s SHA256SUMS.txt.sig
+
+      - name: Upload checksum release assets
         uses: softprops/action-gh-release@v3
         with:
           draft: true
-          files: SHA256SUMS.txt
+          files: |
+            SHA256SUMS.txt
+            SHA256SUMS.txt.sig

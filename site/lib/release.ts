@@ -9,7 +9,7 @@ export const MINUTES_MCP_TOOL_COUNT = 37;
 export const MINUTES_MCP_RESOURCE_COUNT = 12;
 export const MINUTES_MCP_PROMPT_COUNT = 6;
 export const MINUTES_CLI_COMMAND_COUNT = 65;
-export const MINUTES_TEST_COUNT = 4116;
+export const MINUTES_TEST_COUNT = 4121;
 
 export const APPLE_SILICON_DMG =
   `https://github.com/silverstein/minutes/releases/download/${MINUTES_RELEASE_TAG}/Minutes_${MINUTES_RELEASE_VERSION}_aarch64.dmg`;

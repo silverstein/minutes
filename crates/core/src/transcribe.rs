@@ -1154,6 +1154,33 @@ fn transcribe_chunk_lines(
     )
 }
 
+/// Per-chunk config for meeting chunk rotation: whole-recording `min_words`
+/// must not reject short individual turns (e.g. a 1-word "Yeah." chunk when
+/// `min_words = 3`), which would either silently drop the turn or trigger a
+/// spurious Sherpa->Whisper fallback on every brief reply. Whole-recording
+/// `min_words` is enforced once over the assembled transcript instead.
+fn per_chunk_transcription_config(config: &Config) -> Config {
+    let mut chunk_config = config.clone();
+    chunk_config.transcription.min_words = chunk_config.transcription.min_words.min(1);
+    chunk_config
+}
+
+pub(crate) fn meets_meeting_min_words(result: &TranscribeResult, config: &Config) -> bool {
+    result.stats.final_words >= config.transcription.min_words
+}
+
+/// Whether in-process Sherpa has its own Silero neural VAD available.
+///
+/// When Silero VAD is present, `sherpa_engine` already segments full
+/// recordings with neural speech detection (`threshold = 0.2`), 200 ms
+/// padding, and 30 s low-energy splits inside one reused recognizer.
+/// Pre-slicing audio through `detect_meeting_vad_chunks`'s 4x RMS energy gate
+/// drops quiet/far-field speakers and chops word onsets before Silero ever
+/// hears the audio.
+pub(crate) fn sherpa_uses_native_vad(config: &Config) -> bool {
+    effective_batch_engine(config) == "sherpa" && crate::sherpa_engine::silero_vad_available(config)
+}
+
 /// One call per chunk through the batch dispatcher, for engines other than
 /// in-process Whisper. Whisper decodes groups of chunks: see
 /// [`MeetingGroupDecoder`]. After each chunk, also a chunk with no speech,
@@ -1167,7 +1194,8 @@ fn transcribe_chunk_lines_reporting(
     hints: &DecodeHints,
     finished: &mut dyn FnMut(usize, &ChunkLines),
 ) -> Result<ChunkLines, TranscribeError> {
-    let mut session = BatchTranscriptionSession::new(config);
+    let chunk_config = per_chunk_transcription_config(config);
+    let mut session = BatchTranscriptionSession::new(&chunk_config);
     let mut out = ChunkLines {
         lines: Vec::new(),
         segments: Vec::new(),
@@ -1539,6 +1567,15 @@ pub(crate) fn transcribe_meeting_samples(
     hints: &DecodeHints,
 ) -> Result<TranscribeResult, TranscribeError> {
     let audio_duration_secs = samples.len() as f64 / 16000.0;
+    if sherpa_uses_native_vad(config) {
+        tracing::info!(
+            engine = %config.transcription.engine,
+            audio_secs = format!("{:.1}", audio_duration_secs),
+            "sherpa meeting transcription using native Silero VAD segmentation"
+        );
+        return transcribe_dispatch(audio_path, config, hints);
+    }
+
     let plan = crate::decode_groups::DecodePlan::for_source(samples, meeting_group_target(config));
 
     if plan.chunk_count() < MIN_MEETING_CHUNKS {
@@ -1571,7 +1608,9 @@ pub(crate) fn transcribe_meeting_samples(
         MeetingGroupDecoder::default().transcribe(samples, plan.groups(), 0, config, hints)?;
     lines.stats.audio_duration_secs = audio_duration_secs;
     if let Some(result) = finish_chunk_lines(lines) {
-        return Ok(result);
+        if meets_meeting_min_words(&result, config) {
+            return Ok(result);
+        }
     }
 
     transcribe_dispatch(audio_path, config, hints)
@@ -7504,5 +7543,90 @@ Hello there.
             labeled,
             "[SPEAKER_1 0:12] Alice opens\n[SPEAKER_2 0:13] Bob replies\n[...] [repeated audio removed - 2 identical segments collapsed]\n"
         );
+    }
+
+    #[test]
+    fn per_chunk_config_caps_min_words_and_meeting_gate_enforces_recording_minimum() {
+        let mut config = Config::default();
+        config.transcription.min_words = 3;
+        assert_eq!(
+            per_chunk_transcription_config(&config)
+                .transcription
+                .min_words,
+            1
+        );
+
+        config.transcription.min_words = 10;
+        assert_eq!(
+            per_chunk_transcription_config(&config)
+                .transcription
+                .min_words,
+            1
+        );
+
+        config.transcription.min_words = 0;
+        assert_eq!(
+            per_chunk_transcription_config(&config)
+                .transcription
+                .min_words,
+            0
+        );
+
+        let short_chunk = finish_chunk_lines(ChunkLines {
+            lines: vec!["[0:00] Yeah.".into()],
+            segments: Vec::new(),
+            stats: FilterStats {
+                raw_segments: 1,
+                ..Default::default()
+            },
+        })
+        .expect("single-word turn survives chunk assembly");
+        assert_eq!(short_chunk.stats.final_words, 2);
+
+        config.transcription.min_words = 3;
+        assert!(
+            !meets_meeting_min_words(&short_chunk, &config),
+            "recording-level gate still rejects a 1-word whole recording below min_words=3"
+        );
+        config.transcription.min_words = 2;
+        assert!(meets_meeting_min_words(&short_chunk, &config));
+        config.transcription.min_words = 0;
+        assert!(meets_meeting_min_words(&short_chunk, &config));
+    }
+
+    #[test]
+    fn sherpa_native_vad_bypass_requires_sherpa_and_installed_silero_vad() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.transcription.model_path = temp.path().to_path_buf();
+        config.transcription.engine = "whisper".into();
+        assert!(!sherpa_uses_native_vad(&config));
+
+        config.transcription.engine = "sherpa".into();
+        config.transcription.vad_model = temp.path().join("absent-vad.bin").display().to_string();
+        assert!(
+            !sherpa_uses_native_vad(&config),
+            "missing Silero VAD must keep chunked path (e.g. sherpa_meeting_reuse)"
+        );
+
+        #[cfg(all(feature = "engine-sherpa", feature = "whisper"))]
+        {
+            let vad_file = temp.path().join("ggml-silero-v6.2.0.bin");
+            std::fs::write(&vad_file, b"fixture").unwrap();
+            config.transcription.vad_model = "silero-v6.2.0".into();
+            assert!(crate::sherpa_engine::silero_vad_available(&config));
+        }
+
+        #[cfg(all(
+            feature = "engine-sherpa",
+            feature = "vad-ort",
+            not(feature = "whisper")
+        ))]
+        {
+            let vad_file = temp.path().join("silero-vad-v6.2.0.onnx");
+            std::fs::write(&vad_file, b"fixture").unwrap();
+            config.transcription.vad_model = "silero-v6.2.0".into();
+            assert!(crate::sherpa_engine::silero_vad_available(&config));
+        }
     }
 }

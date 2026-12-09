@@ -307,7 +307,8 @@ impl SpanTranscriber {
         if transcribe::should_bypass_meeting_chunk_rotation(
             &config,
             crate::pipeline::private_audio_processing_available(),
-        ) {
+        ) || transcribe::sherpa_uses_native_vad(&config)
+        {
             return Err(TranscribeError::TranscriptionFailed(
                 "checkpoint spans need meeting chunk rotation, which this engine cannot use here"
                     .into(),
@@ -393,7 +394,7 @@ pub(crate) fn transcribe_meeting_with_spans(
     let bypass = transcribe::should_bypass_meeting_chunk_rotation(
         config,
         crate::pipeline::private_audio_processing_available(),
-    );
+    ) || transcribe::sherpa_uses_native_vad(config);
     let pass = SourcePass::new(
         &samples,
         source,
@@ -445,11 +446,10 @@ pub(crate) fn transcribe_meeting_with_spans(
     })?;
 
     match transcribe::finish_chunk_lines(out) {
-        Some(result) => Ok(result),
-        // No text anywhere, so decoding the groups again gives none either.
-        // Let the whole-file path decide what that means, as the meeting
-        // path does.
-        None => transcribe::transcribe_dispatch(audio_path, config, hints),
+        Some(result) if transcribe::meets_meeting_min_words(&result, config) => Ok(result),
+        // No text anywhere (or below the recording word minimum), so let the
+        // whole-file path decide what that means, as the meeting path does.
+        _ => transcribe::transcribe_dispatch(audio_path, config, hints),
     }
 }
 

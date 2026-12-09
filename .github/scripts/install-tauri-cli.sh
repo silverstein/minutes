@@ -61,7 +61,18 @@ else
 
   mkdir -p "$work/unpacked"
   case "$asset" in
-    *.zip) unzip -q "$work/$asset" -d "$work/unpacked" ;;
+    *.zip)
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$work/$asset" -d "$work/unpacked"
+      elif command -v 7z >/dev/null 2>&1; then
+        7z x -y -o"$work/unpacked" "$work/$asset" >/dev/null
+      elif command -v powershell.exe >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
+        powershell.exe -NoProfile -NonInteractive -Command \
+          "Expand-Archive -LiteralPath '$(cygpath -w "$work/$asset")' -DestinationPath '$(cygpath -w "$work/unpacked")' -Force"
+      else
+        python3 -m zipfile -e "$work/$asset" "$work/unpacked"
+      fi
+      ;;
     *.tgz) tar -xzf "$work/$asset" -C "$work/unpacked" ;;
   esac
 

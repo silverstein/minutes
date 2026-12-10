@@ -594,7 +594,7 @@ impl BoundedCommand {
         }
     }
 
-    #[cfg(all(test, not(target_os = "macos")))]
+    #[cfg(all(test, unix, not(target_os = "macos")))]
     pub(crate) fn new_bound_executable(path: &Path) -> std::io::Result<Self> {
         Self::from_bound_executable(BoundExecutable::bind(path)?)
     }

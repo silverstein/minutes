@@ -216,8 +216,7 @@ jobs:
 
       - name: Clippy PocketStation capture (Windows)
         if: runner.os == 'Windows'
-        # Test targets are not linted on Windows yet: #1250.
-        run: cargo clippy -p minutes-core --no-default-features --features pocketstation-capture -- -D warnings
+        run: cargo clippy -p minutes-core --no-default-features --features pocketstation-capture --all-targets -- -D warnings
 
       - name: Build core with parakeet (cross-platform)
         # Guards against Linux-parakeet breakage that today only surfaces

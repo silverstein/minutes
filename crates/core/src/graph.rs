@@ -10,7 +10,7 @@ use crate::person_identity::PersonCanonicalizer;
 use chrono::Local;
 #[cfg(all(not(windows), not(target_os = "macos")))]
 use notify::{Config as NotifyConfig, RecommendedWatcher, Watcher};
-#[cfg(any(test, all(not(windows), not(target_os = "macos"))))]
+#[cfg(all(not(windows), any(test, not(target_os = "macos"))))]
 use notify::{EventKind as NotifyEventKind, RecursiveMode};
 use rusqlite::{limits::Limit, params, Connection};
 use serde::{Deserialize, Serialize};
@@ -1135,7 +1135,7 @@ fn path_touches_sqlite_correction(path: &Path, database: &Path) -> bool {
             })
 }
 
-#[cfg(any(test, all(not(windows), not(target_os = "macos"))))]
+#[cfg(all(not(windows), any(test, not(target_os = "macos"))))]
 fn classify_graph_notify_event(event: notify::Result<notify::Event>) -> Option<GraphJournalEvent> {
     match event {
         Ok(event) if event.need_rescan() => Some(GraphJournalEvent::Overflow),
@@ -1153,7 +1153,7 @@ fn classify_graph_notify_event(event: notify::Result<notify::Event>) -> Option<G
     }
 }
 
-#[cfg(any(test, all(not(windows), not(target_os = "macos"))))]
+#[cfg(all(not(windows), any(test, not(target_os = "macos"))))]
 fn non_windows_graph_watch_specs(
     corpus_root: &Path,
     correction_root: &Path,

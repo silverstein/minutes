@@ -69,6 +69,7 @@ engine = "none"           # Default: Claude summarizes conversationally via MCP
 agent_command = "claude"  # Which CLI to use when engine = "agent" (claude, codex, opencode, pi, etc.)
 ollama_url = "http://localhost:11434"
 ollama_model = "llama3.2"
+# ollama_threads = 4           # Optional CPU thread cap for local post-record inference
 openai_compatible_base_url = "http://localhost:11434/v1"
 openai_compatible_model = "llama3.2"
 openai_compatible_api_key_env = "" # Blank means no Authorization header for local endpoints. Desktop cloud endpoints can still use a saved Keychain key without rewriting config.

@@ -60,6 +60,7 @@ the compatibility boundary with saved voice profiles.
 | `agent_command` | `"claude"` | CLI to shell out to when engine = `"agent"` (`claude`, `codex`, `opencode`, `pi`, `agent` / Cursor Agent, etc.) |
 | `ollama_url` | `http://localhost:11434` | Ollama server URL |
 | `ollama_model` | `"llama3.2"` | Model name pulled in Ollama |
+| `ollama_threads` | unset | Optional positive CPU thread cap passed to Ollama as `num_thread` for post-record local inference. Unset or `0` uses Ollama's server default. |
 | `openai_compatible_base_url` | `http://localhost:11434/v1` | OpenAI-compatible base URL. Minutes appends `/chat/completions` unless it is already present. |
 | `openai_compatible_model` | `"llama3.2"` | Model name for the compatible endpoint. |
 | `openai_compatible_api_key_env` | unset | Optional environment variable name containing the API key. Leave blank for local servers. The desktop app can also save a gateway key in macOS Keychain and use that runtime secret for non-local endpoints without rewriting shared config. |

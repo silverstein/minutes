@@ -240,8 +240,11 @@ export function parseAttributionSource(raw: string): AttributionSource {
   ) {
     return raw;
   }
+  if (!raw) {
+    return "llm";
+  }
 
-  return "llm";
+  return raw;
 }
 
 function parseDiagnosticConfidence(raw: unknown): DiagnosticConfidence {

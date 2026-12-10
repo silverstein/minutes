@@ -881,20 +881,21 @@ SPEAKER_0: hello
     expect(result?.frontmatter.speaker_map).toBeUndefined();
   });
 
-  it("falls back to safe defaults for unknown confidence/source values", () => {
+  it("falls back for unknown confidence and preserves unknown source values", () => {
     const sketchy = MEETING_WITH_SPEAKERS.replace(
       /confidence: medium/,
       "confidence: bogus"
     ).replace(/source: llm/, "source: aliens");
     const result = parseFrontmatter(sketchy, "/t/m.md");
     expect(result?.frontmatter.speaker_map?.[0].confidence).toBe("medium");
-    expect(result?.frontmatter.speaker_map?.[0].source).toBe("llm");
+    expect(result?.frontmatter.speaker_map?.[0].source).toBe("aliens");
   });
 
   it("parses new attribution sources explicitly", () => {
     expect(parseAttributionSource("ml-bleed-degraded")).toBe("ml-bleed-degraded");
     expect(parseAttributionSource("stem-recovery")).toBe("stem-recovery");
-    expect(parseAttributionSource("aliens")).toBe("llm");
+    expect(parseAttributionSource("aliens")).toBe("aliens");
+    expect(parseAttributionSource("")).toBe("llm");
   });
 
   it("preserves recording_health enum fields", () => {

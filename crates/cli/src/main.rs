@@ -4434,7 +4434,7 @@ fn cmd_stop(_config: &Config) -> Result<()> {
                 }
                 // Sentinel only, as for a recording above: a desktop app running
                 // Live in-process would be killed by SIGTERM (#1271).
-                minutes_core::pid::write_stop_sentinel()
+                minutes_core::pid::write_stop_sentinel_for_session(lt_state.pid())
                     .map_err(|e| anyhow::anyhow!("failed to write stop sentinel: {}", e))?;
                 // Poll for PID removal
                 let start = std::time::Instant::now();

@@ -3648,6 +3648,7 @@ fn main() {
             meeting_doc_commands::cmd_meeting_doc_autopilot_status,
             meeting_doc_commands::cmd_meeting_doc_autopilot_set,
             meeting_doc_commands::cmd_meeting_doc_synthesize_now,
+            meeting_doc_commands::cmd_meeting_doc_live_feed,
             commands::cmd_start_dictation,
             commands::cmd_show_dictation_permission_help,
             commands::cmd_stop_dictation,

@@ -559,3 +559,38 @@ test("Live Autopilot toggle, Synthesize now, Live Outline, and agenda citation b
   assert.match(agendaCard.children[1].textContent, /minutes-strategist · transcript_final:line-5/);
   assert.equal(get("live-doc-badge").textContent, "1");
 });
+
+test("Live Transcript feed renders enrolled voice badge and XSS-safe named speaker pills", async () => {
+  const doc = sampleDoc();
+  const { get, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_live_feed: () => ({
+      enrolledVoiceCount: 2,
+      totalLines: 14,
+      lines: [
+        { line: 13, offsetMs: 134000, speaker: "Mat <script>", text: "Let's lock Q3 pricing today." },
+        { line: 14, offsetMs: 141000, speaker: null, text: "Sounds good." },
+      ],
+    }),
+  });
+
+  await flush();
+  await get("btn-live-doc-open").emit("click");
+  await flush();
+
+  assert.equal(get("live-doc-voice-chip").dataset.active, "true");
+  assert.equal(get("live-doc-voice-chip").textContent, "2 enrolled voices active");
+
+  const rows = get("live-doc-feed-list").children;
+  assert.equal(rows.length, 2);
+  // First row: #13 · 02:14 + named speaker pill + text.
+  assert.equal(rows[0].children.length, 3);
+  assert.equal(rows[0].children[0].textContent, "#13 · 02:14");
+  assert.equal(rows[0].children[1].textContent, "Mat <script>");
+  assert.equal(rows[0].children[2].textContent, "Let's lock Q3 pricing today.");
+  // Second row: anonymous (no speaker pill).
+  assert.equal(rows[1].children.length, 2);
+  assert.equal(rows[1].children[0].textContent, "#14 · 02:21");
+  assert.equal(rows[1].children[1].textContent, "Sounds good.");
+});

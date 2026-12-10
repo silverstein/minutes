@@ -879,7 +879,19 @@ impl LiveTranscriptWriter {
 
     /// Append a transcribed utterance to the JSONL file.
     /// Returns true if the write succeeded, false if JSONL is broken (data loss).
+    #[cfg(test)]
     fn write_utterance(&mut self, text: &str, duration_secs: f64) -> bool {
+        self.write_utterance_with_speaker(text, duration_secs, None)
+    }
+
+    /// Append a transcribed utterance with an optional high-confidence live speaker label.
+    /// Returns true if the write succeeded, false if JSONL is broken (data loss).
+    fn write_utterance_with_speaker(
+        &mut self,
+        text: &str,
+        duration_secs: f64,
+        speaker: Option<String>,
+    ) -> bool {
         let Some(text) = normalize_live_transcript_text(text) else {
             return true; // not a failure, just nothing to write
         };
@@ -896,7 +908,7 @@ impl LiveTranscriptWriter {
             offset_ms: offset.as_millis() as u64,
             duration_ms: (duration_secs * 1000.0) as u64,
             text,
-            speaker: None,
+            speaker,
         };
 
         match serde_json::to_string(&line) {
@@ -1602,6 +1614,8 @@ fn run_inner(
         }
     }
 
+    let mut speaker_id = crate::voice::LiveSpeakerIdentifier::try_from_config(config);
+
     tracing::info!("live transcript session started");
 
     loop {
@@ -1628,6 +1642,7 @@ fn run_inner(
                     config,
                     &mut streaming,
                     &mut whisper_ctx,
+                    &mut speaker_id,
                     "standalone",
                 );
                 #[cfg(not(feature = "parakeet"))]
@@ -1640,6 +1655,7 @@ fn run_inner(
                     config,
                     &mut streaming,
                     &mut whisper_ctx,
+                    &mut speaker_id,
                     "standalone",
                 );
                 supersede_partial_after_finalize(
@@ -1669,6 +1685,7 @@ fn run_inner(
                     config,
                     &mut streaming,
                     &mut whisper_ctx,
+                    &mut speaker_id,
                     "standalone",
                 );
                 #[cfg(not(feature = "parakeet"))]
@@ -1681,6 +1698,7 @@ fn run_inner(
                     config,
                     &mut streaming,
                     &mut whisper_ctx,
+                    &mut speaker_id,
                     "standalone",
                 );
                 supersede_partial_after_finalize(
@@ -1750,6 +1768,7 @@ fn run_inner(
                             config,
                             &mut streaming,
                             &mut whisper_ctx,
+                            &mut speaker_id,
                             "standalone",
                         );
                         #[cfg(not(feature = "parakeet"))]
@@ -1762,6 +1781,7 @@ fn run_inner(
                             config,
                             &mut streaming,
                             &mut whisper_ctx,
+                            &mut speaker_id,
                             "standalone",
                         );
                         supersede_partial_after_finalize(
@@ -1831,6 +1851,7 @@ fn run_inner(
                                 config,
                                 &mut streaming,
                                 &mut whisper_ctx,
+                                &mut speaker_id,
                                 "standalone",
                             );
                             #[cfg(not(feature = "parakeet"))]
@@ -1843,6 +1864,7 @@ fn run_inner(
                                 config,
                                 &mut streaming,
                                 &mut whisper_ctx,
+                                &mut speaker_id,
                                 "standalone",
                             );
                             supersede_partial_after_finalize(
@@ -1917,6 +1939,7 @@ fn run_inner(
                     config,
                     &mut streaming,
                     &mut whisper_ctx,
+                    &mut speaker_id,
                     "standalone",
                 );
                 #[cfg(not(feature = "parakeet"))]
@@ -1929,6 +1952,7 @@ fn run_inner(
                     config,
                     &mut streaming,
                     &mut whisper_ctx,
+                    &mut speaker_id,
                     "standalone",
                 );
                 supersede_partial_after_finalize(
@@ -1958,6 +1982,7 @@ fn run_inner(
                 config,
                 &mut streaming,
                 &mut whisper_ctx,
+                &mut speaker_id,
                 "standalone",
             );
             #[cfg(not(feature = "parakeet"))]
@@ -1970,6 +1995,7 @@ fn run_inner(
                 config,
                 &mut streaming,
                 &mut whisper_ctx,
+                &mut speaker_id,
                 "standalone",
             );
             supersede_partial_after_finalize(
@@ -2790,10 +2816,12 @@ fn sidecar_coverage(
 }
 
 #[cfg(feature = "whisper")]
+#[allow(clippy::too_many_arguments)]
 fn write_timed_sidecar_utterance(
     writer: &Mutex<Option<LiveTranscriptWriter>>,
     text: &str,
     duration_secs: f64,
+    speaker: Option<String>,
     timings: &mut SidecarWorkerTimings,
     spans: &[AudioSpan],
     provenance: Option<RecognitionProvenance>,
@@ -2805,7 +2833,7 @@ fn write_timed_sidecar_utterance(
         let previous_line = w.line_count;
         let written = timings
             .writer_write
-            .measure(|| w.write_utterance(text, duration_secs));
+            .measure(|| w.write_utterance_with_speaker(text, duration_secs, speaker));
         if let (Some(ledger), Some(provenance)) = (w.coverage.as_mut(), provenance.as_ref()) {
             if written && w.line_count > previous_line {
                 if let Some(normalized) = normalize_live_transcript_text(text) {
@@ -3185,6 +3213,7 @@ fn finalize_live_utterance(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
+    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
     source: &'static str,
 ) -> bool {
     #[cfg(not(target_os = "macos"))]
@@ -3194,7 +3223,10 @@ fn finalize_live_utterance(
     if *apple_live_enabled {
         match transcribe_with_apple_speech_for_live_sidecar(apple_utterance_samples, config) {
             Ok(Some((text, duration_secs))) => {
-                let ok = writer.write_utterance(&text, duration_secs);
+                let speaker = speaker_id
+                    .as_mut()
+                    .and_then(|id| id.identify(apple_utterance_samples));
+                let ok = writer.write_utterance_with_speaker(&text, duration_secs, speaker);
                 apple_utterance_samples.clear();
                 return ok;
             }
@@ -3247,7 +3279,10 @@ fn finalize_live_utterance(
 
                 match fallback_result {
                     Ok(Some((text, duration_secs))) => {
-                        let ok = writer.write_utterance(&text, duration_secs);
+                        let speaker = speaker_id
+                            .as_mut()
+                            .and_then(|id| id.identify(apple_utterance_samples));
+                        let ok = writer.write_utterance_with_speaker(&text, duration_secs, speaker);
                         apple_utterance_samples.clear();
                         return ok;
                     }
@@ -3266,7 +3301,10 @@ fn finalize_live_utterance(
     if *parakeet_live_enabled {
         match transcribe_with_parakeet_for_live_sidecar(parakeet_utterance_samples, config) {
             Ok(Some((text, duration_secs))) => {
-                let ok = writer.write_utterance(&text, duration_secs);
+                let speaker = speaker_id
+                    .as_mut()
+                    .and_then(|id| id.identify(parakeet_utterance_samples));
+                let ok = writer.write_utterance_with_speaker(&text, duration_secs, speaker);
                 parakeet_utterance_samples.clear();
                 return ok;
             }
@@ -3291,7 +3329,11 @@ fn finalize_live_utterance(
                                 None,
                             )
                         {
-                            let ok = writer.write_utterance(&text, duration_secs);
+                            let speaker = speaker_id
+                                .as_mut()
+                                .and_then(|id| id.identify(parakeet_utterance_samples));
+                            let ok =
+                                writer.write_utterance_with_speaker(&text, duration_secs, speaker);
                             parakeet_utterance_samples.clear();
                             return ok;
                         }
@@ -3318,7 +3360,11 @@ fn finalize_live_utterance(
                 // actually written: a failed JSONL write means the user never
                 // received this transcript, so it must not appear as evidence.
                 // No-op unless shadow is armed.
-                let written = writer.write_utterance(&sr.text, sr.duration_secs);
+                let speaker = speaker_id
+                    .as_mut()
+                    .and_then(|id| id.identify(streaming.buffered_samples()));
+                let written =
+                    writer.write_utterance_with_speaker(&sr.text, sr.duration_secs, speaker);
                 if written {
                     writer.submit_whisper_shadow(&sr.text);
                 }
@@ -3365,6 +3411,7 @@ fn finalize_on_exit(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
+    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
     source: &'static str,
 ) {
     if !finalize_live_utterance(
@@ -3378,6 +3425,7 @@ fn finalize_on_exit(
         config,
         streaming,
         whisper_ctx,
+        speaker_id,
         source,
     ) {
         tracing::error!(
@@ -3396,13 +3444,17 @@ fn finalize_live_utterance(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
+    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
     source: &'static str,
 ) -> bool {
     #[cfg(target_os = "macos")]
     if *apple_live_enabled {
         match transcribe_with_apple_speech_for_live_sidecar(apple_utterance_samples, config) {
             Ok(Some((text, duration_secs))) => {
-                let ok = writer.write_utterance(&text, duration_secs);
+                let speaker = speaker_id
+                    .as_mut()
+                    .and_then(|id| id.identify(apple_utterance_samples));
+                let ok = writer.write_utterance_with_speaker(&text, duration_secs, speaker);
                 apple_utterance_samples.clear();
                 return ok;
             }
@@ -3427,7 +3479,11 @@ fn finalize_live_utterance(
                                 None,
                             )
                         {
-                            let ok = writer.write_utterance(&text, duration_secs);
+                            let speaker = speaker_id
+                                .as_mut()
+                                .and_then(|id| id.identify(apple_utterance_samples));
+                            let ok =
+                                writer.write_utterance_with_speaker(&text, duration_secs, speaker);
                             apple_utterance_samples.clear();
                             return ok;
                         }
@@ -3453,7 +3509,11 @@ fn finalize_live_utterance(
                 // actually written: a failed JSONL write means the user never
                 // received this transcript, so it must not appear as evidence.
                 // No-op unless shadow is armed.
-                let written = writer.write_utterance(&sr.text, sr.duration_secs);
+                let speaker = speaker_id
+                    .as_mut()
+                    .and_then(|id| id.identify(streaming.buffered_samples()));
+                let written =
+                    writer.write_utterance_with_speaker(&sr.text, sr.duration_secs, speaker);
                 if written {
                     writer.submit_whisper_shadow(&sr.text);
                 }
@@ -3489,6 +3549,7 @@ fn finalize_on_exit(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
+    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
     source: &'static str,
 ) {
     if !finalize_live_utterance(
@@ -3500,6 +3561,7 @@ fn finalize_on_exit(
         config,
         streaming,
         whisper_ctx,
+        speaker_id,
         source,
     ) {
         tracing::error!(
@@ -3680,6 +3742,8 @@ fn run_sidecar_inner_mpsc(
                 // the consumer thread, as before) dropped the first ~13s of
                 // every meeting. Parakeet sessions never pay it at all.
                 let mut whisper_ctx: Option<whisper_rs::WhisperContext> = None;
+                let mut speaker_id_loaded = false;
+                let mut speaker_id: Option<crate::voice::LiveSpeakerIdentifier> = None;
                 if drafts_enabled {
                     match timings
                         .whisper_model_load
@@ -3723,10 +3787,18 @@ fn run_sidecar_inner_mpsc(
                         );
                         counters.pending.fetch_sub(1, Ordering::Relaxed);
                         if let Some((text, duration_secs)) = result {
+                            if !speaker_id_loaded {
+                                speaker_id =
+                                    crate::voice::LiveSpeakerIdentifier::try_from_config(&config);
+                                speaker_id_loaded = true;
+                            }
+                            let speaker =
+                                speaker_id.as_mut().and_then(|id| id.identify(&job.samples));
                             write_timed_sidecar_utterance(
                                 &writer,
                                 &text,
                                 duration_secs,
+                                speaker,
                                 &mut timings,
                                 &job.spans,
                                 config
@@ -3811,10 +3883,20 @@ fn run_sidecar_inner_mpsc(
                             );
                             counters.pending.fetch_sub(1, Ordering::Relaxed);
                             if let Some((text, duration_secs)) = result {
+                                if !speaker_id_loaded {
+                                    speaker_id =
+                                        crate::voice::LiveSpeakerIdentifier::try_from_config(
+                                            &config,
+                                        );
+                                    speaker_id_loaded = true;
+                                }
+                                let speaker =
+                                    speaker_id.as_mut().and_then(|id| id.identify(&job.samples));
                                 write_timed_sidecar_utterance(
                                     &writer,
                                     &text,
                                     duration_secs,
+                                    speaker,
                                     &mut timings,
                                     &job.spans,
                                     config
@@ -5034,7 +5116,7 @@ mod tests {
             ));
             let mut timings = SidecarWorkerTimings::default();
             let text = "Synthetic discussion content stays in the transcript.";
-            write_timed_sidecar_utterance(&writer, text, 2.5, &mut timings, &[], None);
+            write_timed_sidecar_utterance(&writer, text, 2.5, None, &mut timings, &[], None);
             let (lines, _, path) = lock_ignore_poison(&writer).take().unwrap().finalize();
             assert_eq!(lines, 1);
             assert!(
@@ -5069,6 +5151,7 @@ mod tests {
                 &writer,
                 text,
                 2.5,
+                None,
                 &mut SidecarWorkerTimings::default(),
                 &[],
                 None,
@@ -5106,6 +5189,7 @@ mod tests {
                 &writer,
                 "Only final text is durable.",
                 2.5,
+                Some("Mat".into()),
                 &mut SidecarWorkerTimings::default(),
                 &[span],
                 Some(sidecar_provenance(&config, false)),
@@ -5114,6 +5198,7 @@ mod tests {
             let line: TranscriptLine =
                 serde_json::from_str(std::fs::read_to_string(transcript_path).unwrap().trim())
                     .unwrap();
+            assert_eq!(line.speaker.as_deref(), Some("Mat"));
             assert!(line.offset_ms >= 20_000); // legacy rendering is unchanged
             let text = std::fs::read_to_string(path).unwrap();
             let rows: Vec<serde_json::Value> = text

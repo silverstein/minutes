@@ -221,6 +221,11 @@ impl StreamingWhisper {
         self.audio_buffer.len() as f64 / 16000.0
     }
 
+    /// Borrow the 16 kHz mono PCM samples accumulated for the current utterance.
+    pub fn buffered_samples(&self) -> &[f32] {
+        &self.audio_buffer
+    }
+
     fn transcription_window_start(&self, is_final: bool) -> usize {
         if is_final || self.partial_max_samples == 0 {
             0

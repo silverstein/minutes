@@ -4865,6 +4865,75 @@
       color: var(--orange);
     }
 
+    .live-doc-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+
+    .live-doc-section-head .live-doc-section-title {
+      margin-bottom: 0;
+    }
+
+    .live-doc-voice-chip {
+      font-size: var(--text-2xs);
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-fill-strong);
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .live-doc-voice-chip[data-active="true"] {
+      background: var(--green-tint);
+      color: var(--green);
+    }
+
+    .live-doc-feed-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 176px;
+      overflow-y: auto;
+    }
+
+    .live-doc-feed-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: var(--text-xs);
+      line-height: 1.45;
+      color: var(--text);
+    }
+
+    .live-doc-feed-meta {
+      font-family: var(--font-mono, monospace);
+      font-size: var(--text-2xs);
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+
+    .live-doc-feed-speaker {
+      font-size: var(--text-2xs);
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .live-doc-feed-text {
+      min-width: 0;
+      color: var(--text);
+    }
+
     .upcoming .btn-secondary {
       text-transform: none;
       letter-spacing: 0;
@@ -7603,6 +7672,14 @@
           <div class="live-doc-section" id="live-doc-outline-section">
             <div class="live-doc-section-title">Live Outline</div>
             <div class="live-doc-stack" id="live-doc-outline-box"></div>
+          </div>
+
+          <div class="live-doc-section" id="live-doc-feed-section">
+            <div class="live-doc-section-head">
+              <div class="live-doc-section-title">Live Transcript · Named Speakers</div>
+              <span class="live-doc-voice-chip" id="live-doc-voice-chip" data-active="false">Checking enrolled voices…</span>
+            </div>
+            <div class="live-doc-feed-list" id="live-doc-feed-list"></div>
           </div>
 
           <div class="live-doc-section">

@@ -843,6 +843,52 @@ pub async fn cmd_meeting_doc_synthesize_now(
     .map_err(|e| format!("Synthesize task failed: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveFeedLine {
+    pub line: usize,
+    pub offset_ms: u64,
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveFeedResponse {
+    pub lines: Vec<LiveFeedLine>,
+    pub total_lines: usize,
+    pub enrolled_voice_count: usize,
+}
+
+#[tauri::command]
+pub async fn cmd_meeting_doc_live_feed(limit: Option<usize>) -> Result<LiveFeedResponse, String> {
+    let cap = limit.unwrap_or(8).clamp(1, 24);
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = Config::load();
+        let enrolled_voice_count = minutes_core::voice::count_active_profiles_for_config(&config);
+        let all = read_live_transcript_lines(0).unwrap_or_default();
+        let total_lines = all.len();
+        let start = total_lines.saturating_sub(cap);
+        let lines = all
+            .into_iter()
+            .skip(start)
+            .map(|u| LiveFeedLine {
+                line: u.line,
+                offset_ms: u.offset_ms,
+                speaker: u.speaker,
+                text: u.text,
+            })
+            .collect();
+        Ok(LiveFeedResponse {
+            lines,
+            total_lines,
+            enrolled_voice_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("Live feed task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

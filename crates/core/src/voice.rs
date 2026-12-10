@@ -1145,6 +1145,191 @@ pub fn match_active_profiles(
     }
 }
 
+/// Minimum 16 kHz utterance samples (1.5 s) before attempting live voice matching.
+/// Shorter interjections ("yeah", "right") stay anonymous rather than risking misattribution.
+pub const LIVE_SPEAKER_MIN_SAMPLES: usize = 24_000;
+/// Maximum 16 kHz utterance samples (10.0 s) fed into one live embedding pass
+/// to keep per-utterance latency strictly bounded (~15–20 ms on CPU).
+pub const LIVE_SPEAKER_MAX_SAMPLES: usize = 160_000;
+/// Minimum RMS energy required for a live utterance to be considered audible speech.
+const LIVE_SPEAKER_MIN_RMS: f32 = 0.005;
+/// Minimum cosine-similarity lead over the runner-up enrolled profile required
+/// before labeling a live utterance with a person's name.
+pub const LIVE_SPEAKER_MIN_MARGIN: f32 = 0.08;
+
+/// Prepare a bounded, RMS-normalized 16 kHz mono PCM window from a live utterance.
+///
+/// Returns `None` when the utterance is shorter than 1.5 s, non-finite, or silent.
+pub fn prepare_live_utterance_window(samples: &[f32]) -> Option<Vec<i16>> {
+    if samples.len() < LIVE_SPEAKER_MIN_SAMPLES {
+        return None;
+    }
+    let slice = if samples.len() > LIVE_SPEAKER_MAX_SAMPLES {
+        let start = (samples.len() - LIVE_SPEAKER_MAX_SAMPLES) / 2;
+        &samples[start..start + LIVE_SPEAKER_MAX_SAMPLES]
+    } else {
+        samples
+    };
+    let mut sum_sq = 0.0f64;
+    for &s in slice {
+        if !s.is_finite() {
+            return None;
+        }
+        let v = f64::from(s);
+        sum_sq += v * v;
+    }
+    let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
+    if rms < LIVE_SPEAKER_MIN_RMS {
+        return None;
+    }
+    let gain = (0.1 / rms).min(20.0);
+    Some(
+        slice
+            .iter()
+            .map(|&sample| (sample * gain).clamp(-1.0, 1.0))
+            .map(|sample| (sample * 32767.0) as i16)
+            .collect(),
+    )
+}
+
+/// Conservative live speaker matching policy ("a wrong rewrite is worse than none").
+///
+/// Labels an utterance ONLY when:
+/// 1. Every embedding element is finite,
+/// 2. The best compatible profile clears `threshold`,
+/// 3. No runner-up profile also clears `threshold` (unique winner), and
+/// 4. When multiple profiles exist, the winner leads by at least [`LIVE_SPEAKER_MIN_MARGIN`].
+pub fn match_live_utterance_embedding(
+    embedding: &[f32],
+    model_id: &str,
+    profiles: &[ActiveProfile],
+    threshold: f32,
+) -> Option<String> {
+    if embedding.is_empty() || embedding.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let evidence = match_active_profiles(embedding, model_id, profiles, threshold);
+    if !evidence.accepted {
+        return None;
+    }
+    if evidence
+        .runner_up_similarity
+        .is_some_and(|runner_up| runner_up >= evidence.threshold)
+    {
+        return None;
+    }
+    if evidence
+        .margin
+        .is_some_and(|margin| margin < LIVE_SPEAKER_MIN_MARGIN)
+    {
+        return None;
+    }
+    evidence.winner_name.filter(|name| !name.trim().is_empty())
+}
+
+/// Return how many active enrolled voice profiles match the active embedding model.
+pub fn count_active_profiles_for_config(config: &Config) -> usize {
+    if !config.voice.enabled {
+        return 0;
+    }
+    let model_id = model_version(config);
+    open_db()
+        .ok()
+        .and_then(|conn| {
+            let _ = migrate_legacy_profiles(&conn);
+            list_active_profiles(&conn, model_id).ok()
+        })
+        .map(|p| p.len())
+        .unwrap_or(0)
+}
+
+/// Failure-isolated real-time speaker identifier backed by enrolled Voice Studio profiles.
+///
+/// Holds the configured ONNX embedding model warm in memory for the duration of
+/// a live session. When no voice profiles are enrolled or the embedding model
+/// is unavailable, [`Self::try_from_config`] returns `None` so live transcription
+/// incurs zero overhead.
+pub struct LiveSpeakerIdentifier {
+    #[cfg(feature = "diarize")]
+    model_id: &'static str,
+    #[cfg(feature = "diarize")]
+    profiles: Vec<ActiveProfile>,
+    #[cfg(feature = "diarize")]
+    threshold: f32,
+    #[cfg(feature = "diarize")]
+    session: crate::diarize::SpeakerEmbeddingSession,
+}
+
+impl LiveSpeakerIdentifier {
+    /// Load active enrolled profiles and warm the embedding session once.
+    /// Returns `None` cleanly whenever voice matching is disabled, no compatible
+    /// profiles exist, or the embedding model is missing/unreadable.
+    #[cfg(feature = "diarize")]
+    pub fn try_from_config(config: &Config) -> Option<Self> {
+        if !config.voice.enabled {
+            return None;
+        }
+        let model_id = model_version(config);
+        let profiles = open_db()
+            .ok()
+            .and_then(|conn| {
+                let _ = migrate_legacy_profiles(&conn);
+                list_active_profiles(&conn, model_id).ok()
+            })
+            .unwrap_or_default();
+        if profiles.is_empty() {
+            return None;
+        }
+        let session = match crate::diarize::SpeakerEmbeddingSession::load(config) {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "live speaker identification unavailable (embedding model not ready); live transcript stays anonymous"
+                );
+                return None;
+            }
+        };
+        tracing::info!(
+            profiles = profiles.len(),
+            model = model_id,
+            threshold = config.voice.match_threshold,
+            "live speaker identification active for this session"
+        );
+        Some(Self {
+            model_id,
+            profiles,
+            threshold: config.voice.match_threshold,
+            session,
+        })
+    }
+
+    #[cfg(not(feature = "diarize"))]
+    pub fn try_from_config(_config: &Config) -> Option<Self> {
+        None
+    }
+
+    /// Identify the enrolled speaker for one finalized 16 kHz mono live utterance.
+    /// Returns `None` on short/silent clips, ONNX errors, or low-confidence matches.
+    #[cfg(feature = "diarize")]
+    pub fn identify(&mut self, samples: &[f32]) -> Option<String> {
+        let window = prepare_live_utterance_window(samples)?;
+        let embedding = match self.session.extract_window(&window) {
+            Ok(emb) => emb,
+            Err(error) => {
+                tracing::debug!(%error, "live speaker embedding failed; leaving utterance anonymous");
+                return None;
+            }
+        };
+        match_live_utterance_embedding(&embedding, self.model_id, &self.profiles, self.threshold)
+    }
+
+    #[cfg(not(feature = "diarize"))]
+    pub fn identify(&mut self, _samples: &[f32]) -> Option<String> {
+        None
+    }
+}
+
 /// Revoke every immutable sample for one person and remove derived caches.
 pub fn revoke_voice_person(conn: &Connection, slug: &str) -> Result<usize, VoiceError> {
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -2701,5 +2886,116 @@ mod tests {
             "SPEAKER_1",
         )
         .is_err());
+    }
+
+    fn make_active_profile(slug: &str, name: &str, model_id: &str, emb: &[f32]) -> ActiveProfile {
+        ActiveProfile {
+            person_slug: slug.to_string(),
+            name: name.to_string(),
+            model_id: model_id.to_string(),
+            embedding: emb.to_vec(),
+            embedding_dim: emb.len(),
+            sample_count: 1,
+        }
+    }
+
+    #[test]
+    fn live_utterance_window_rejects_short_and_silent_clips_and_bounds_long_clips() {
+        // Short utterance (< 1.5 s) stays anonymous.
+        let short = vec![0.1f32; LIVE_SPEAKER_MIN_SAMPLES - 1];
+        assert!(prepare_live_utterance_window(&short).is_none());
+
+        // Silent utterance stays anonymous.
+        let silent = vec![0.0001f32; LIVE_SPEAKER_MIN_SAMPLES + 100];
+        assert!(prepare_live_utterance_window(&silent).is_none());
+
+        // Non-finite audio stays anonymous.
+        let mut bad = vec![0.1f32; LIVE_SPEAKER_MIN_SAMPLES];
+        bad[10] = f32::NAN;
+        assert!(prepare_live_utterance_window(&bad).is_none());
+
+        // Valid 2s clip is RMS-normalized cleanly.
+        let good = vec![0.05f32; 32_000];
+        let win = prepare_live_utterance_window(&good).unwrap();
+        assert_eq!(win.len(), 32_000);
+
+        // Long 15s clip is bounded to LIVE_SPEAKER_MAX_SAMPLES (10s).
+        let long = vec![0.05f32; 240_000];
+        let bounded = prepare_live_utterance_window(&long).unwrap();
+        assert_eq!(bounded.len(), LIVE_SPEAKER_MAX_SAMPLES);
+    }
+
+    #[test]
+    fn live_speaker_matching_accepts_clear_unique_winner_and_abstains_on_ambiguity() {
+        let profiles = vec![
+            make_active_profile("mat", "Mat", "wespeaker-resnet34-lm", &[1.0, 0.0, 0.0]),
+            make_active_profile("sarah", "Sarah", "wespeaker-resnet34-lm", &[0.0, 1.0, 0.0]),
+        ];
+
+        // Clear match to Mat (sim ~ 0.98, runner-up ~ 0.10, margin ~ 0.88).
+        assert_eq!(
+            match_live_utterance_embedding(
+                &[0.98, 0.10, 0.17],
+                "wespeaker-resnet34-lm",
+                &profiles,
+                0.72
+            )
+            .as_deref(),
+            Some("Mat")
+        );
+
+        // Below threshold -> abstains.
+        assert!(match_live_utterance_embedding(
+            &[0.50, 0.0, 0.866],
+            "wespeaker-resnet34-lm",
+            &profiles,
+            0.72
+        )
+        .is_none());
+
+        // Both profiles clear threshold -> abstains (not unique winner).
+        let close_profiles = vec![
+            make_active_profile("mat", "Mat", "wespeaker-resnet34-lm", &[0.9, 0.4359, 0.0]),
+            make_active_profile(
+                "alex",
+                "Alex",
+                "wespeaker-resnet34-lm",
+                &[0.85, 0.5268, 0.0],
+            ),
+        ];
+        assert!(match_live_utterance_embedding(
+            &[0.92, 0.3919, 0.0],
+            "wespeaker-resnet34-lm",
+            &close_profiles,
+            0.72
+        )
+        .is_none());
+
+        // Narrow margin (< 0.08) even when only one clears threshold -> abstains.
+        let narrow_profiles = vec![
+            make_active_profile("mat", "Mat", "wespeaker-resnet34-lm", &[1.0, 0.0, 0.0]),
+            make_active_profile("alex", "Alex", "wespeaker-resnet34-lm", &[0.70, 0.714, 0.0]),
+        ];
+        // Probe [0.75, 0.25, 0.61]: sim(mat) = 0.75 (>= 0.72), sim(alex) = 0.75*0.70 + 0.25*0.714 = 0.7035 (< 0.72), margin = 0.0465 (< 0.08) -> must abstain!
+        assert!(match_live_utterance_embedding(
+            &[0.75, 0.25, 0.61],
+            "wespeaker-resnet34-lm",
+            &narrow_profiles,
+            0.72
+        )
+        .is_none());
+
+        // Model mismatch or NaN -> abstains.
+        assert!(
+            match_live_utterance_embedding(&[1.0, 0.0, 0.0], "other-model", &profiles, 0.72)
+                .is_none()
+        );
+        assert!(match_live_utterance_embedding(
+            &[f32::NAN, 0.0, 0.0],
+            "wespeaker-resnet34-lm",
+            &profiles,
+            0.72
+        )
+        .is_none());
     }
 }

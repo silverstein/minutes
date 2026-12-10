@@ -123,6 +123,61 @@
       .join(' · ');
   }
 
+  function formatOffsetMs(ms) {
+    const totalSecs = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function renderLiveFeed(feed) {
+    const list = $('live-doc-feed-list');
+    const chip = $('live-doc-voice-chip');
+    if (chip) {
+      const count = Number(feed?.enrolledVoiceCount) || 0;
+      if (count > 0) {
+        chip.dataset.active = 'true';
+        chip.textContent = `${count} enrolled voice${count === 1 ? '' : 's'} active`;
+      } else {
+        chip.dataset.active = 'false';
+        chip.textContent = 'Enroll voices in Voice Studio for live names';
+      }
+    }
+    if (!list) return;
+    clearChildren(list);
+    const lines = Array.isArray(feed?.lines) ? feed.lines : [];
+    if (lines.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'No live utterances yet. Start a recording or live session to see real-time lines and enrolled speaker names here.';
+      list.appendChild(empty);
+      return;
+    }
+    for (const item of lines) {
+      const row = document.createElement('div');
+      row.className = 'live-doc-feed-row';
+
+      const meta = document.createElement('span');
+      meta.className = 'live-doc-feed-meta';
+      meta.textContent = `#${item.line} · ${formatOffsetMs(item.offsetMs)}`;
+      row.appendChild(meta);
+
+      if (item.speaker && String(item.speaker).trim()) {
+        const spk = document.createElement('span');
+        spk.className = 'live-doc-feed-speaker';
+        spk.textContent = String(item.speaker).trim();
+        row.appendChild(spk);
+      }
+
+      const text = document.createElement('span');
+      text.className = 'live-doc-feed-text';
+      text.textContent = item.text || '';
+      row.appendChild(text);
+
+      list.appendChild(row);
+    }
+  }
+
   function renderOutline(doc) {
     const box = $('live-doc-outline-box');
     if (!box) return;
@@ -523,6 +578,15 @@
     }
   }
 
+  async function refreshLiveFeed() {
+    try {
+      const feed = await invoke('cmd_meeting_doc_live_feed', { limit: 8 });
+      if (feed) renderLiveFeed(feed);
+    } catch {
+      // Non-fatal if older backend.
+    }
+  }
+
   async function handleToggleAutopilot() {
     if (busy) return;
     const nextEnabled = !Boolean(currentAutopilot?.enabled);
@@ -772,6 +836,7 @@
       refreshDoc(false),
       refreshAgentGrants(),
       refreshAutopilotStatus(true),
+      refreshLiveFeed(),
       populatePromoteTargets(),
     ]);
     if (openPollTimer) clearInterval(openPollTimer);
@@ -779,6 +844,7 @@
       if (!busy) {
         refreshDoc(true);
         refreshAutopilotStatus(false);
+        refreshLiveFeed();
       }
     }, 4000);
   }

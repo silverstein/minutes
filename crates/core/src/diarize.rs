@@ -636,6 +636,91 @@ fn community_embedding_features(
     Ok(knf_rs::compute_fbank(&samples_f32)?.insert_axis(Axis(0)))
 }
 
+/// Warm, reusable speaker-embedding extractor session for batch and live speaker ID.
+///
+/// Loads the configured ONNX embedding model once (`LegacyCamPlusPlus` or
+/// `Community1ResNet34`) so per-utterance extraction takes ~15 ms without
+/// reloading the model on every turn.
+#[cfg(feature = "diarize")]
+pub struct SpeakerEmbeddingSession {
+    inner: SpeakerEmbeddingSessionInner,
+}
+
+#[cfg(feature = "diarize")]
+enum SpeakerEmbeddingSessionInner {
+    Legacy(pyannote_rs::EmbeddingExtractor),
+    Community1 {
+        session: ort::session::Session,
+        output_name: &'static str,
+    },
+}
+
+#[cfg(feature = "diarize")]
+impl SpeakerEmbeddingSession {
+    /// Load and validate the configured speaker embedding model once.
+    pub fn load(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
+        let info = embedding_model_for_config(config);
+        let model_path = config.diarization.model_path.join(info.filename);
+        if !model_path.exists() {
+            return Err(format!(
+                "Embedding model not found at {}. Run `minutes setup --diarization` to download.",
+                model_path.display()
+            )
+            .into());
+        }
+        match info.contract {
+            EmbeddingContract::LegacyCamPlusPlus => {
+                let extractor = pyannote_rs::EmbeddingExtractor::new(&model_path)?;
+                Ok(Self {
+                    inner: SpeakerEmbeddingSessionInner::Legacy(extractor),
+                })
+            }
+            EmbeddingContract::Community1ResNet34 => {
+                use ort::session::builder::GraphOptimizationLevel;
+
+                let session = ort::session::Session::builder()?
+                    .with_optimization_level(GraphOptimizationLevel::Level3)?
+                    .with_intra_threads(1)?
+                    .with_inter_threads(1)?
+                    .commit_from_file(&model_path)?;
+                validate_embedding_contract(&session, info)?;
+                Ok(Self {
+                    inner: SpeakerEmbeddingSessionInner::Community1 {
+                        session,
+                        output_name: info.output_name,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Compute one raw speaker embedding for a pre-normalized 16 kHz mono PCM window.
+    pub fn extract_window(
+        &mut self,
+        window: &[i16],
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        match &mut self.inner {
+            SpeakerEmbeddingSessionInner::Legacy(extractor) => {
+                Ok(extractor.compute(window)?.collect())
+            }
+            SpeakerEmbeddingSessionInner::Community1 {
+                session,
+                output_name,
+            } => {
+                use ort::value::Tensor;
+
+                let features = community_embedding_features(window)?;
+                let outputs = session.run(ort::inputs![Tensor::from_array(features)?])?;
+                let embedding = outputs
+                    .get(*output_name)
+                    .ok_or("embedding model output is missing")?
+                    .try_extract_tensor::<f32>()?;
+                Ok(embedding.1.to_vec())
+            }
+        }
+    }
+}
+
 /// Compute raw speaker embeddings for pre-normalized 16 kHz PCM windows.
 ///
 /// Voice enrollment owns windowing and quality gates; this wrapper only shares
@@ -646,48 +731,11 @@ pub fn extract_speaker_embeddings(
     windows: &[Vec<i16>],
     config: &Config,
 ) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
-    let info = embedding_model_for_config(config);
-    let model_path = config.diarization.model_path.join(info.filename);
-    if !model_path.exists() {
-        return Err(format!(
-            "Embedding model not found at {}. Run `minutes setup --diarization` to download.",
-            model_path.display()
-        )
-        .into());
-    }
-    match info.contract {
-        EmbeddingContract::LegacyCamPlusPlus => {
-            use pyannote_rs::EmbeddingExtractor;
-            let mut extractor = EmbeddingExtractor::new(&model_path)?;
-            windows
-                .iter()
-                .map(|window| Ok(extractor.compute(window)?.collect()))
-                .collect()
-        }
-        EmbeddingContract::Community1ResNet34 => {
-            use ort::session::builder::GraphOptimizationLevel;
-            use ort::value::Tensor;
-
-            let mut session = ort::session::Session::builder()?
-                .with_optimization_level(GraphOptimizationLevel::Level3)?
-                .with_intra_threads(1)?
-                .with_inter_threads(1)?
-                .commit_from_file(&model_path)?;
-            validate_embedding_contract(&session, info)?;
-            windows
-                .iter()
-                .map(|window| {
-                    let features = community_embedding_features(window)?;
-                    let outputs = session.run(ort::inputs![Tensor::from_array(features)?])?;
-                    let embedding = outputs
-                        .get(info.output_name)
-                        .ok_or("embedding model output is missing")?
-                        .try_extract_tensor::<f32>()?;
-                    Ok(embedding.1.to_vec())
-                })
-                .collect()
-        }
-    }
+    let mut session = SpeakerEmbeddingSession::load(config)?;
+    windows
+        .iter()
+        .map(|window| session.extract_window(window))
+        .collect()
 }
 
 /// Check if diarization models are installed.

@@ -7612,7 +7612,9 @@ fn cmd_process(
     };
     let status = program_status::ProgramStatus::from_config(config);
     status.report(program_status::State::Working, None, "Processing");
+    let last_stage = std::cell::Cell::new(None);
     let report_stage = |stage| {
+        last_stage.set(Some(stage));
         status.report(
             program_status::State::Working,
             None,
@@ -7625,7 +7627,7 @@ fn cmd_process(
         }
 
         config.ensure_dirs()?;
-        let result = if let Some(input) = authorized_input {
+        let pipeline_result = if let Some(input) = authorized_input {
             minutes_core::pipeline::process_with_template_authorized(
                 input,
                 ct,
@@ -7633,7 +7635,7 @@ fn cmd_process(
                 config,
                 template,
                 report_stage,
-            )?
+            )
         } else {
             minutes_core::pipeline::process_with_template(
                 path,
@@ -7643,8 +7645,14 @@ fn cmd_process(
                 None,
                 template,
                 report_stage,
-            )?
+            )
         };
+        let result = pipeline_result.map_err(|error| {
+            anyhow::anyhow!(minutes_core::pipeline::processing_failure_message(
+                last_stage.get(),
+                &error.to_string()
+            ))
+        })?;
         eprintln!("Saved: {}", result.path.display());
 
         let json = serde_json::to_string_pretty(&serde_json::json!({

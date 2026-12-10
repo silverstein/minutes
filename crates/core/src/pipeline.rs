@@ -3604,6 +3604,37 @@ pub enum PipelineStage {
     Saving,
 }
 
+/// Build the user-facing error for a foreground processing failure. `stage`
+/// is the furthest progress callback the pipeline emitted before returning.
+pub fn processing_failure_message(stage: Option<PipelineStage>, cause: &str) -> String {
+    let (action, completed) = match stage {
+        None => (
+            "preparing the audio for transcription",
+            "Transcription had not started, and the Markdown file was not saved",
+        ),
+        Some(PipelineStage::Transcribing) => (
+            "transcribing the audio",
+            "Transcription did not complete, and the Markdown file was not saved",
+        ),
+        Some(PipelineStage::Diarizing) => (
+            "separating speakers",
+            "Transcription completed, but the Markdown file was not saved",
+        ),
+        Some(PipelineStage::Summarizing) => (
+            "generating the summary",
+            "Transcription completed, but the Markdown file was not saved",
+        ),
+        Some(PipelineStage::Saving) => (
+            "saving the Markdown file",
+            "Transcription completed, but the Markdown file was not saved",
+        ),
+    };
+    format!(
+        "Processing failed while {}. {}. The input audio is preserved. Underlying error: {}",
+        action, completed, cause
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BackgroundPipelineContext {
     pub sidecar: Option<SidecarMetadata>,
@@ -9733,6 +9764,33 @@ pub fn run_post_record_hook(config: &Config, transcript_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_failure_message_names_stage_and_preserved_input() {
+        let preparation = processing_failure_message(None, "permission denied");
+        assert!(preparation.contains("while preparing the audio for transcription"));
+        assert!(preparation.contains("Transcription had not started"));
+        assert!(preparation.contains("Markdown file was not saved"));
+        assert!(preparation.contains("input audio is preserved"));
+        assert!(preparation.contains("Underlying error: permission denied"));
+
+        let transcription =
+            processing_failure_message(Some(PipelineStage::Transcribing), "decoder failed");
+        assert!(transcription.contains("while transcribing the audio"));
+        assert!(transcription.contains("Transcription did not complete"));
+
+        for (stage, action) in [
+            (PipelineStage::Diarizing, "separating speakers"),
+            (PipelineStage::Summarizing, "generating the summary"),
+            (PipelineStage::Saving, "saving the Markdown file"),
+        ] {
+            let message = processing_failure_message(Some(stage), "write failed");
+            assert!(message.contains(&format!("while {}", action)));
+            assert!(message.contains("Transcription completed"));
+            assert!(message.contains("Markdown file was not saved"));
+            assert!(message.contains("input audio is preserved"));
+        }
+    }
 
     #[test]
     fn no_speech_recordings_are_never_summarized() {

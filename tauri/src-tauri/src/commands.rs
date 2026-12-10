@@ -9899,12 +9899,14 @@ pub fn cmd_retry_recovery(
 
     std::thread::spawn(move || {
         let config = Config::load();
-        match minutes_core::pipeline::process_with_progress(
+        let last_stage = std::cell::Cell::new(None);
+        let result = minutes_core::pipeline::process_with_progress(
             &audio_path,
             ct,
             None,
             &config,
             |stage| {
+                last_stage.set(Some(stage));
                 let label = match stage {
                     minutes_core::pipeline::PipelineStage::Transcribing => "Transcribing...",
                     minutes_core::pipeline::PipelineStage::Diarizing => "Identifying speakers...",
@@ -9920,7 +9922,8 @@ pub fn cmd_retry_recovery(
                     0,
                 );
             },
-        ) {
+        );
+        match result {
             Ok(result) => {
                 let notice = OutputNotice {
                     kind: "saved".into(),
@@ -9933,15 +9936,19 @@ pub fn cmd_retry_recovery(
                 eprintln!("Recovery retry succeeded: {}", result.path.display());
             }
             Err(e) => {
+                let message = minutes_core::pipeline::processing_failure_message(
+                    last_stage.get(),
+                    &e.to_string(),
+                );
                 let notice = OutputNotice {
                     kind: "error".into(),
                     title: "Retry failed".into(),
                     path: audio_path.display().to_string(),
-                    detail: format!("Recovery retry failed: {}", e),
+                    detail: message.clone(),
                     job_id: None,
                 };
                 set_latest_output(&latest_output, Some(notice));
-                eprintln!("Recovery retry failed: {}", e);
+                eprintln!("Recovery retry failed: {}", message);
             }
         }
         processing.store(false, Ordering::Relaxed);

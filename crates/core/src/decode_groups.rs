@@ -180,6 +180,16 @@ impl DecodePlan {
         Self::from_chunks(&chunks, samples.len(), group_target, true)
     }
 
+    /// The plan for complete audio using pre-computed non-overlapping speech
+    /// chunks (for example from Silero VAD on the Whisper meeting path).
+    pub fn from_complete_chunks(
+        chunks: &[(usize, usize)],
+        len: usize,
+        group_target: usize,
+    ) -> Self {
+        Self::from_chunks(chunks, len, group_target, true)
+    }
+
     /// The plan for the audio received so far of a source that is still
     /// recording. `samples` must start at the source start or at a cut of an
     /// earlier plan. Only groups whose end is known get a cut.

@@ -598,10 +598,15 @@ pub async fn cmd_start_voice_capture(
             }
         });
 
+        // Never spin up the live transcript sidecar during voice enrollment/test:
+        // training clips are ephemeral and must not load Whisper or overwrite
+        // ~/.minutes/live-transcript.jsonl.
+        let mut capture_config = config.clone();
+        capture_config.live_transcript.recording_sidecar = false;
         let record_result = minutes_core::capture::record_to_wav(
             clip.path(),
             Arc::clone(&stop_for_worker),
-            &config,
+            &capture_config,
         );
         ticker_done.store(true, Ordering::Relaxed);
         let _ = ticker.join();
@@ -644,6 +649,18 @@ pub async fn cmd_start_voice_capture(
         let solo = match voice::embed_solo_clip(clip.path(), &config) {
             Ok(solo) => solo,
             Err(VoiceError::LowQuality { reason }) => {
+                let _ = minutes_core::logging::append_log(&serde_json::json!({
+                    "ts": chrono::Local::now().to_rfc3339(),
+                    "level": "warn",
+                    "step": "voice_enroll_rejected",
+                    "file": "",
+                    "message": reason,
+                    "extra": {
+                        "mode": mode_for_worker,
+                        "model_id": voice::model_version(&config),
+                        "diarization_model": config.diarization.model,
+                    },
+                }));
                 drop(clip);
                 let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
                     .unwrap_or_else(|_| empty_fallback_status(&config));
@@ -664,6 +681,19 @@ pub async fn cmd_start_voice_capture(
                 return;
             }
             Err(err) => {
+                let err_msg = err.to_string();
+                let _ = minutes_core::logging::append_log(&serde_json::json!({
+                    "ts": chrono::Local::now().to_rfc3339(),
+                    "level": "error",
+                    "step": "voice_enroll_failed",
+                    "file": "",
+                    "message": err_msg,
+                    "extra": {
+                        "mode": mode_for_worker,
+                        "model_id": voice::model_version(&config),
+                        "diarization_model": config.diarization.model,
+                    },
+                }));
                 drop(clip);
                 let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
                     .unwrap_or_else(|_| empty_fallback_status(&config));
@@ -672,7 +702,7 @@ pub async fn cmd_start_voice_capture(
                     VoiceCaptureCompleteEvent {
                         ok: false,
                         mode: mode_for_worker,
-                        error: Some(err.to_string()),
+                        error: Some(err_msg),
                         error_kind: Some("system"),
                         speech_seconds: None,
                         sample_count: None,

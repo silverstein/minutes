@@ -147,8 +147,10 @@
 
   function friendlyQualityAdvice(reason) {
     const lower = String(reason || '').toLowerCase();
-    if (lower.includes('quiet') || lower.includes('rms') || lower.includes('silence') || lower.includes('speech')) {
-      return 'Your microphone sounded a little too quiet or short. Move slightly closer and speak steadily through the full sentence.';
+    // Check consistency before quiet/short because the consistency diagnostic
+    // mentions "speech windows".
+    if (lower.includes('inconsistent') || lower.includes('consistency') || lower.includes('one person')) {
+      return 'The voice signal varied too much across the clip (often from another voice, long pauses, or moving away from the mic). Try one steady take alone.';
     }
     if (lower.includes('clip')) {
       return 'Your microphone clipped slightly. Step back a few inches or lower your input gain and try again.';
@@ -156,8 +158,15 @@
     if (lower.includes('snr') || lower.includes('noise')) {
       return 'Background noise made the sample unclear. Pause background audio or try a quieter spot.';
     }
-    if (lower.includes('consistency') || lower.includes('window')) {
-      return 'The voice signal varied too much across the clip (often from another voice or moving away from the mic). Try one steady take alone.';
+    if (
+      lower.includes('quiet') ||
+      lower.includes('rms') ||
+      lower.includes('silence') ||
+      lower.includes('usable signal') ||
+      lower.includes('at least') ||
+      lower.includes('too few')
+    ) {
+      return 'Your microphone sounded a little too quiet or short. Move slightly closer and speak steadily through the full sentence.';
     }
     return reason || 'That sample did not pass the voice quality check. Try one steady read in a quiet spot.';
   }
@@ -918,6 +927,11 @@
     const headCopy = el('div');
     headCopy.appendChild(el('div', { className: 'voice-studio-result-title' }, title));
     headCopy.appendChild(el('div', { className: 'voice-studio-result-body' }, body));
+    if (!res.ok && res.errorKind === 'low_quality' && res.error && res.error !== body) {
+      headCopy.appendChild(
+        el('div', { className: 'voice-studio-result-detail', id: 'voice-studio-result-detail' }, res.error)
+      );
+    }
     head.appendChild(headCopy);
     panel.appendChild(head);
 

@@ -697,6 +697,13 @@
   color: var(--text-secondary);
 }
 
+.voice-studio-result-detail {
+  margin-top: 6px;
+  font-size: var(--text-caption, 11px);
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
 .voice-studio-metrics {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

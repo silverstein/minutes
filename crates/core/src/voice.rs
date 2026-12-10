@@ -11,14 +11,28 @@ pub type VoiceConnection = Connection;
 
 #[cfg(any(feature = "diarize", test))]
 const SOLO_SAMPLE_RATE: u32 = 16_000;
-#[cfg(feature = "diarize")]
+#[cfg(any(feature = "diarize", test))]
 const SOLO_WINDOW_SECONDS: f64 = 3.0;
-#[cfg(feature = "diarize")]
+#[cfg(any(feature = "diarize", test))]
 const SOLO_WINDOW_HOP_SECONDS: f64 = 1.5;
 #[cfg(any(feature = "diarize", test))]
 const SOLO_MIN_SPEECH_SECONDS: f64 = 5.0;
 #[cfg(any(feature = "diarize", test))]
 const SOLO_MIN_WINDOW_CONSISTENCY: f32 = 0.70;
+/// Community-1 (WeSpeaker ResNet34) embeddings have wider angular spread than
+/// legacy CAM++ (~0.50-0.85 within one speaker vs ~0.0-0.35 across speakers).
+/// Gating on both pairwise minimum and median accepts clean solo speech while
+/// still rejecting multi-speaker contamination.
+#[cfg(any(feature = "diarize", test))]
+const SOLO_COMMUNITY1_MIN_WINDOW_CONSISTENCY: f32 = 0.40;
+#[cfg(any(feature = "diarize", test))]
+const SOLO_COMMUNITY1_MEDIAN_WINDOW_CONSISTENCY: f32 = 0.60;
+/// Active-speech frame ratio required for a 3 s enrollment window so leading
+/// or trailing silence is not gain-boosted 20x into the embedding model.
+#[cfg(any(feature = "diarize", test))]
+const SOLO_WINDOW_PREFERRED_SPEECH_FRAC: f32 = 0.40;
+#[cfg(any(feature = "diarize", test))]
+const SOLO_WINDOW_FALLBACK_SPEECH_FRAC: f32 = 0.25;
 #[cfg(any(feature = "diarize", test))]
 const SOLO_MIN_SNR_DB: f32 = 8.0;
 /// Absolute 20 ms frame RMS needed before gain normalization can be trusted.
@@ -310,20 +324,38 @@ fn aggregate_solo_embeddings(
         });
     }
 
-    let mut window_consistency = 1.0f32;
+    let mut pairwise = Vec::with_capacity(normalized.len() * (normalized.len() - 1) / 2);
     for left in 0..normalized.len() {
         for right in (left + 1)..normalized.len() {
-            window_consistency =
-                window_consistency.min(cosine_similarity(&normalized[left], &normalized[right]));
+            pairwise.push(cosine_similarity(&normalized[left], &normalized[right]));
         }
     }
-    if window_consistency < SOLO_MIN_WINDOW_CONSISTENCY {
-        return Err(VoiceError::LowQuality {
-            reason: format!(
-                "the recording was inconsistent across speech windows (cosine {window_consistency:.2}); make sure only one person speaks"
-            ),
-        });
-    }
+    pairwise.sort_by(f32::total_cmp);
+    let min_consistency = pairwise[0];
+    let median_consistency = pairwise[pairwise.len() / 2];
+
+    let is_community1 = model_id.contains("community-1");
+    let window_consistency = if is_community1 {
+        if min_consistency < SOLO_COMMUNITY1_MIN_WINDOW_CONSISTENCY
+            || median_consistency < SOLO_COMMUNITY1_MEDIAN_WINDOW_CONSISTENCY
+        {
+            return Err(VoiceError::LowQuality {
+                reason: format!(
+                    "the recording was inconsistent across speech windows (min cosine {min_consistency:.2}, median {median_consistency:.2}); make sure only one person speaks steadily"
+                ),
+            });
+        }
+        median_consistency
+    } else {
+        if min_consistency < SOLO_MIN_WINDOW_CONSISTENCY {
+            return Err(VoiceError::LowQuality {
+                reason: format!(
+                    "the recording was inconsistent across speech windows (cosine {min_consistency:.2}); make sure only one person speaks"
+                ),
+            });
+        }
+        min_consistency
+    };
 
     let mut embedding = vec![0.0f32; dim];
     for window in &normalized {
@@ -436,9 +468,7 @@ fn decode_wav_mono_16khz(path: &Path) -> Result<Vec<f32>, VoiceError> {
 }
 
 #[cfg(any(feature = "diarize", test))]
-fn solo_audio_quality(samples: &[f32]) -> (f64, f32, f32, f32) {
-    let clipping = samples.iter().filter(|sample| sample.abs() >= 0.99).count() as f32
-        / samples.len().max(1) as f32;
+fn solo_frame_rms_and_floor(samples: &[f32]) -> (Vec<f32>, f32, f32, f32) {
     let frame_len = (SOLO_SAMPLE_RATE / 50) as usize;
     let mut frame_rms = samples
         .chunks(frame_len)
@@ -448,7 +478,7 @@ fn solo_audio_quality(samples: &[f32]) -> (f64, f32, f32, f32) {
         })
         .collect::<Vec<_>>();
     if frame_rms.is_empty() {
-        return (0.0, 0.0, clipping, 0.0);
+        return (frame_rms, 0.0, 0.0001, 0.003);
     }
     frame_rms.sort_by(f32::total_cmp);
     let peak_rms = *frame_rms.last().unwrap_or(&0.0);
@@ -457,6 +487,18 @@ fn solo_audio_quality(samples: &[f32]) -> (f64, f32, f32, f32) {
         noise_rms = 0.0001;
     }
     let speech_floor = (noise_rms * 3.0).max(0.003);
+    (frame_rms, peak_rms, noise_rms, speech_floor)
+}
+
+#[cfg(any(feature = "diarize", test))]
+fn solo_audio_quality(samples: &[f32]) -> (f64, f32, f32, f32) {
+    let clipping = samples.iter().filter(|sample| sample.abs() >= 0.99).count() as f32
+        / samples.len().max(1) as f32;
+    let frame_len = (SOLO_SAMPLE_RATE / 50) as usize;
+    let (frame_rms, peak_rms, noise_rms, speech_floor) = solo_frame_rms_and_floor(samples);
+    if frame_rms.is_empty() {
+        return (0.0, 0.0, clipping, 0.0);
+    }
     let speech_frames = frame_rms
         .iter()
         .copied()
@@ -477,14 +519,16 @@ fn solo_audio_quality(samples: &[f32]) -> (f64, f32, f32, f32) {
     (speech_seconds, snr, clipping, peak_rms)
 }
 
-#[cfg(feature = "diarize")]
+#[cfg(any(feature = "diarize", test))]
 fn solo_embedding_windows(samples: &[f32]) -> Vec<Vec<i16>> {
     let window_len = (SOLO_WINDOW_SECONDS * f64::from(SOLO_SAMPLE_RATE)) as usize;
     let hop_len = (SOLO_WINDOW_HOP_SECONDS * f64::from(SOLO_SAMPLE_RATE)) as usize;
+    let frame_len = (SOLO_SAMPLE_RATE / 50) as usize;
     if samples.len() < window_len {
         return Vec::new();
     }
-    (0..=(samples.len() - window_len))
+    let (_, _, _, speech_floor) = solo_frame_rms_and_floor(samples);
+    let candidates: Vec<(f32, Vec<i16>)> = (0..=(samples.len() - window_len))
         .step_by(hop_len)
         .filter_map(|start| {
             let window = &samples[start..start + window_len];
@@ -494,16 +538,40 @@ fn solo_embedding_windows(samples: &[f32]) -> Vec<Vec<i16>> {
             if rms < 0.003 {
                 return None;
             }
+            let total_frames = (window.len() / frame_len).max(1);
+            let active_frames = window
+                .chunks_exact(frame_len)
+                .filter(|frame| {
+                    let frame_rms = (frame.iter().map(|sample| sample * sample).sum::<f32>()
+                        / frame.len() as f32)
+                        .sqrt();
+                    frame_rms >= speech_floor
+                })
+                .count();
+            let speech_frac = active_frames as f32 / total_frames as f32;
+            if speech_frac < SOLO_WINDOW_FALLBACK_SPEECH_FRAC {
+                return None;
+            }
             let gain = (0.1 / rms).min(20.0);
-            Some(
-                window
-                    .iter()
-                    .map(|sample| (sample * gain).clamp(-1.0, 1.0))
-                    .map(|sample| (sample * 32767.0) as i16)
-                    .collect(),
-            )
+            let pcm = window
+                .iter()
+                .map(|sample| (sample * gain).clamp(-1.0, 1.0))
+                .map(|sample| (sample * 32767.0) as i16)
+                .collect();
+            Some((speech_frac, pcm))
         })
-        .collect()
+        .collect();
+
+    let preferred: Vec<Vec<i16>> = candidates
+        .iter()
+        .filter(|(frac, _)| *frac >= SOLO_WINDOW_PREFERRED_SPEECH_FRAC)
+        .map(|(_, pcm)| pcm.clone())
+        .collect();
+    if preferred.len() >= 2 {
+        preferred
+    } else {
+        candidates.into_iter().map(|(_, pcm)| pcm).collect()
+    }
 }
 
 /// Embed a known-single-speaker WAV using overlapping, independently
@@ -2442,6 +2510,62 @@ mod tests {
         assert!(speech_seconds >= SOLO_MIN_SPEECH_SECONDS);
         assert!(peak_rms < 0.005, "fixture must remain a low-gain signal");
         ensure_usable_microphone_signal(peak_rms).unwrap();
+    }
+
+    #[test]
+    fn solo_embedding_windows_skips_silence_dominated_edge_windows() {
+        let sr = SOLO_SAMPLE_RATE as usize;
+        // 2.6s quiet lead + 9.0s steady speech + 2.4s quiet tail = 14.0s
+        let mut samples = vec![0.0004_f32; sr * 14];
+        let speech_start = (sr as f64 * 2.6) as usize;
+        let speech_end = (sr as f64 * 11.6) as usize;
+        for (i, sample) in samples[speech_start..speech_end].iter_mut().enumerate() {
+            let phase = i as f32 * 220.0 * std::f32::consts::TAU / SOLO_SAMPLE_RATE as f32;
+            *sample = phase.sin() * 0.05;
+        }
+        // Without the speech-fraction gate, window 0 (0.0..3.0s, only 0.4s speech = 13%)
+        // would pass rms >= 0.003 and get gain-boosted 20x. With the gate, it is dropped.
+        let windows = solo_embedding_windows(&samples);
+        assert!(
+            windows.len() >= 5 && windows.len() <= 7,
+            "expected 5-7 speech-rich windows (dropping edge silence), got {}",
+            windows.len()
+        );
+    }
+
+    #[test]
+    fn aggregate_solo_embeddings_community1_accepts_solo_spread_and_rejects_mixed_speakers() {
+        let model_c1 = "pyannote_community-1_wespeaker_resnet34_v1";
+        let model_cam = "wespeaker_en_voxceleb_CAM++_v0.3";
+
+        // Realistic Community-1 solo speaker windows: pairwise cosines span 0.50..0.90, median ~0.70.
+        let solo_windows = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.85, 0.52, 0.0],
+            vec![0.80, 0.30, 0.52],
+            vec![0.88, -0.35, 0.32],
+        ];
+        // Community-1 accepts (min ~0.55 >= 0.40, median ~0.78 >= 0.60)
+        let ok = aggregate_solo_embeddings(&solo_windows, model_c1, 8.0, 18.0, 0.0)
+            .expect("community-1 should accept clean solo-speaker spread");
+        assert!(ok.quality.window_consistency >= SOLO_COMMUNITY1_MEDIAN_WINDOW_CONSISTENCY);
+
+        // Legacy CAM++ still enforces its strict 0.70 minimum on the same spread
+        let legacy_err = aggregate_solo_embeddings(&solo_windows, model_cam, 8.0, 18.0, 0.0)
+            .expect_err("legacy CAM++ must keep its 0.70 pairwise-min bar");
+        assert!(matches!(legacy_err, VoiceError::LowQuality { .. }));
+
+        // Two-speaker contamination (orthogonal/low-cosine windows) is still rejected on Community-1
+        let mixed_speakers = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.95, 0.31, 0.0],
+            vec![0.10, 0.99, 0.0],
+            vec![0.05, 0.99, 0.0],
+        ];
+        let mixed_err = aggregate_solo_embeddings(&mixed_speakers, model_c1, 8.0, 18.0, 0.0)
+            .expect_err("community-1 must reject multi-speaker contamination");
+        assert!(matches!(mixed_err, VoiceError::LowQuality { .. }));
+        assert!(mixed_err.to_string().contains("inconsistent"));
     }
 
     #[test]

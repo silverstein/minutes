@@ -614,6 +614,32 @@ const flush = () => new Promise((r) => setTimeout(r, 10));
   assert.ok(h.calls.some((c) => c.cmd === 'cmd_set_setting' && c.args.section === 'diarization' && c.args.key === 'engine'));
   assert.ok(h.calls.some((c) => c.cmd === 'cmd_set_setting' && c.args.section === 'voice' && c.args.key === 'enabled'));
   assert.equal(h.doc.getElementById('btn-studio-enable-labeling'), null, 'banner should clear once speaker labeling is on');
+
+  // Consistency low-quality errors must NOT be misclassified as "too quiet or short"
+  // even though the Rust diagnostic contains the phrase "speech windows", and must
+  // surface the raw technical measurement for debugging.
+  const consistencyReason =
+    'the recording was inconsistent across speech windows (min cosine 0.14, median 0.48); make sure only one person speaks steadily';
+  h.emit('voice-enroll-complete', {
+    ok: false,
+    mode: 'enroll',
+    errorKind: 'low_quality',
+    error: consistencyReason,
+  });
+  const stageText = h.doc.getElementById('voice-studio-stage').textContent;
+  assert.ok(
+    stageText.includes('varied too much across the clip'),
+    `expected consistency advice, got: ${stageText}`
+  );
+  assert.ok(
+    !stageText.includes('sounded a little too quiet or short'),
+    `consistency error must not be masked as quiet/short: ${stageText}`
+  );
+  assert.equal(
+    h.doc.getElementById('voice-studio-result-detail')?.textContent,
+    consistencyReason,
+    'raw diagnostic reason should be shown as subtle detail'
+  );
 }
 
 console.log('✓ Desktop Voice Enrollment Studio tests passed (all scenarios + CSS token checks)');

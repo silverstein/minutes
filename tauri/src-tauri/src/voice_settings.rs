@@ -260,9 +260,16 @@ fn preview() -> Result<String, String> {
         &config,
     )?);
     let key = minutes_core::voice_live::api_key(&config).map_err(|error| error.to_string())?;
+    let redact = |raw: &str| {
+        if key.is_empty() {
+            raw.trim().to_string()
+        } else {
+            raw.replace(&key, "[redacted]").trim().to_string()
+        }
+    };
     let client = LiveClient::connect(&SessionSetup {
         model: voice.model.clone(),
-        api_key: key,
+        api_key: key.clone(),
         thinking_level: voice.thinking_level.clone(),
         system_instruction:
             "You are demonstrating a voice. Speak only the supplied sample sentence.".into(),
@@ -275,8 +282,23 @@ fn preview() -> Result<String, String> {
         end_sensitivity: String::new(),
         resume_handle: None,
     })
-    .map_err(|_| {
-        "Could not connect to Google. Check the Gemini key and your network.".to_string()
+    .map_err(|err| {
+        let detail = redact(&err.to_string());
+        let _ = minutes_core::logging::append_log(&serde_json::json!({
+            "ts": chrono::Local::now().to_rfc3339(),
+            "level": "warn",
+            "step": "voice_live_test_connect_failed",
+            "file": "",
+            "message": detail,
+            "extra": { "model": voice.model, "thinking_level": voice.thinking_level },
+        }));
+        if detail.is_empty() {
+            "Could not connect to Google. Check the Gemini key and your network.".to_string()
+        } else {
+            format!(
+                "Could not connect to Google ({detail}). Check the Gemini key and your network."
+            )
+        }
     })?;
     let result = (|| {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -298,10 +320,27 @@ fn preview() -> Result<String, String> {
                     }
                 }
                 ServerEvent::TurnComplete if !audio.is_empty() => break,
-                ServerEvent::Error(_) | ServerEvent::Closed(_) => {
-                    return Err(
-                        "Google closed the voice test. Check the Gemini key and try again.".into(),
-                    );
+                ServerEvent::Error(reason) | ServerEvent::Closed(reason) => {
+                    let detail = redact(&reason);
+                    let _ = minutes_core::logging::append_log(&serde_json::json!({
+                        "ts": chrono::Local::now().to_rfc3339(),
+                        "level": "warn",
+                        "step": "voice_live_test_closed",
+                        "file": "",
+                        "message": detail,
+                        "extra": {
+                            "model": voice.model,
+                            "thinking_level": voice.thinking_level,
+                            "requested_sample": requested,
+                        },
+                    }));
+                    return Err(if detail.is_empty() {
+                        "Google closed the voice test. Check the Gemini key and try again.".into()
+                    } else {
+                        format!(
+                            "Google closed the voice test ({detail}). Check the Gemini key and model access, then try again."
+                        )
+                    });
                 }
                 _ => {}
             }

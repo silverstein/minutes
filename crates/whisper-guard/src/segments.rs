@@ -935,6 +935,18 @@ pub fn dedup_interleaved(lines: &[String]) -> Vec<String> {
             let actual_count = (i..region_end).filter(|&j| texts[j] == phrase).count();
 
             if actual_count >= min_occurrences && region_len >= 6 {
+                let mut kept_first = false;
+                let mut marked_for_removal = 0usize;
+                for j in i..region_end {
+                    if !kept_first && texts[j] == phrase {
+                        kept_first = true;
+                    } else if (texts[j] == phrase || fillers[j]) && !remove[j] {
+                        remove[j] = true;
+                        marked_for_removal += 1;
+                    }
+                    // A repeated phrase does not authorize discarding other
+                    // statements that happen to fall inside the same window.
+                }
                 tracing::debug!(
                     region_start = i,
                     region_end = region_end,
@@ -942,18 +954,8 @@ pub fn dedup_interleaved(lines: &[String]) -> Vec<String> {
                     filler_count = (i..region_end).filter(|&j| fillers[j]).count(),
                     phrase = phrase,
                     "detected interleaved hallucination loop - marking {} lines for removal",
-                    region_len
+                    marked_for_removal
                 );
-                let mut kept_first = false;
-                for j in i..region_end {
-                    if !kept_first && texts[j] == phrase {
-                        kept_first = true;
-                    } else if texts[j] == phrase || fillers[j] {
-                        remove[j] = true;
-                    }
-                    // A repeated phrase does not authorize discarding other
-                    // statements that happen to fall inside the same window.
-                }
                 i = region_end;
                 continue;
             }

@@ -950,7 +950,23 @@ pub fn write_stop_sentinel() -> std::io::Result<()> {
 /// since exited is recognizable as stale rather than consumed by the next
 /// recording to start.
 pub fn write_stop_sentinel_for(target_pid: u32) -> std::io::Result<()> {
-    write_sentinel_bytes(&format!("{STOP_SENTINEL_TARGET_PREFIX}{target_pid}"))
+    write_sentinel_bytes(&stop_sentinel_contents(Some(target_pid)))
+}
+
+/// Write a sentinel for a session whose owner PID may be unavailable.
+///
+/// `None` means the owner is known to be alive but its PID could not be read
+/// (notably a Windows mandatory PID-file lock), so the legacy unaddressed form
+/// is the only compatible signal.
+pub fn write_stop_sentinel_for_session(target_pid: Option<u32>) -> std::io::Result<()> {
+    write_sentinel_bytes(&stop_sentinel_contents(target_pid))
+}
+
+fn stop_sentinel_contents(target_pid: Option<u32>) -> String {
+    target_pid.map_or_else(
+        || "stop".to_string(),
+        |pid| format!("{STOP_SENTINEL_TARGET_PREFIX}{pid}"),
+    )
 }
 
 fn write_sentinel_bytes(contents: &str) -> std::io::Result<()> {
@@ -1539,7 +1555,9 @@ mod tests {
 
 #[cfg(test)]
 mod sentinel_addressing_tests {
-    use super::{parse_sentinel, sentinel_action, SentinelAction, SentinelAddressee};
+    use super::{
+        parse_sentinel, sentinel_action, stop_sentinel_contents, SentinelAction, SentinelAddressee,
+    };
 
     #[test]
     fn a_legacy_sentinel_still_stops_us() {
@@ -1607,5 +1625,15 @@ mod sentinel_addressing_tests {
             sentinel_action("  stop-pid: 4321 \n", 4321, |_| true),
             SentinelAction::StopUs
         );
+    }
+
+    #[test]
+    fn a_session_with_a_readable_pid_gets_an_addressed_sentinel() {
+        assert_eq!(stop_sentinel_contents(Some(4321)), "stop-pid:4321");
+    }
+
+    #[test]
+    fn a_session_without_a_readable_pid_keeps_the_legacy_sentinel() {
+        assert_eq!(stop_sentinel_contents(None), "stop");
     }
 }

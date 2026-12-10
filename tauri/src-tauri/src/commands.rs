@@ -24069,7 +24069,7 @@ fn stop_external_live_transcript() -> Result<(), String> {
     let lt_pid = minutes_core::pid::live_transcript_pid_path();
     let lt_state = minutes_core::pid::inspect_pid_file(&lt_pid);
     if lt_state.is_active() {
-        minutes_core::pid::write_stop_sentinel()
+        minutes_core::pid::write_stop_sentinel_for_session(lt_state.pid())
             .map_err(|e| format!("failed to write stop sentinel: {}", e))?;
         return Ok(());
     }

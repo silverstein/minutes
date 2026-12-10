@@ -17,6 +17,8 @@ mistral_model = "mistral-large-latest"
 [summarization]
 engine = "ollama"
 ollama_model = "llama3.2"
+# Optional: cap Ollama CPU threads for post-record inference.
+# ollama_threads = 4
 
 # Or use any OpenAI-compatible gateway/local server.
 # Desktop users can paste cloud gateway keys in Settings; Minutes stores them

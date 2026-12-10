@@ -3029,6 +3029,24 @@ fn summarize_with_apple_fm(
     Ok(parse_concatenated_chunk_summaries(&all_text, chunks.len()))
 }
 
+fn ollama_generate_body(config: &Config, prompt: impl Into<String>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": &config.summarization.ollama_model,
+        "prompt": prompt.into(),
+        "stream": false,
+    });
+    if let Some(threads) = config
+        .summarization
+        .ollama_threads
+        .filter(|threads| *threads > 0)
+    {
+        body.as_object_mut()
+            .expect("ollama request body is an object")
+            .insert("options".into(), serde_json::json!({"num_thread": threads}));
+    }
+    body
+}
+
 fn summarize_with_ollama(
     transcript: &str,
     config: &Config,
@@ -3038,11 +3056,14 @@ fn summarize_with_ollama(
     let mut all_text = String::new();
 
     for chunk in &chunks {
-        let body = serde_json::json!({
-            "model": &config.summarization.ollama_model,
-            "prompt": format!("{}\n\nSummarize this transcript:\n\n<transcript>\n{}\n</transcript>", build_system_prompt_for_config(config, template), chunk),
-            "stream": false,
-        });
+        let body = ollama_generate_body(
+            config,
+            format!(
+                "{}\n\nSummarize this transcript:\n\n<transcript>\n{}\n</transcript>",
+                build_system_prompt_for_config(config, template),
+                chunk
+            ),
+        );
 
         let url = format!("{}/api/generate", config.summarization.ollama_url);
         let response = http_post_with_timeout(
@@ -3306,11 +3327,7 @@ fn run_title_refinement_prompt(
         }
         "ollama" => {
             let url = format!("{}/api/generate", config.summarization.ollama_url);
-            let body = serde_json::json!({
-                "model": config.summarization.ollama_model,
-                "prompt": prompt,
-                "stream": false,
-            });
+            let body = ollama_generate_body(config, prompt);
             let response = http_post_with_timeout(
                 &url,
                 &body,
@@ -3624,7 +3641,7 @@ fn run_speaker_mapping_prompt(
         }
         "ollama" => {
             let url = format!("{}/api/generate", config.summarization.ollama_url);
-            let body = serde_json::json!({"model": config.summarization.ollama_model, "prompt": prompt, "stream": false});
+            let body = ollama_generate_body(config, prompt);
             let resp: serde_json::Value = agent
                 .post(&url)
                 .header("content-type", "application/json")
@@ -3941,6 +3958,25 @@ mod tests {
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
     use std::thread;
+
+    #[test]
+    fn ollama_generate_body_leaves_thread_count_to_the_server_by_default() {
+        let config = Config::default();
+        let body = ollama_generate_body(&config, "Summarize this");
+        assert!(body.get("options").is_none());
+    }
+
+    #[test]
+    fn ollama_generate_body_passes_a_positive_thread_cap() {
+        let mut config = Config::default();
+        config.summarization.ollama_threads = Some(3);
+        let body = ollama_generate_body(&config, "Summarize this");
+        assert_eq!(body["options"]["num_thread"], 3);
+
+        config.summarization.ollama_threads = Some(0);
+        let body = ollama_generate_body(&config, "Summarize this");
+        assert!(body.get("options").is_none());
+    }
 
     /// Delegate to the crate-wide HOME-env test lock so summarize tests are
     /// mutually exclusive with every other module that mutates HOME (a

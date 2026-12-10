@@ -489,6 +489,10 @@ pub struct SummarizationConfig {
     pub chunk_max_tokens: usize,
     pub ollama_url: String,
     pub ollama_model: String,
+    /// Optional explicit CPU thread count passed to Ollama as `num_thread`
+    /// for post-record local inference. When omitted or zero, Ollama uses its
+    /// own server default.
+    pub ollama_threads: Option<u32>,
     pub openai_compatible_base_url: String,
     pub openai_compatible_model: String,
     pub openai_compatible_api_key_env: String,
@@ -1897,6 +1901,7 @@ impl Default for SummarizationConfig {
             chunk_max_tokens: 4000,
             ollama_url: "http://localhost:11434".into(),
             ollama_model: "llama3.2".into(),
+            ollama_threads: None,
             openai_compatible_base_url: "http://localhost:11434/v1".into(),
             openai_compatible_model: "llama3.2".into(),
             openai_compatible_api_key_env: String::new(),
@@ -4132,6 +4137,23 @@ language = "fr"
 
         let config = Config::load_from(&config_path);
         assert_eq!(config.summarization.language, "fr");
+    }
+
+    #[test]
+    fn summarization_ollama_threads_can_be_set_from_toml() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[summarization]
+ollama_threads = 3
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_from(&config_path);
+        assert_eq!(config.summarization.ollama_threads, Some(3));
     }
 }
 

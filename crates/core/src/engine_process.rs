@@ -269,6 +269,7 @@ mod tests {
 
         assert!(timed_out);
         assert!(!output.status.success());
+        assert_ne!(child_id, 0);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout wrapper exceeded its hard test deadline"

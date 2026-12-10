@@ -20,11 +20,11 @@ use chrono::{Datelike, Timelike};
 /// Maximum time to wait for a calendar subprocess before giving up.
 /// Calendar queries should complete in <1s when Calendar.app is healthy.
 /// 3s is generous enough for slow CalDAV syncs but doesn't freeze the app.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const EVENTKIT_OVERLAP_LOOKAHEAD_MINUTES: u32 = 120;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const EVENTKIT_OVERLAP_LOOKBACK_MINUTES: u32 = 120;
 
 /// Run a Command with a timeout. Returns None if the process hangs or fails to start.
@@ -629,7 +629,7 @@ fn parse_eventkit_output(stdout: &str) -> Vec<CalendarEvent> {
 }
 
 /// Deduplicate events by title, keeping the one closest to now.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn dedup_events(events: &mut Vec<CalendarEvent>) {
     events.sort_by_key(|e| (e.title.clone(), e.minutes_until.abs()));
     events.dedup_by(|a, b| a.title == b.title);
@@ -744,7 +744,7 @@ fn query_overlap_via_eventkit(reference_epoch_seconds: Option<i64>) -> Option<Ve
     query_overlap_via_eventkit_with_helper(&helper, reference_epoch_seconds)
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn query_overlap_via_eventkit_with_helper(
     helper: &std::path::Path,
     reference_epoch_seconds: Option<i64>,

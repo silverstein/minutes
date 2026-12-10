@@ -1121,7 +1121,7 @@ impl MeetingMutation {
         Ok(artifacts)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn delete_source_with_hook(&self, hook: impl FnOnce()) -> std::io::Result<()> {
         if !self.source_identity_is_current() {
             return Err(std::io::Error::other(
@@ -3157,6 +3157,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn assert_single_retained_empty_staging(root: &Path) {
         let entries = delete_staging_entries(root);
         assert_eq!(entries.len(), 1, "one inactive staging quarantine");
@@ -3169,6 +3170,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn mutation_claim_entries(directory: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(directory)
             .unwrap()

@@ -10,6 +10,7 @@
 
   let currentDoc = null;
   let currentGrants = null;
+  let currentAutopilot = null;
   let busy = false;
   let openPollTimer = null;
   let bgPollTimer = null;
@@ -45,6 +46,8 @@
       'live-doc-promote-preview-btn',
       'live-doc-promote-apply-btn',
       'btn-live-doc-refresh',
+      'live-doc-autopilot-toggle',
+      'live-doc-synthesize-btn',
     ]) {
       const el = $(id);
       if (el) el.disabled = busy;
@@ -118,6 +121,111 @@
       .map((c) => `${c.source_kind || 'ref'}:${c.event_id || ''}`)
       .filter(Boolean)
       .join(' · ');
+  }
+
+  function renderOutline(doc) {
+    const box = $('live-doc-outline-box');
+    if (!box) return;
+    clearChildren(box);
+    const body = (doc?.outline?.body || '').trim();
+    if (!body) {
+      const empty = document.createElement('div');
+      empty.className = 'live-doc-empty-line';
+      empty.textContent = 'No live outline yet. Turn on Live Autopilot or click Synthesize now during a call to maintain a cited running outline here.';
+      box.appendChild(empty);
+      return;
+    }
+
+    const card = document.createElement('div');
+    card.className = 'live-doc-card';
+
+    const bullets = body
+      .split('\n')
+      .map((line) => line.replace(/^\s*[-*•]\s*/, '').trim())
+      .filter(Boolean);
+
+    const ul = document.createElement('ul');
+    ul.className = 'live-doc-outline-list';
+    for (const bullet of bullets) {
+      const li = document.createElement('li');
+      li.textContent = bullet;
+      ul.appendChild(li);
+    }
+    card.appendChild(ul);
+
+    const meta = document.createElement('div');
+    meta.className = 'live-doc-card-meta';
+    const citeText = formatCitations(doc.outline?.citations);
+    const author = doc.outline?.updated_by || 'minutes-strategist';
+    meta.textContent = citeText
+      ? `${author} · rev ${doc.outline?.rev ?? 0} · ${citeText}`
+      : `${author} · rev ${doc.outline?.rev ?? 0}`;
+    card.appendChild(meta);
+
+    box.appendChild(card);
+  }
+
+  function renderAutopilotStatus(status) {
+    currentAutopilot = status || null;
+    const toggle = $('live-doc-autopilot-toggle');
+    const toggleLabel = $('live-doc-autopilot-toggle-label');
+    const synthBtn = $('live-doc-synthesize-btn');
+    const meta = $('live-doc-autopilot-meta');
+    if (!toggle || !meta) return;
+
+    if (!status) {
+      toggle.setAttribute('aria-pressed', 'false');
+      toggle.dataset.running = 'false';
+      if (toggleLabel) toggleLabel.textContent = 'Autopilot Off';
+      meta.dataset.error = 'false';
+      meta.textContent = 'Live Autopilot status unavailable.';
+      return;
+    }
+
+    const enabled = Boolean(status.enabled);
+    const running = Boolean(status.running);
+    const available = Boolean(status.backendAvailable);
+    const docFrozen = Boolean(currentDoc?.frozen);
+
+    toggle.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    toggle.dataset.running = running ? 'true' : 'false';
+    toggle.disabled = busy || docFrozen || (!enabled && !available);
+    if (toggleLabel) {
+      toggleLabel.textContent = running
+        ? 'Synthesizing…'
+        : enabled
+          ? 'Autopilot On'
+          : 'Autopilot Off';
+    }
+    if (synthBtn) {
+      synthBtn.disabled = busy || running || docFrozen || !available;
+    }
+
+    if (status.lastError) {
+      meta.dataset.error = 'true';
+      meta.textContent = status.lastError;
+      return;
+    }
+
+    meta.dataset.error = 'false';
+    if (!available) {
+      meta.textContent = status.backendDetail || 'Start Ollama or enable Apple Intelligence to run Live Autopilot locally.';
+      return;
+    }
+
+    const modelLabel = status.backendModel
+      ? `Local · ${status.backendProvider} (${status.backendModel})`
+      : `Local · ${status.backendProvider}`;
+    const lineInfo = status.transcriptLinesAvailable > 0
+      ? `${status.transcriptLinesAvailable} live line${status.transcriptLinesAvailable === 1 ? '' : 's'}`
+      : 'waiting for live speech';
+    const parts = [modelLabel, lineInfo];
+    if (status.lastSummary) {
+      parts.push(status.lastSummary);
+    } else if (enabled) {
+      parts.push('auto-updating outline, agenda & proposals');
+    }
+    meta.textContent = parts.join(' · ');
   }
 
   function renderAdvice(doc) {
@@ -263,11 +371,36 @@
       agendaList.appendChild(empty);
     } else {
       for (const item of items) {
-        const li = document.createElement('div');
-        li.className = 'live-doc-bullet';
+        const card = document.createElement('div');
+        card.className = 'live-doc-agenda-item';
+
+        const row = document.createElement('div');
+        row.className = 'live-doc-agenda-row';
+
+        const textEl = document.createElement('span');
         const marker = item.status === 'covered' ? '✓' : item.status === 'skipped' ? '–' : '○';
-        li.textContent = `${marker} ${item.text || ''}`;
-        agendaList.appendChild(li);
+        textEl.textContent = `${marker} ${item.text || ''}`;
+        row.appendChild(textEl);
+
+        const pill = document.createElement('span');
+        pill.className = 'live-doc-agenda-status';
+        pill.dataset.status = item.status || 'open';
+        pill.textContent = item.status || 'open';
+        row.appendChild(pill);
+
+        card.appendChild(row);
+
+        const citeText = formatCitations(item.citations);
+        if (citeText || item.updated_by) {
+          const meta = document.createElement('div');
+          meta.className = 'live-doc-card-meta';
+          meta.textContent = citeText
+            ? `${item.updated_by || 'agent'} · ${citeText}`
+            : item.updated_by;
+          card.appendChild(meta);
+        }
+
+        agendaList.appendChild(card);
       }
     }
   }
@@ -297,9 +430,11 @@
     if (emptyPane) emptyPane.hidden = true;
     if (activePane) activePane.hidden = false;
 
+    renderOutline(doc);
     renderAdvice(doc);
     renderProposals(doc);
     renderNotesAndAgenda(doc);
+    if (currentAutopilot) renderAutopilotStatus(currentAutopilot);
   }
 
   async function populatePromoteTargets() {
@@ -374,6 +509,80 @@
       if (grants) renderAgentGrants(grants);
     } catch {
       // Non-fatal if older backend or read-only environment.
+    }
+  }
+
+  async function refreshAutopilotStatus(forceProbe = false) {
+    try {
+      const status = await invoke('cmd_meeting_doc_autopilot_status', {
+        forceProbe: Boolean(forceProbe),
+      });
+      if (status) renderAutopilotStatus(status);
+    } catch {
+      // Non-fatal if older backend.
+    }
+  }
+
+  async function handleToggleAutopilot() {
+    if (busy) return;
+    const nextEnabled = !Boolean(currentAutopilot?.enabled);
+    setBusy(true);
+    try {
+      const status = await invoke('cmd_meeting_doc_autopilot_set', {
+        enabled: nextEnabled,
+      });
+      renderAutopilotStatus(status);
+      setStatus(
+        nextEnabled
+          ? 'Live Autopilot enabled — quietly updating outline, agenda & cited proposals as speech arrives.'
+          : 'Live Autopilot paused.'
+      );
+    } catch (err) {
+      setStatus(`Could not update Live Autopilot: ${String(err)}`, true);
+    } finally {
+      setBusy(false);
+      if (currentAutopilot) renderAutopilotStatus(currentAutopilot);
+    }
+  }
+
+  async function handleSynthesizeNow() {
+    if (busy) return;
+    setBusy(true);
+    setStatus('Synthesizing live transcript locally (citation-verified)…');
+    if (currentAutopilot) {
+      renderAutopilotStatus({ ...currentAutopilot, running: true, lastError: null });
+    }
+    try {
+      const res = await invoke('cmd_meeting_doc_synthesize_now');
+      if (res?.doc) renderDoc(res.doc);
+      if (res?.status) renderAutopilotStatus(res.status);
+      const r = res?.report;
+      if (r) {
+        const summary = [
+          r.outlineUpdated ? 'outline updated' : null,
+          r.agendaUpdated > 0 ? `${r.agendaUpdated} agenda updated` : null,
+          r.decisionsProposed > 0 ? `${r.decisionsProposed} draft decision(s)` : null,
+          r.questionsProposed > 0 ? `${r.questionsProposed} open question(s)` : null,
+          (r.adviceAdded || 0) + (r.memoryCallbacksAdded || 0) > 0
+            ? `${(r.adviceAdded || 0) + (r.memoryCallbacksAdded || 0)} advice card(s)`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        setStatus(
+          summary
+            ? `Live Autopilot (${r.backendModel}): ${summary}.`
+            : `Live Autopilot synced to line ${r.maxLineSeen} — no new cited items.`
+        );
+      } else {
+        setStatus('Live Autopilot pass finished.');
+      }
+    } catch (err) {
+      setStatus(String(err), true);
+      await refreshAutopilotStatus(false);
+    } finally {
+      setBusy(false);
+      if (currentAutopilot) renderAutopilotStatus(currentAutopilot);
     }
   }
 
@@ -559,10 +768,18 @@
     ov.classList.add('active');
     const previewEl = $('live-doc-promote-preview');
     if (previewEl) previewEl.hidden = true;
-    await Promise.all([refreshDoc(false), refreshAgentGrants(), populatePromoteTargets()]);
+    await Promise.all([
+      refreshDoc(false),
+      refreshAgentGrants(),
+      refreshAutopilotStatus(true),
+      populatePromoteTargets(),
+    ]);
     if (openPollTimer) clearInterval(openPollTimer);
     openPollTimer = setInterval(() => {
-      if (!busy) refreshDoc(true);
+      if (!busy) {
+        refreshDoc(true);
+        refreshAutopilotStatus(false);
+      }
     }, 4000);
   }
 
@@ -685,6 +902,8 @@
     });
 
     $('live-doc-init-btn')?.addEventListener('click', handleInit);
+    $('live-doc-autopilot-toggle')?.addEventListener('click', handleToggleAutopilot);
+    $('live-doc-synthesize-btn')?.addEventListener('click', handleSynthesizeNow);
     $('live-doc-empty-prep-btn')?.addEventListener('click', () => handlePrep(true));
     $('live-doc-prep-btn')?.addEventListener('click', () => handlePrep(false));
     $('live-doc-note-btn')?.addEventListener('click', handleAddNote);

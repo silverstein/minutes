@@ -612,6 +612,47 @@
       padding: 8px 14px 0;
       flex-shrink: 0;
     }
+    /* On the tab row when that leaves the tabs room (placeRecallContextChips),
+       so a narrow or short window keeps its height for the conversation. */
+    .recall-header .recall-context-chips {
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 4px;
+      padding: 0;
+      /* The chip truncates before the tabs give up width. */
+      flex: 0 3 auto;
+      /* A nowrap label would otherwise hold the chip at full width. Each chip
+         keeps its remove control and a few characters; the tooltip carries
+         the full name. */
+      min-width: 56px;
+      overflow: hidden;
+      -webkit-app-region: no-drag;
+    }
+    .recall-header .recall-context-chips:has(> :nth-child(2)) {
+      min-width: 116px;
+    }
+    .recall-header .recall-context-chips:has(> :nth-child(3)) {
+      min-width: 176px;
+    }
+    .recall-header .recall-context-chip {
+      flex: 0 1 auto;
+      min-width: 56px;
+    }
+    .recall-header .recall-context-chip-label {
+      max-width: 24ch;
+    }
+    /* The meeting chip names the meeting, so the context title would repeat
+       it, and the phase that remains is short and says where the
+       conversation is, so it keeps its width. */
+    .recall-header:has(.recall-context-chips:not([hidden]) [data-context-item="meeting"]) .recall-context-label {
+      display: none;
+    }
+    .recall-header:has(.recall-context-chips:not([hidden])) .recall-header-info {
+      flex: 0 1 auto;
+    }
+    .recall-header:has(.recall-context-chips:not([hidden]) [data-context-item="meeting"]) .recall-header-info {
+      flex: 0 0 auto;
+    }
     .recall-context-chips[hidden] {
       display: none;
     }
@@ -17425,6 +17466,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         return chip;
       }));
       recallContextChips.hidden = entries.length === 0;
+      placeRecallContextChips();
       if (focusedItem) {
         const next = recallContextChips.querySelector(`[data-context-item="${focusedItem}"] button`)
           || recallContextChips.querySelector('button');
@@ -17432,6 +17474,41 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         else activeRecallState().terminal?.focus?.();
       }
     }
+
+    // The chips share the tab row when the tabs keep room to work beside them,
+    // and take their own row below the header otherwise. The decision uses the
+    // chips' minimum width, not their current one, so moving them cannot flip it.
+    const RECALL_TABS_MIN_WIDTH = 160;
+    function placeRecallContextChips() {
+      const header = document.querySelector('.recall-header');
+      const actions = header.querySelector('.recall-header-actions');
+      const count = recallContextChips.children.length;
+      let inline = false;
+      if (!recallContextChips.hidden && count > 0) {
+        const style = getComputedStyle(header);
+        const gap = parseFloat(style.columnGap) || 0;
+        const inner = header.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const phaseShown = !recallHeaderInfo.classList.contains('default-phase');
+        const info = phaseShown
+          ? recallPhaseLabel.scrollWidth + 8 + parseFloat(getComputedStyle(recallHeaderInfo).columnGap || 0) + gap
+          : 0;
+        const chips = count * 56 + (count - 1) * 4;
+        inline = inner - actions.offsetWidth - info - chips - 2 * gap >= RECALL_TABS_MIN_WIDTH;
+      }
+      if ((recallContextChips.parentElement === header) === inline) return;
+      const focused = recallContextChips.contains(document.activeElement) ? document.activeElement : null;
+      if (inline) header.insertBefore(recallContextChips, actions);
+      else document.getElementById('recall-tab-prompt').after(recallContextChips);
+      focused?.focus();
+    }
+
+    function observeRecallContextChipPlacement() {
+      const header = document.querySelector('.recall-header');
+      const observer = new ResizeObserver(() => placeRecallContextChips());
+      observer.observe(header);
+      observer.observe(header.querySelector('.recall-header-actions'));
+    }
+    observeRecallContextChipPlacement();
 
     async function refreshRecallContextChips() {
       const seq = ++recallContextRefreshSeq;
@@ -17992,6 +18069,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       recallHeaderInfo.classList.toggle('default-phase', phase === 'recall');
       setRecallContextLabel(context);
       recallDot.setAttribute('aria-label', 'Phase: ' + (labels[phase] || 'Recall'));
+      placeRecallContextChips();
 
       recallWeeklyView.classList.toggle('active', phase === 'weekly');
       if (phase === 'weekly') {

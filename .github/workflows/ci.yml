@@ -1111,6 +1111,9 @@ jobs:
       - name: Verify Wayland shortcut picker swap
         run: node --test scripts/test_wayland_shortcuts.mjs
 
+      - name: Test settings form control theming
+        run: node --test scripts/test_settings_form_controls.mjs
+
   skills_compiler:
     name: Skills Compiler
     runs-on: ubuntu-latest

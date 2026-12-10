@@ -6,12 +6,12 @@
     "url": "https://github.com/silverstein/minutes",
     "source": "github"
   },
-  "version": "0.40.3",
+  "version": "0.41.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "minutes-mcp",
-      "version": "0.40.3",
+      "version": "0.41.0",
       "transport": {
         "type": "stdio"
       },

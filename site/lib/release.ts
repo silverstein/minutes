@@ -2,14 +2,14 @@
 // scripts/sync_site_release_version.mjs.
 // Do not edit by hand. Run `node scripts/sync_site_release_version.mjs`.
 
-export const MINUTES_RELEASE_VERSION = "0.40.3";
+export const MINUTES_RELEASE_VERSION = "0.41.0";
 export const MINUTES_RELEASE_TAG = `v${MINUTES_RELEASE_VERSION}`;
 
 export const MINUTES_MCP_TOOL_COUNT = 37;
 export const MINUTES_MCP_RESOURCE_COUNT = 12;
 export const MINUTES_MCP_PROMPT_COUNT = 6;
 export const MINUTES_CLI_COMMAND_COUNT = 65;
-export const MINUTES_TEST_COUNT = 4148;
+export const MINUTES_TEST_COUNT = 4174;
 
 export const APPLE_SILICON_DMG =
   `https://github.com/silverstein/minutes/releases/download/${MINUTES_RELEASE_TAG}/Minutes_${MINUTES_RELEASE_VERSION}_aarch64.dmg`;

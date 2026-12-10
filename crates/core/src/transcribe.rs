@@ -1339,6 +1339,41 @@ pub(crate) fn meeting_group_target(config: &Config) -> usize {
     }
 }
 
+/// Minimum audio length (8 s) and word count (10 words) required before
+/// locking Whisper's auto-detected language across subsequent meeting decode
+/// groups and short retries. Matches whole-file `whisper.cpp` (which detects
+/// language once on the opening window) and prevents 1-30 s meeting chunks
+/// from drifting into wrong languages (e.g. Welsh on accented English).
+#[cfg_attr(not(any(feature = "whisper", test)), allow(dead_code))]
+const MEETING_LANG_LOCK_MIN_SAMPLES: usize = 8 * 16_000;
+#[cfg_attr(not(any(feature = "whisper", test)), allow(dead_code))]
+const MEETING_LANG_LOCK_MIN_WORDS: usize = 10;
+
+#[cfg_attr(not(any(feature = "whisper", test)), allow(dead_code))]
+fn detected_meeting_language_to_lock(
+    audio_samples: usize,
+    result: &TranscribeResult,
+) -> Option<String> {
+    if audio_samples < MEETING_LANG_LOCK_MIN_SAMPLES
+        || result.stats.final_words < MEETING_LANG_LOCK_MIN_WORDS
+    {
+        return None;
+    }
+    let lang = result
+        .detected_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|lang| !lang.is_empty())?;
+    let has_loop = result
+        .text
+        .lines()
+        .any(|line| whisper_guard::segments::find_repetition_loop(line).is_some());
+    if has_loop {
+        return None;
+    }
+    Some(lang.to_string())
+}
+
 /// One Whisper call through the batch path, with its per-call settings and
 /// cleanup. Times are relative to the start of `audio`.
 #[cfg(feature = "whisper")]
@@ -1346,6 +1381,7 @@ struct WhisperCall<'a> {
     ctx: &'a whisper_rs::WhisperContext,
     config: &'a Config,
     hints: &'a DecodeHints,
+    detected_language: Option<String>,
 }
 
 #[cfg(feature = "whisper")]
@@ -1354,7 +1390,7 @@ impl crate::decode_groups::AudioDecoder for WhisperCall<'_> {
         &mut self,
         audio: &[f32],
     ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
-        self.decode_with(audio, self.hints)
+        self.decode_with(audio, self.hints, false)
     }
 
     /// A chunk decoded again alone gets no prompt: short lone chunks are
@@ -1364,17 +1400,23 @@ impl crate::decode_groups::AudioDecoder for WhisperCall<'_> {
         audio: &[f32],
     ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
         let hints = self.hints.without_prompt();
-        self.decode_with(audio, &hints)
+        self.decode_with(audio, &hints, true)
     }
 }
 
 #[cfg(feature = "whisper")]
 impl WhisperCall<'_> {
     fn decode_with(
-        &self,
+        &mut self,
         audio: &[f32],
         hints: &DecodeHints,
+        is_retry: bool,
     ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
+        let language_override = if self.config.transcription.language.is_some() {
+            None
+        } else {
+            self.detected_language.as_deref()
+        };
         match transcribe_whisper_samples_on_clock(
             self.ctx,
             audio,
@@ -1382,11 +1424,27 @@ impl WhisperCall<'_> {
             self.config,
             hints,
             DECODE_GROUP_CLOCK,
+            language_override,
         ) {
-            Ok(result) => Ok(Some(crate::decode_groups::DecodedAudio {
-                segments: timed_lines(&result),
-                stats: result.stats,
-            })),
+            Ok(result) => {
+                if self.config.transcription.language.is_none()
+                    && self.detected_language.is_none()
+                    && !is_retry
+                {
+                    if let Some(lang) = detected_meeting_language_to_lock(audio.len(), &result) {
+                        tracing::info!(
+                            language = %lang,
+                            words = result.stats.final_words,
+                            "locked Whisper meeting language from decode group"
+                        );
+                        self.detected_language = Some(lang);
+                    }
+                }
+                Ok(Some(crate::decode_groups::DecodedAudio {
+                    segments: timed_lines(&result),
+                    stats: result.stats,
+                }))
+            }
             Err(TranscribeError::EmptyAudio) | Err(TranscribeError::EmptyTranscript(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -1481,6 +1539,7 @@ impl MeetingGroupDecoder {
                 ctx: self.whisper.as_ref().expect("context loaded above"),
                 config,
                 hints,
+                detected_language: None,
             };
             return crate::decode_groups::decode_groups_reporting(
                 &mut call, samples, groups, offset, finished,
@@ -1576,7 +1635,7 @@ pub(crate) fn transcribe_meeting_samples(
         return transcribe_dispatch(audio_path, config, hints);
     }
 
-    let plan = crate::decode_groups::DecodePlan::for_source(samples, meeting_group_target(config));
+    let (plan, vad_source) = plan_meeting_decode_chunks(samples, config);
 
     if plan.chunk_count() < MIN_MEETING_CHUNKS {
         return transcribe_dispatch(audio_path, config, hints);
@@ -1600,6 +1659,7 @@ pub(crate) fn transcribe_meeting_samples(
     tracing::info!(
         chunks = plan.chunk_count(),
         groups = plan.groups().len(),
+        vad = vad_source,
         audio_secs = format!("{:.1}", audio_duration_secs),
         "meeting transcription using VAD-driven chunk rotation"
     );
@@ -1966,15 +2026,11 @@ type WhisperSegData = (f64, f64, String, Vec<crate::word_timing::WordTiming>);
 const SILERO_LOW_THRESHOLD: f32 = 0.25;
 
 /// Run Silero over `samples` with whisper.cpp's default VAD parameters, and
-/// again at [`SILERO_LOW_THRESHOLD`] if that hears nothing, and return the
-/// speech-only audio with the way back to the input clock (#1417).
-/// `Ok(None)` means no speech at either threshold; `Err` means the VAD could
-/// not run.
+/// again at [`SILERO_LOW_THRESHOLD`] if that hears nothing. Returns Silero's
+/// speech stretches in centiseconds (`Ok(vec![])` when neither threshold hears
+/// speech; `Err` when the VAD could not run).
 #[cfg(feature = "whisper")]
-fn silero_speech_gate(
-    vad_path: &Path,
-    samples: &[f32],
-) -> Result<Option<crate::speech_gate::SpeechGate>, String> {
+fn silero_speech_ranges(vad_path: &Path, samples: &[f32]) -> Result<Vec<(i64, i64)>, String> {
     let path = vad_path
         .to_str()
         .ok_or_else(|| "VAD model path is not UTF-8".to_string())?;
@@ -2003,7 +2059,179 @@ fn silero_speech_gate(
             break;
         }
     }
+    Ok(ranges)
+}
+
+/// Run Silero over `samples` with whisper.cpp's default VAD parameters, and
+/// again at [`SILERO_LOW_THRESHOLD`] if that hears nothing, and return the
+/// speech-only audio with the way back to the input clock (#1417).
+/// `Ok(None)` means no speech at either threshold; `Err` means the VAD could
+/// not run.
+#[cfg(feature = "whisper")]
+fn silero_speech_gate(
+    vad_path: &Path,
+    samples: &[f32],
+) -> Result<Option<crate::speech_gate::SpeechGate>, String> {
+    let ranges = silero_speech_ranges(vad_path, samples)?;
     Ok(crate::speech_gate::gate(samples, &ranges))
+}
+
+/// Audio kept on each side of a Silero meeting stretch so soft onsets and
+/// trailing consonants are not clipped (matches `speech_gate::RUN_PAD_SAMPLES`).
+const SILERO_MEETING_PAD_SAMPLES: usize = 16_000 / 5;
+
+/// Soft ceiling for merging adjacent Silero stretches across short pauses
+/// (< [`VAD_CLOSE_PAUSE_SAMPLES`]). Keeping merged chunks within Whisper's
+/// 30 s mel window lets natural Silero pauses become decode-group boundaries
+/// instead of hard-splitting mid-utterance at 45 s.
+const SILERO_MEETING_MERGE_MAX_SAMPLES: usize = crate::decode_groups::WHISPER_GROUP_TARGET_SAMPLES;
+
+/// Convert Silero centisecond speech stretches into non-overlapping, bounded
+/// meeting chunks (`[start, end)` in 16 kHz samples) for [`crate::decode_groups::DecodePlan`].
+///
+/// Compared with [`detect_meeting_vad_chunks`] (4x RMS energy threshold),
+/// Silero preserves quiet speakers while keeping Whisper's decode-group
+/// rotation so long meetings avoid multi-minute KV-cache repetition spirals.
+#[cfg_attr(not(any(feature = "whisper", test)), allow(dead_code))]
+pub(crate) fn pack_silero_ranges_into_meeting_chunks(
+    ranges_cs: &[(i64, i64)],
+    total_samples: usize,
+) -> Vec<(usize, usize)> {
+    if total_samples == 0 || ranges_cs.is_empty() {
+        return Vec::new();
+    }
+
+    let to_sample = |cs: i64| -> usize {
+        if cs <= 0 {
+            0
+        } else {
+            (cs as u128)
+                .saturating_mul(16_000)
+                .checked_div(100)
+                .unwrap_or(0)
+                .min(total_samples as u128) as usize
+        }
+    };
+
+    let mut raw: Vec<(usize, usize)> = ranges_cs
+        .iter()
+        .map(|&(start_cs, end_cs)| (to_sample(start_cs), to_sample(end_cs)))
+        .filter(|&(start, end)| end > start)
+        .collect();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_unstable();
+
+    let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (start, end) in raw {
+        match disjoint.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => disjoint.push((start, end)),
+        }
+    }
+
+    let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(disjoint.len());
+    let mut cur_start = disjoint[0].0.saturating_sub(SILERO_MEETING_PAD_SAMPLES);
+    let mut cur_raw_end = disjoint[0].1;
+
+    for &(next_raw_start, next_raw_end) in &disjoint[1..] {
+        let gap = next_raw_start.saturating_sub(cur_raw_end);
+        let merged_pad_end = (next_raw_end + SILERO_MEETING_PAD_SAMPLES).min(total_samples);
+        if gap < VAD_CLOSE_PAUSE_SAMPLES
+            && merged_pad_end.saturating_sub(cur_start) <= SILERO_MEETING_MERGE_MAX_SAMPLES
+        {
+            cur_raw_end = next_raw_end;
+            continue;
+        }
+
+        let cur_pad_end = (cur_raw_end + SILERO_MEETING_PAD_SAMPLES).min(total_samples);
+        let next_pad_start = next_raw_start.saturating_sub(SILERO_MEETING_PAD_SAMPLES);
+        let (closed_end, next_start) = if cur_pad_end > next_pad_start {
+            let mid = cur_raw_end + gap / 2;
+            (mid, mid)
+        } else {
+            (cur_pad_end, next_pad_start)
+        };
+        if closed_end > cur_start {
+            grouped.push((cur_start, closed_end));
+        }
+        cur_start = next_start;
+        cur_raw_end = next_raw_end;
+    }
+
+    let final_end = (cur_raw_end + SILERO_MEETING_PAD_SAMPLES).min(total_samples);
+    if final_end > cur_start {
+        grouped.push((cur_start, final_end));
+    }
+
+    let mut chunks = Vec::with_capacity(grouped.len());
+    for (start, end) in grouped {
+        let mut pos = start;
+        while end.saturating_sub(pos) > VAD_MAX_CHUNK_SAMPLES {
+            let split_end = pos + VAD_MAX_CHUNK_SAMPLES;
+            chunks.push((pos, split_end));
+            pos = split_end;
+        }
+        if end > pos {
+            chunks.push((pos, end));
+        }
+    }
+
+    chunks
+}
+
+#[cfg(feature = "whisper")]
+fn detect_silero_meeting_chunks(
+    vad_path: &Path,
+    samples: &[f32],
+) -> Result<Vec<(usize, usize)>, String> {
+    let ranges = silero_speech_ranges(vad_path, samples)?;
+    Ok(pack_silero_ranges_into_meeting_chunks(
+        &ranges,
+        samples.len(),
+    ))
+}
+
+/// Build the meeting decode plan. When Whisper is the active batch engine and
+/// a Silero VAD model is installed, use Silero to find speech chunks so quiet
+/// speakers are not dropped by the 4x RMS energy gate while preserving
+/// Whisper's per-group KV-cache rotation.
+fn plan_meeting_decode_chunks(
+    samples: &[f32],
+    config: &Config,
+) -> (crate::decode_groups::DecodePlan, &'static str) {
+    let target = meeting_group_target(config);
+
+    #[cfg(feature = "whisper")]
+    if chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::SharedWhisperContext {
+        if let Some(vad_path) = resolve_vad_model_path(config) {
+            match detect_silero_meeting_chunks(&vad_path, samples) {
+                Ok(chunks) => {
+                    return (
+                        crate::decode_groups::DecodePlan::from_complete_chunks(
+                            &chunks,
+                            samples.len(),
+                            target,
+                        ),
+                        "silero",
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        vad_model = %vad_path.display(),
+                        error = %error,
+                        "Silero VAD failed while planning meeting chunks — falling back to energy VAD"
+                    );
+                }
+            }
+        }
+    }
+
+    (
+        crate::decode_groups::DecodePlan::for_source(samples, target),
+        "energy",
+    )
 }
 
 /// Reads word timings out of a finished whisper pass (#1413).
@@ -2211,6 +2439,7 @@ fn transcribe_whisper_samples(
         config,
         hints,
         CallClock::Stripped,
+        None,
     )
 }
 
@@ -2223,6 +2452,7 @@ fn transcribe_whisper_samples_on_clock(
     config: &Config,
     hints: &DecodeHints,
     clock: CallClock,
+    language_override: Option<&str>,
 ) -> Result<TranscribeResult, TranscribeError> {
     let mut stats = FilterStats {
         audio_duration_secs: samples.len() as f64 / 16000.0,
@@ -2281,6 +2511,7 @@ fn transcribe_whisper_samples_on_clock(
         stats,
         !gate_speech,
         hints,
+        language_override,
     )?;
 
     // Auto-retry without Silero if whisper blanked on long gated audio: the
@@ -2313,6 +2544,7 @@ fn transcribe_whisper_samples_on_clock(
                 retry_stats,
                 true,
                 hints,
+                language_override,
             )?;
             stripped = retry_stripped;
             // A gated call answers on the input clock; its retry must too,
@@ -2438,6 +2670,7 @@ fn whisper_pass_stalled(since_progress: std::time::Duration, limit: std::time::D
 }
 
 #[cfg(feature = "whisper")]
+#[allow(clippy::too_many_arguments)]
 fn transcribe_with_whisper(
     ctx: &whisper_rs::WhisperContext,
     samples: &[f32],
@@ -2446,6 +2679,7 @@ fn transcribe_with_whisper(
     mut stats: FilterStats,
     force_disable_vad: bool,
     hints: &DecodeHints,
+    language_override: Option<&str>,
 ) -> Result<TranscribeResult, TranscribeError> {
     tracing::info!(
         samples = samples.len(),
@@ -2509,7 +2743,13 @@ fn transcribe_with_whisper(
     params.set_n_threads(whisper_guard::params::resolve_num_cpus(
         config.transcription.whisper_threads,
     ));
-    params.set_language(config.transcription.language.as_deref());
+    params.set_language(
+        config
+            .transcription
+            .language
+            .as_deref()
+            .or(language_override),
+    );
     params.set_token_timestamps(true);
     let initial_prompt = hints.whisper_initial_prompt();
     if let Some(initial_prompt) = initial_prompt.as_deref() {
@@ -7628,5 +7868,145 @@ Hello there.
             config.transcription.vad_model = "silero-v6.2.0".into();
             assert!(crate::sherpa_engine::silero_vad_available(&config));
         }
+    }
+
+    #[test]
+    fn pack_silero_ranges_merges_short_pauses_respects_bounds_and_packs_into_decode_plan() {
+        const S: usize = 16_000;
+        let total = 120 * S;
+
+        // Empty / invalid inputs produce no chunks.
+        assert!(pack_silero_ranges_into_meeting_chunks(&[], total).is_empty());
+        assert!(pack_silero_ranges_into_meeting_chunks(&[(100, 200)], 0).is_empty());
+        assert!(
+            pack_silero_ranges_into_meeting_chunks(&[(500, 500), (600, 400)], total).is_empty()
+        );
+
+        // Short pause (400 ms < 800 ms) merges; long pause (2.0 s >= 800 ms) separates.
+        // Leading pad clamps to 0; trailing pad clamps to total.
+        let ranges = vec![
+            (10, 200),      // 0.1s..2.0s -> padded start clamps to 0
+            (240, 500),     // 2.4s..5.0s (400ms gap -> merges into first chunk)
+            (700, 950),     // 7.0s..9.5s (2.0s gap -> separate chunk)
+            (11990, 12050), // near/beyond end -> padded end clamps to total
+        ];
+        let chunks = pack_silero_ranges_into_meeting_chunks(&ranges, total);
+        assert_eq!(
+            chunks,
+            vec![
+                (0, 5 * S + SILERO_MEETING_PAD_SAMPLES),
+                (
+                    7 * S - SILERO_MEETING_PAD_SAMPLES,
+                    9 * S + S / 2 + SILERO_MEETING_PAD_SAMPLES
+                ),
+                (119 * S + 9 * S / 10 - SILERO_MEETING_PAD_SAMPLES, total),
+            ]
+        );
+
+        // Chunks feed cleanly into DecodePlan::from_complete_chunks without panicking.
+        let plan = crate::decode_groups::DecodePlan::from_complete_chunks(
+            &chunks,
+            total,
+            crate::decode_groups::WHISPER_GROUP_TARGET_SAMPLES,
+        );
+        assert_eq!(plan.chunk_count(), 3);
+        assert_eq!(plan.groups().len(), 1);
+    }
+
+    #[test]
+    fn pack_silero_ranges_breaks_at_natural_pause_before_30s_and_splits_monologues() {
+        const S: usize = 16_000;
+        let total = 150 * S;
+
+        // Three stretches separated by 300ms pauses (each < 800ms), totaling 35s:
+        // first two fit within 30s (0..22s), third pushes past 30s so it breaks
+        // cleanly at the natural 300ms pause midpoint without overlapping.
+        let natural = vec![
+            (100, 1100),  // 1s..11s
+            (1130, 2200), // 11.3s..22s (merges with first: 0.8s..22.2s = 21.4s <= 30s)
+            (2230, 3500), // 22.3s..35s (would be 34.4s > 30s -> splits at midpoint 22.15s)
+        ];
+        let chunks = pack_silero_ranges_into_meeting_chunks(&natural, total);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, S - SILERO_MEETING_PAD_SAMPLES);
+        assert_eq!(
+            chunks[0].1, chunks[1].0,
+            "overlapping pads split at gap midpoint"
+        );
+        assert_eq!(chunks[0].1, 22 * S + 15 * S / 100);
+        assert_eq!(chunks[1].1, 35 * S + SILERO_MEETING_PAD_SAMPLES);
+
+        // Uninterrupted 100s monologue still hard-splits at VAD_MAX_CHUNK_SAMPLES (45s).
+        let monologue = vec![(0, 10000)];
+        let mono_chunks = pack_silero_ranges_into_meeting_chunks(&monologue, total);
+        assert_eq!(mono_chunks.len(), 3);
+        assert_eq!(mono_chunks[0], (0, VAD_MAX_CHUNK_SAMPLES));
+        assert_eq!(
+            mono_chunks[1],
+            (VAD_MAX_CHUNK_SAMPLES, 2 * VAD_MAX_CHUNK_SAMPLES)
+        );
+        assert_eq!(
+            mono_chunks[2],
+            (
+                2 * VAD_MAX_CHUNK_SAMPLES,
+                100 * S + SILERO_MEETING_PAD_SAMPLES
+            )
+        );
+
+        // Every chunk pair across both cases is strictly non-overlapping and non-empty.
+        for pair in mono_chunks.windows(2) {
+            assert!(pair[0].0 < pair[0].1);
+            assert!(pair[0].1 <= pair[1].0);
+        }
+    }
+
+    #[test]
+    fn detected_meeting_language_locks_only_on_clean_sufficient_group() {
+        let make_result = |words: usize, text: &str, lang: Option<&str>| TranscribeResult {
+            text: text.to_string(),
+            stats: FilterStats {
+                final_words: words,
+                ..Default::default()
+            },
+            segments: Vec::new(),
+            detected_language: lang.map(str::to_string),
+        };
+
+        let clean_text =
+            "[0:00] So we can put the speaker menu on right click instead of left click.";
+        // Too short (< 8s) -> do not lock
+        assert_eq!(
+            detected_meeting_language_to_lock(
+                MEETING_LANG_LOCK_MIN_SAMPLES - 1,
+                &make_result(14, clean_text, Some("en"))
+            ),
+            None
+        );
+        // Too few words (< 10) -> do not lock
+        assert_eq!(
+            detected_meeting_language_to_lock(
+                MEETING_LANG_LOCK_MIN_SAMPLES,
+                &make_result(9, clean_text, Some("en"))
+            ),
+            None
+        );
+        // Repetition loop (covers >= LOOP_MIN_WORDS=16 with >= LOOP_MIN_REPEATS=4) -> do not lock
+        let looping =
+            "[0:00] mae yn ymwneud mae yn ymwneud mae yn ymwneud mae yn ymwneud mae yn ymwneud mae yn ymwneud";
+        assert_eq!(
+            detected_meeting_language_to_lock(
+                MEETING_LANG_LOCK_MIN_SAMPLES,
+                &make_result(18, looping, Some("cy"))
+            ),
+            None
+        );
+        // Clean group meeting both thresholds -> locks detected language
+        assert_eq!(
+            detected_meeting_language_to_lock(
+                MEETING_LANG_LOCK_MIN_SAMPLES,
+                &make_result(14, clean_text, Some("en"))
+            ),
+            Some("en".to_string())
+        );
     }
 }

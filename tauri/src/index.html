@@ -4698,6 +4698,173 @@
       background: var(--accent);
     }
 
+    .live-doc-autopilot-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      margin-bottom: 14px;
+    }
+
+    .live-doc-autopilot-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .live-doc-autopilot-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .live-doc-autopilot-meta {
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      line-height: 1.4;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .live-doc-autopilot-meta[data-error="true"] {
+      color: var(--orange);
+    }
+
+    .live-doc-autopilot-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .live-doc-autopilot-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-secondary);
+      font-size: var(--text-xs);
+      font-weight: 500;
+      cursor: pointer;
+      transition: color 150ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out, transform 120ms ease-out;
+    }
+
+    .live-doc-autopilot-toggle:hover:not(:disabled) {
+      border-color: var(--border-mid);
+      color: var(--text);
+    }
+
+    .live-doc-autopilot-toggle:active:not(:disabled) {
+      transform: scale(0.96);
+    }
+
+    .live-doc-autopilot-toggle[aria-pressed="true"] {
+      border-color: var(--green);
+      background: var(--green-tint);
+      color: var(--green);
+    }
+
+    .live-doc-autopilot-toggle[data-running="true"] {
+      border-color: var(--orange);
+      background: var(--orange-tint);
+      color: var(--orange);
+    }
+
+    .live-doc-autopilot-toggle:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .live-doc-autopilot-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--border-mid);
+      flex-shrink: 0;
+    }
+
+    .live-doc-autopilot-toggle[aria-pressed="true"] .live-doc-autopilot-dot {
+      background: var(--green);
+    }
+
+    .live-doc-autopilot-toggle[data-running="true"] .live-doc-autopilot-dot {
+      background: var(--orange);
+      animation: live-doc-pulse 1.2s ease-in-out infinite;
+    }
+
+    @keyframes live-doc-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .live-doc-autopilot-toggle[data-running="true"] .live-doc-autopilot-dot {
+        animation: none;
+      }
+    }
+
+    .live-doc-outline-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: var(--text-sm);
+      color: var(--text);
+      line-height: 1.45;
+    }
+
+    .live-doc-agenda-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+
+    .live-doc-agenda-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: var(--text-sm);
+      color: var(--text);
+    }
+
+    .live-doc-agenda-status {
+      font-size: var(--text-2xs);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 2px 6px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      background: var(--surface-fill-strong);
+      color: var(--text-secondary);
+    }
+
+    .live-doc-agenda-status[data-status="covered"] {
+      background: var(--green-tint);
+      color: var(--green);
+    }
+
+    .live-doc-agenda-status[data-status="skipped"] {
+      background: var(--orange-tint);
+      color: var(--orange);
+    }
+
     .upcoming .btn-secondary {
       text-transform: none;
       letter-spacing: 0;
@@ -7417,6 +7584,27 @@
         </div>
 
         <div id="live-doc-active-pane" hidden>
+          <div class="live-doc-autopilot-bar" id="live-doc-autopilot-bar">
+            <div class="live-doc-autopilot-info">
+              <div class="live-doc-autopilot-title-row">
+                <span>Live Autopilot Strategist</span>
+              </div>
+              <div class="live-doc-autopilot-meta" id="live-doc-autopilot-meta">Checking local strategist backend…</div>
+            </div>
+            <div class="live-doc-autopilot-controls">
+              <button class="live-doc-autopilot-toggle" id="live-doc-autopilot-toggle" type="button" aria-pressed="false" data-running="false">
+                <span class="live-doc-autopilot-dot" aria-hidden="true"></span>
+                <span id="live-doc-autopilot-toggle-label">Autopilot Off</span>
+              </button>
+              <button class="btn btn-secondary btn-sm" id="live-doc-synthesize-btn" type="button">Synthesize now</button>
+            </div>
+          </div>
+
+          <div class="live-doc-section" id="live-doc-outline-section">
+            <div class="live-doc-section-title">Live Outline</div>
+            <div class="live-doc-stack" id="live-doc-outline-box"></div>
+          </div>
+
           <div class="live-doc-section">
             <div class="live-doc-section-title">Local Memory Prep &amp; Advice</div>
             <div class="live-doc-form-row">

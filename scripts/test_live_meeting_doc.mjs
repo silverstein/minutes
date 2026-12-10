@@ -453,3 +453,109 @@ test("Agent Access chips toggle ~/.minutes/agents.allow and Cmd+Shift+D toggles 
   await document.emit("keydown", { metaKey: true, shiftKey: true, altKey: false, key: "d" });
   assert.equal(get("live-doc-overlay").classList.contains("active"), false);
 });
+
+test("Live Autopilot toggle, Synthesize now, Live Outline, and agenda citation badges render safely", async () => {
+  let doc = sampleDoc({
+    outline: { rev: 0, body: "", citations: [] },
+    decisions: { rev: 0, items: [] },
+  });
+  let status = {
+    enabled: false,
+    running: false,
+    backendProvider: "ollama",
+    backendModel: "qwen3.5:4b",
+    backendAvailable: true,
+    backendDetail: "Local Ollama (qwen3.5:4b)",
+    lastProcessedLine: 0,
+    transcriptLinesAvailable: 6,
+    totalRuns: 0,
+    lastRunAt: null,
+    lastSummary: null,
+    lastError: null,
+  };
+
+  const { get, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_autopilot_status: () => status,
+    cmd_meeting_doc_autopilot_set: ({ enabled }) => {
+      status = { ...status, enabled };
+      return status;
+    },
+    cmd_meeting_doc_synthesize_now: () => {
+      doc = sampleDoc({
+        revision: 4,
+        outline: {
+          rev: 1,
+          body: "- Agreed on $49/seat enterprise tier <img src=x onerror=alert(1)>\n- SOC2 date confirmed for May 1",
+          updated_by: "minutes-strategist",
+          citations: [{ source_kind: "transcript_final", event_id: "line-2" }],
+        },
+        agenda: {
+          rev: 2,
+          items: [
+            {
+              id: "a1",
+              text: "Confirm SOC2 date",
+              status: "covered",
+              updated_by: "minutes-strategist",
+              citations: [{ source_kind: "transcript_final", event_id: "line-5" }],
+            },
+          ],
+        },
+      });
+      status = {
+        ...status,
+        lastProcessedLine: 6,
+        totalRuns: 1,
+        lastSummary: "Line 6 · outline updated, 1 agenda, 1 decision",
+      };
+      return {
+        doc,
+        report: {
+          backendProvider: "ollama",
+          backendModel: "qwen3.5:4b",
+          maxLineSeen: 6,
+          outlineUpdated: true,
+          agendaUpdated: 1,
+          decisionsProposed: 1,
+          questionsProposed: 0,
+          adviceAdded: 0,
+          memoryCallbacksAdded: 0,
+        },
+        status,
+      };
+    },
+  });
+
+  await flush();
+  await get("btn-live-doc-open").emit("click");
+  await flush();
+
+  // Autopilot status probed and empty outline guidance shown.
+  assert.equal(get("live-doc-autopilot-toggle").getAttribute("aria-pressed"), "false");
+  assert.match(get("live-doc-autopilot-meta").textContent, /ollama \(qwen3\.5:4b\)/);
+  assert.match(get("live-doc-outline-box").children[0].textContent, /No live outline yet/);
+
+  // Toggle Autopilot On.
+  await get("live-doc-autopilot-toggle").emit("click");
+  await flush();
+  assert.ok(calls.some((c) => c.cmd === "cmd_meeting_doc_autopilot_set" && c.args.enabled === true));
+  assert.equal(get("live-doc-autopilot-toggle").getAttribute("aria-pressed"), "true");
+  assert.equal(get("live-doc-autopilot-toggle-label").textContent, "Autopilot On");
+
+  // Click Synthesize now -> Live Outline bullets & agenda covered citation badge render safely.
+  await get("live-doc-synthesize-btn").emit("click");
+  await flush();
+  const outlineCard = get("live-doc-outline-box").children[0];
+  const bulletList = outlineCard.children[0];
+  assert.equal(bulletList.tagName, "UL");
+  assert.equal(bulletList.children.length, 2);
+  assert.match(bulletList.children[0].textContent, /<img src=x onerror=alert\(1\)>/);
+  assert.match(outlineCard.children[1].textContent, /minutes-strategist · rev 1 · transcript_final:line-2/);
+
+  const agendaCard = get("live-doc-agenda-list").children[0];
+  assert.equal(agendaCard.children[0].children[1].dataset.status, "covered");
+  assert.match(agendaCard.children[1].textContent, /minutes-strategist · transcript_final:line-5/);
+  assert.equal(get("live-doc-badge").textContent, "1");
+});

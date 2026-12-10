@@ -2371,6 +2371,7 @@ fn main() {
                 .build(),
         )
         .manage(voice_hud::VoiceHud::default())
+        .manage(meeting_doc_commands::LiveAutopilotState::default())
         .manage(commands::AppState {
             recording: recording.clone(),
             starting: starting.clone(),
@@ -3644,6 +3645,9 @@ fn main() {
             meeting_doc_commands::cmd_meeting_doc_promote,
             meeting_doc_commands::cmd_meeting_doc_get_agent_grants,
             meeting_doc_commands::cmd_meeting_doc_set_agent_grant,
+            meeting_doc_commands::cmd_meeting_doc_autopilot_status,
+            meeting_doc_commands::cmd_meeting_doc_autopilot_set,
+            meeting_doc_commands::cmd_meeting_doc_synthesize_now,
             commands::cmd_start_dictation,
             commands::cmd_show_dictation_permission_help,
             commands::cmd_stop_dictation,

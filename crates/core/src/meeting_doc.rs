@@ -957,9 +957,94 @@ pub struct MemoryPrepOutcome {
     pub skipped_duplicates: usize,
 }
 
+/// Minutes-owned Live Autopilot Strategist agent identifier (RFC 0008 Phase 4).
+pub const STRATEGIST_AGENT_ID: &str = "minutes-strategist";
+
+/// Verified outline replacement from a live strategist synthesis pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategistOutlinePatch {
+    pub body: String,
+    pub citations: Vec<Citation>,
+}
+
+/// Verified agenda status update from a live strategist synthesis pass.
+/// Only transitions existing `Open` items to `Covered` or `Skipped`; never
+/// adds, deletes, or rewords agenda items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategistAgendaPatch {
+    pub item_id: String,
+    pub status: AgendaStatus,
+    pub citations: Vec<Citation>,
+}
+
+/// Verified proposal (open question or draft decision) from a live strategist pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategistProposalPatch {
+    pub text: String,
+    pub citations: Vec<Citation>,
+}
+
+/// Verified advice card from a live strategist pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategistAdvicePatch {
+    pub text: String,
+    pub citations: Vec<Citation>,
+    pub ttl_secs: Option<u64>,
+    pub author_agent: Option<String>,
+}
+
+/// Bundled, citation-verified output of one Live Autopilot Strategist pass.
+#[derive(Debug, Clone, Default)]
+pub struct StrategistPassInput {
+    pub outline: Option<StrategistOutlinePatch>,
+    pub agenda_updates: Vec<StrategistAgendaPatch>,
+    pub decisions: Vec<StrategistProposalPatch>,
+    pub questions: Vec<StrategistProposalPatch>,
+    pub advice: Vec<StrategistAdvicePatch>,
+}
+
+/// Summary of what a Live Autopilot Strategist pass actually applied.
+#[derive(Debug, Clone)]
+pub struct StrategistApplyOutcome {
+    pub outcome: WriteOutcome,
+    pub outline_updated: bool,
+    pub agenda_updated: usize,
+    pub decisions_proposed: usize,
+    pub questions_proposed: usize,
+    pub advice_added: usize,
+    pub skipped_duplicates: usize,
+}
+
 const APPROVED_DOC_START_PREFIX: &str = "<!-- minutes:approved-doc:start";
 const APPROVED_DOC_END_MARKER: &str = "<!-- minutes:approved-doc:end -->";
 const MEMORY_PREP_AGENT_ID: &str = "minutes-memory";
+
+fn normalize_dedup_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| tok.len() >= 2)
+        .collect()
+}
+
+/// Returns true if `candidate` is an exact normalized match or high-overlap
+/// paraphrase (Jaccard >= 0.72 over >= 3 alphanumeric tokens) of `existing`.
+pub(crate) fn is_near_duplicate_text(existing: &str, candidate: &str) -> bool {
+    let a = existing.trim().to_ascii_lowercase();
+    let b = candidate.trim().to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    let a_tokens: std::collections::HashSet<String> =
+        normalize_dedup_tokens(&a).into_iter().collect();
+    let b_tokens: std::collections::HashSet<String> =
+        normalize_dedup_tokens(&b).into_iter().collect();
+    if a_tokens.len() < 3 || b_tokens.len() < 3 {
+        return false;
+    }
+    let intersection = a_tokens.intersection(&b_tokens).count();
+    let union = a_tokens.union(&b_tokens).count();
+    union > 0 && (intersection as f32 / union as f32) >= 0.72
+}
 
 /// Idempotently merge a rendered human-approved meeting doc block into an
 /// existing meeting markdown file without altering frontmatter, summary, or
@@ -1563,6 +1648,184 @@ impl MeetingDocStore {
             outcome,
             advice_added,
             questions_proposed,
+            skipped_duplicates,
+        })
+    }
+
+    /// Atomically apply one bounded Minutes-owned Live Autopilot Strategist
+    /// pass (RFC 0008 Phase 4).
+    ///
+    /// Enforces all live-doc trust invariants:
+    /// - Refuses writes once the doc is frozen.
+    /// - Never writes `notes` and never adds, removes, or rewords `agenda` items.
+    /// - Only transitions `Open` agenda items to `Covered` or `Skipped`.
+    /// - Validates every citation on every section update.
+    /// - Never re-proposes items matching any existing `Proposed`, `Accepted`,
+    ///   or `Dismissed` decision/question (exact or high-overlap paraphrase).
+    pub fn apply_strategist_pass(
+        &self,
+        session_id: Option<&str>,
+        patch: &StrategistPassInput,
+    ) -> Result<StrategistApplyOutcome, MeetingDocError> {
+        let mut doc = self.load(session_id)?;
+        if doc.frozen {
+            return Err(MeetingDocError::Frozen {
+                section: SectionKind::Outline.as_str().into(),
+            });
+        }
+        let now = Utc::now();
+        let mut outline_updated = false;
+        let mut agenda_updated = 0usize;
+        let mut decisions_proposed = 0usize;
+        let mut questions_proposed = 0usize;
+        let mut advice_added = 0usize;
+        let mut skipped_duplicates = 0usize;
+
+        if let Some(ref outline) = patch.outline {
+            let body = outline.body.trim();
+            if !body.is_empty() {
+                validate_citations(&outline.citations)?;
+                if doc.outline.body.trim() != body {
+                    doc.outline.body = body.to_string();
+                    doc.outline.updated_by = Some(STRATEGIST_AGENT_ID.to_string());
+                    doc.outline.updated_at = Some(now);
+                    doc.outline.citations = outline.citations.clone();
+                    doc.outline.rev += 1;
+                    outline_updated = true;
+                }
+            }
+        }
+
+        for update in &patch.agenda_updates {
+            if !matches!(update.status, AgendaStatus::Covered | AgendaStatus::Skipped) {
+                continue;
+            }
+            validate_citations(&update.citations)?;
+            let Some(item) = doc.agenda.items.iter_mut().find(|i| i.id == update.item_id) else {
+                continue;
+            };
+            if item.status != AgendaStatus::Open {
+                continue;
+            }
+            item.status = update.status;
+            item.updated_by = Some(STRATEGIST_AGENT_ID.to_string());
+            item.citations = update.citations.clone();
+            doc.agenda.rev += 1;
+            agenda_updated += 1;
+        }
+
+        for proposal in &patch.decisions {
+            let text = proposal.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            validate_citations(&proposal.citations)?;
+            if doc
+                .decisions
+                .items
+                .iter()
+                .any(|existing| is_near_duplicate_text(&existing.text, text))
+            {
+                skipped_duplicates += 1;
+                continue;
+            }
+            let id = format!("d{}", doc.decisions.items.len() + 1);
+            doc.decisions.items.push(ProposedItem {
+                id,
+                text: text.to_string(),
+                status: ProposalStatus::Proposed,
+                proposed_by: STRATEGIST_AGENT_ID.to_string(),
+                proposed_at: now,
+                decided_at: None,
+                citations: proposal.citations.clone(),
+            });
+            doc.decisions.rev += 1;
+            decisions_proposed += 1;
+        }
+
+        for proposal in &patch.questions {
+            let text = proposal.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            validate_citations(&proposal.citations)?;
+            if doc
+                .questions
+                .items
+                .iter()
+                .any(|existing| is_near_duplicate_text(&existing.text, text))
+            {
+                skipped_duplicates += 1;
+                continue;
+            }
+            let id = format!("q{}", doc.questions.items.len() + 1);
+            doc.questions.items.push(ProposedItem {
+                id,
+                text: text.to_string(),
+                status: ProposalStatus::Proposed,
+                proposed_by: STRATEGIST_AGENT_ID.to_string(),
+                proposed_at: now,
+                decided_at: None,
+                citations: proposal.citations.clone(),
+            });
+            doc.questions.rev += 1;
+            questions_proposed += 1;
+        }
+
+        for card in &patch.advice {
+            let text = card.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            validate_citations(&card.citations)?;
+            let exists_active = doc.advice.cards.iter().any(|existing| {
+                existing.expires_at.is_none_or(|exp| exp > now)
+                    && is_near_duplicate_text(&existing.text, text)
+            });
+            if exists_active {
+                skipped_duplicates += 1;
+                continue;
+            }
+            let id = format!("adv{}", doc.advice.cards.len() + 1);
+            let expires_at = card
+                .ttl_secs
+                .map(|secs| now + Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)));
+            doc.advice.cards.push(AdviceCard {
+                id,
+                text: text.to_string(),
+                author_agent: card
+                    .author_agent
+                    .clone()
+                    .unwrap_or_else(|| STRATEGIST_AGENT_ID.to_string()),
+                created_at: now,
+                expires_at,
+                citations: card.citations.clone(),
+            });
+            if doc.advice.cards.len() > MAX_ADVICE_CARDS {
+                let excess = doc.advice.cards.len() - MAX_ADVICE_CARDS;
+                doc.advice.cards.drain(0..excess);
+            }
+            doc.advice.rev += 1;
+            advice_added += 1;
+        }
+
+        let changed = outline_updated
+            || agenda_updated > 0
+            || decisions_proposed > 0
+            || questions_proposed > 0
+            || advice_added > 0;
+        if changed {
+            doc.revision += 1;
+            doc.updated_at = now;
+        }
+        let outcome = self.save_and_project(doc, false)?;
+        Ok(StrategistApplyOutcome {
+            outcome,
+            outline_updated,
+            agenda_updated,
+            decisions_proposed,
+            questions_proposed,
+            advice_added,
             skipped_duplicates,
         })
     }

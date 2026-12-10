@@ -179,6 +179,7 @@ mod live_input_progress;
 pub mod live_partials;
 pub mod live_session;
 pub mod live_sidekick;
+pub mod live_strategist;
 pub mod logging;
 pub mod macos_permissions;
 pub mod markdown;

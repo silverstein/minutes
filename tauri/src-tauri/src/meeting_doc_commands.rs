@@ -7,14 +7,23 @@
 
 use chrono::Utc;
 use minutes_core::events;
+use minutes_core::live_strategist::{
+    probe_strategist_backend, read_live_transcript_lines, resolve_strategist_backend,
+    run_strategist_pass, StrategistBackendInfo, StrategistError, StrategistRunOptions,
+    StrategistRunReport,
+};
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
     SectionKind, UserDecisionAction,
 };
+use minutes_core::ollama::CancelToken;
 use minutes_core::Config;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const LIVE_DOC_GRANT_SCOPES: [&str; 4] = [
     "live_doc.outline",
@@ -553,6 +562,285 @@ pub fn cmd_meeting_doc_set_agent_grant(
     enabled: bool,
 ) -> Result<AgentGrantsResponse, String> {
     set_agent_grant(&events::agents_allowlist_path(), &agent, enabled)
+}
+
+const AUTOPILOT_MIN_NEW_LINES: usize = 4;
+const AUTOPILOT_POLL_SECS: u64 = 5;
+const AUTOPILOT_MAX_QUIET_WAIT_SECS: u64 = 45;
+const AUTOPILOT_PROBE_CACHE_SECS: u64 = 15;
+
+#[derive(Debug, Default)]
+struct AutopilotInner {
+    running: bool,
+    worker_alive: bool,
+    last_processed_line: usize,
+    total_runs: u64,
+    last_run_at: Option<chrono::DateTime<Utc>>,
+    last_run_instant: Option<Instant>,
+    last_summary: Option<String>,
+    last_error: Option<String>,
+    cached_probe: Option<(Instant, StrategistBackendInfo)>,
+    active_cancel: Option<CancelToken>,
+}
+
+/// Failure-isolated desktop state for the Live Autopilot Strategist (RFC 0008 Phase 4).
+#[derive(Clone, Default)]
+pub struct LiveAutopilotState {
+    enabled: Arc<AtomicBool>,
+    inner: Arc<Mutex<AutopilotInner>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutopilotStatusResponse {
+    pub enabled: bool,
+    pub running: bool,
+    pub backend_provider: String,
+    pub backend_model: String,
+    pub backend_available: bool,
+    pub backend_detail: String,
+    pub last_processed_line: usize,
+    pub transcript_lines_available: usize,
+    pub total_runs: u64,
+    pub last_run_at: Option<String>,
+    pub last_summary: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutopilotSynthesizeResponse {
+    pub doc: MeetingDoc,
+    pub report: StrategistRunReport,
+    pub status: AutopilotStatusResponse,
+}
+
+impl LiveAutopilotState {
+    fn probe_cached(&self, force: bool) -> StrategistBackendInfo {
+        if !force {
+            if let Ok(guard) = self.inner.lock() {
+                if let Some((checked_at, ref info)) = guard.cached_probe {
+                    if checked_at.elapsed() < Duration::from_secs(AUTOPILOT_PROBE_CACHE_SECS) {
+                        return info.clone();
+                    }
+                }
+            }
+        }
+        let info = probe_strategist_backend(&Config::load());
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.cached_probe = Some((Instant::now(), info.clone()));
+        }
+        info
+    }
+
+    fn cancel_in_flight(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(token) = guard.active_cancel.take() {
+                token.cancel();
+            }
+        }
+    }
+
+    fn snapshot(&self, force_probe: bool) -> AutopilotStatusResponse {
+        let info = self.probe_cached(force_probe);
+        let transcript_lines_available =
+            read_live_transcript_lines(0).map(|l| l.len()).unwrap_or(0);
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        AutopilotStatusResponse {
+            enabled: self.enabled.load(Ordering::Acquire),
+            running: guard.running,
+            backend_provider: info.provider,
+            backend_model: info.model,
+            backend_available: info.available,
+            backend_detail: info.detail,
+            last_processed_line: guard.last_processed_line,
+            transcript_lines_available,
+            total_runs: guard.total_runs,
+            last_run_at: guard.last_run_at.map(|t| t.to_rfc3339()),
+            last_summary: guard.last_summary.clone(),
+            last_error: guard.last_error.clone(),
+        }
+    }
+
+    fn execute_pass(&self) -> Result<StrategistRunReport, String> {
+        let cancel = CancelToken::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.active_cancel.replace(cancel.clone()) {
+                prev.cancel();
+            }
+            guard.running = true;
+            guard.last_error = None;
+        }
+
+        let config = Config::load();
+        let store = MeetingDocStore::default_store();
+        let outcome = (|| -> Result<StrategistRunReport, StrategistError> {
+            let backend = resolve_strategist_backend(&config)?;
+            let lines = read_live_transcript_lines(0).map_err(|e| {
+                StrategistError::BackendFailed(format!("could not read live transcript: {e}"))
+            })?;
+            let options = StrategistRunOptions::default();
+            run_strategist_pass(&store, &config, backend.as_ref(), &lines, &options, &cancel)
+        })();
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.running = false;
+        guard.active_cancel = None;
+        match outcome {
+            Ok(report) => {
+                guard.last_processed_line = report.max_line_seen;
+                guard.total_runs += 1;
+                guard.last_run_at = Some(Utc::now());
+                guard.last_run_instant = Some(Instant::now());
+                guard.last_summary = Some(report.concise_summary());
+                guard.last_error = None;
+                guard.cached_probe = Some((
+                    Instant::now(),
+                    StrategistBackendInfo {
+                        provider: report.backend_provider.clone(),
+                        model: report.backend_model.clone(),
+                        available: true,
+                        detail: format!(
+                            "Local {} ({})",
+                            report.backend_provider, report.backend_model
+                        ),
+                    },
+                ));
+                Ok(report)
+            }
+            Err(StrategistError::Cancelled) => Err("Live Autopilot pass cancelled.".to_string()),
+            Err(err) => {
+                let msg = err.to_string();
+                guard.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) -> AutopilotStatusResponse {
+        if !enabled {
+            self.enabled.store(false, Ordering::Release);
+            self.cancel_in_flight();
+            return self.snapshot(false);
+        }
+
+        self.enabled.store(true, Ordering::Release);
+        let should_spawn = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.worker_alive {
+                false
+            } else {
+                guard.worker_alive = true;
+                guard.last_error = None;
+                true
+            }
+        };
+
+        if should_spawn {
+            let worker_state = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("minutes-live-autopilot".to_string())
+                .spawn(move || worker_state.run_background_loop());
+        }
+
+        self.snapshot(true)
+    }
+
+    fn run_background_loop(self) {
+        let store = MeetingDocStore::default_store();
+        while self.enabled.load(Ordering::Acquire) {
+            let should_trigger = match store.load(None) {
+                Ok(doc) if doc.frozen => {
+                    self.enabled.store(false, Ordering::Release);
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.last_summary = Some("Meeting doc frozen · Autopilot paused".into());
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    let lines = read_live_transcript_lines(0).unwrap_or_default();
+                    let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.running {
+                        false
+                    } else {
+                        let new_lines = lines
+                            .iter()
+                            .filter(|l| l.line > guard.last_processed_line)
+                            .count();
+                        let quiet_elapsed = guard
+                            .last_run_instant
+                            .map(|t| {
+                                t.elapsed() >= Duration::from_secs(AUTOPILOT_MAX_QUIET_WAIT_SECS)
+                            })
+                            .unwrap_or(true);
+                        new_lines >= AUTOPILOT_MIN_NEW_LINES || (new_lines > 0 && quiet_elapsed)
+                    }
+                }
+                Err(_) => false,
+            };
+
+            if should_trigger && self.enabled.load(Ordering::Acquire) {
+                let _ = self.execute_pass();
+            }
+
+            let mut remaining = Duration::from_secs(AUTOPILOT_POLL_SECS);
+            let slice = Duration::from_millis(200);
+            while !remaining.is_zero() && self.enabled.load(Ordering::Acquire) {
+                let nap = remaining.min(slice);
+                std::thread::sleep(nap);
+                remaining = remaining.saturating_sub(nap);
+            }
+        }
+
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.worker_alive = false;
+            guard.running = false;
+            guard.active_cancel = None;
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_meeting_doc_autopilot_status(
+    state: tauri::State<'_, LiveAutopilotState>,
+    force_probe: Option<bool>,
+) -> Result<AutopilotStatusResponse, String> {
+    let state = state.inner().clone();
+    let force = force_probe.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || state.snapshot(force))
+        .await
+        .map_err(|e| format!("Autopilot status task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn cmd_meeting_doc_autopilot_set(
+    state: tauri::State<'_, LiveAutopilotState>,
+    enabled: bool,
+) -> Result<AutopilotStatusResponse, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.set_enabled(enabled))
+        .await
+        .map_err(|e| format!("Autopilot toggle failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn cmd_meeting_doc_synthesize_now(
+    state: tauri::State<'_, LiveAutopilotState>,
+) -> Result<AutopilotSynthesizeResponse, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = state.execute_pass()?;
+        let doc = report.doc.clone();
+        let status = state.snapshot(false);
+        Ok(AutopilotSynthesizeResponse {
+            doc,
+            report,
+            status,
+        })
+    })
+    .await
+    .map_err(|e| format!("Synthesize task failed: {e}"))?
 }
 
 #[cfg(test)]

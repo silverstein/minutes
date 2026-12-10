@@ -9,10 +9,15 @@ use crate::program_status::{self, ProgramStatus};
 use crate::transcript_follow::should_use_color;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
+use minutes_core::live_strategist::{
+    read_live_transcript_lines, read_transcript_lines_from_path, resolve_strategist_backend,
+    run_strategist_pass, StrategistBackend, StrategistError, StrategistRunOptions,
+};
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation,
     MeetingDoc, MeetingDocError, MeetingDocStore, SectionKind, UserDecisionAction, WriteOutcome,
 };
+use minutes_core::ollama::CancelToken;
 use minutes_core::Config;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -191,6 +196,42 @@ pub enum DocAction {
         #[arg(long, default_value_t = 1800)]
         timeout_secs: u64,
     },
+    /// Run one citation-verified Live Autopilot Strategist synthesis pass over the live transcript
+    Synthesize {
+        /// Require the doc to belong to this capture session
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional path to a live-transcript JSONL file (defaults to the active live transcript)
+        #[arg(long)]
+        transcript_file: Option<PathBuf>,
+        /// Skip policy-safe local memory callbacks for topics raised in the call
+        #[arg(long)]
+        no_memory_callbacks: bool,
+        /// Preview what would change without modifying the meeting doc
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the structured synthesis report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Continuously synthesize the live transcript into the Live Meeting Doc until frozen or Ctrl-C
+    Autopilot {
+        /// Require the doc to belong to this capture session
+        #[arg(long)]
+        session: Option<String>,
+        /// Seconds to wait between checks for new transcript lines (5-300, default 30)
+        #[arg(long, default_value_t = 30)]
+        interval_secs: u64,
+        /// Minimum new finalized utterances required before running another synthesis pass (default 4)
+        #[arg(long, default_value_t = 4)]
+        min_lines: usize,
+        /// Skip policy-safe local memory callbacks for topics raised in the call
+        #[arg(long)]
+        no_memory_callbacks: bool,
+        /// Run at most one pass and exit
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 /// Run a `minutes doc` subcommand against the default store.
@@ -217,6 +258,21 @@ pub fn cmd_doc(action: DocAction, config: &Config) -> Result<()> {
             &store,
             config,
             &mut std::io::stdout(),
+        ),
+        DocAction::Autopilot {
+            session,
+            interval_secs,
+            min_lines,
+            no_memory_callbacks,
+            once,
+        } => cmd_doc_autopilot(
+            session.as_deref(),
+            interval_secs,
+            min_lines,
+            !no_memory_callbacks,
+            once,
+            &store,
+            config,
         ),
         other => run_with_config(other, &store, config, &mut std::io::stdout()),
     }
@@ -429,6 +485,29 @@ fn run_with_config(
                     )?;
                 }
             }
+        }
+        DocAction::Synthesize {
+            session,
+            transcript_file,
+            no_memory_callbacks,
+            dry_run,
+            json,
+        } => {
+            let backend = resolve_strategist_backend(config)?;
+            run_synthesize_with_backend(
+                store,
+                config,
+                backend.as_ref(),
+                session,
+                transcript_file.as_deref(),
+                !no_memory_callbacks,
+                dry_run,
+                json,
+                out,
+            )?;
+        }
+        DocAction::Autopilot { .. } => {
+            bail!("`minutes doc autopilot` runs as a live loop via cmd_doc");
         }
         DocAction::Watch { .. } => {
             bail!("`minutes doc watch` runs as an interactive renderer via cmd_doc");
@@ -913,9 +992,268 @@ fn decide(
     report(&outcome, what, out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_synthesize_with_backend(
+    store: &MeetingDocStore,
+    config: &Config,
+    backend: &dyn StrategistBackend,
+    session: Option<String>,
+    transcript_file: Option<&std::path::Path>,
+    include_memory_callbacks: bool,
+    dry_run: bool,
+    json: bool,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    let lines = match transcript_file {
+        Some(path) => read_transcript_lines_from_path(path, 0)
+            .with_context(|| format!("reading transcript JSONL at {}", path.display()))?,
+        None => read_live_transcript_lines(0).context("reading live transcript JSONL")?,
+    };
+    let options = StrategistRunOptions {
+        session_id: session,
+        include_memory_callbacks,
+        dry_run,
+        ..Default::default()
+    };
+    let report = run_strategist_pass(
+        store,
+        config,
+        backend,
+        &lines,
+        &options,
+        &CancelToken::new(),
+    )?;
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        let prefix = if report.dry_run {
+            "Dry run"
+        } else {
+            "Synthesized"
+        };
+        writeln!(
+            out,
+            "{prefix} via {}/{} ({} lines): {} (doc rev {}, rejected {} ungrounded).",
+            report.backend_provider,
+            report.backend_model,
+            report.lines_considered,
+            report.concise_summary(),
+            report.doc.revision,
+            report.rejected_ungrounded
+        )?;
+    }
+    Ok(())
+}
+
+fn cmd_doc_autopilot(
+    session: Option<&str>,
+    interval_secs: u64,
+    min_lines: usize,
+    include_memory_callbacks: bool,
+    once: bool,
+    store: &MeetingDocStore,
+    config: &Config,
+) -> Result<()> {
+    let backend = resolve_strategist_backend(config)?;
+    let info = backend.info();
+    let poll = Duration::from_secs(interval_secs.clamp(5, 300));
+    let min_new_lines = min_lines.max(1);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = CancelToken::from_shared(Arc::clone(&stop));
+    let stop_clone = Arc::clone(&stop);
+    let _ = ctrlc::set_handler(move || {
+        stop_clone.store(true, Ordering::Release);
+    });
+
+    let status = ProgramStatus::from_config(config);
+    let mut stderr = io::stderr().lock();
+    let use_color = should_use_color(
+        io::stderr().is_terminal(),
+        std::env::var_os("NO_COLOR").is_some(),
+        std::env::var("TERM").ok().as_deref(),
+    );
+    let _ = write_notice(
+        &mut stderr,
+        use_color,
+        &format!(
+            "[minutes] Live Autopilot started ({}/{}, checking every {}s, min {} new lines · Ctrl-C to stop)",
+            info.provider,
+            info.model,
+            poll.as_secs(),
+            min_new_lines
+        ),
+    );
+    status.report(program_status::State::Working, None, "Autopilot watching");
+
+    let mut last_line_seen = 0usize;
+    let options = StrategistRunOptions {
+        session_id: session.map(str::to_string),
+        include_memory_callbacks,
+        dry_run: false,
+        ..Default::default()
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        match store.load(session) {
+            Ok(doc) if doc.frozen => {
+                let _ = write_notice(
+                    &mut stderr,
+                    use_color,
+                    "[minutes] Meeting doc is frozen; Live Autopilot stopping.",
+                );
+                status.report(program_status::State::Done, None, "Meeting doc frozen");
+                break;
+            }
+            Ok(_) => {
+                let all_lines = read_live_transcript_lines(0).unwrap_or_default();
+                let new_count = all_lines.iter().filter(|l| l.line > last_line_seen).count();
+                let should_run = new_count >= min_new_lines || (once && !all_lines.is_empty());
+                if should_run {
+                    status.report(
+                        program_status::State::Working,
+                        None,
+                        "Autopilot synthesizing",
+                    );
+                    match run_strategist_pass(
+                        store,
+                        config,
+                        backend.as_ref(),
+                        &all_lines,
+                        &options,
+                        &cancel,
+                    ) {
+                        Ok(report) => {
+                            last_line_seen = report.max_line_seen;
+                            let _ = write_notice(
+                                &mut stderr,
+                                use_color,
+                                &format!(
+                                    "[minutes] Autopilot: {} (doc rev {})",
+                                    report.concise_summary(),
+                                    report.doc.revision
+                                ),
+                            );
+                            status.report(
+                                program_status::State::Working,
+                                None,
+                                "Autopilot watching",
+                            );
+                        }
+                        Err(StrategistError::Cancelled) => break,
+                        Err(StrategistError::Doc(MeetingDocError::Frozen { .. })) => {
+                            status.report(program_status::State::Done, None, "Meeting doc frozen");
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = write_notice(
+                                &mut stderr,
+                                use_color,
+                                &format!("[minutes] Autopilot pass skipped: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(MeetingDocError::NotFound) => {
+                if once {
+                    bail!("no active meeting doc; run `minutes doc init` first");
+                }
+            }
+            Err(err) => {
+                let _ = write_notice(
+                    &mut stderr,
+                    use_color,
+                    &format!("[minutes] Autopilot waiting: {err}"),
+                );
+            }
+        }
+
+        if once || stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut remaining = poll;
+        let slice = Duration::from_millis(100);
+        while !remaining.is_zero() && !stop.load(Ordering::Acquire) {
+            let nap = remaining.min(slice);
+            std::thread::sleep(nap);
+            remaining = remaining.saturating_sub(nap);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minutes_core::live_strategist::StrategistBackendInfo;
+
+    struct StubStrategistBackend(String);
+
+    impl StrategistBackend for StubStrategistBackend {
+        fn info(&self) -> StrategistBackendInfo {
+            StrategistBackendInfo {
+                provider: "stub".into(),
+                model: "stub-1".into(),
+                available: true,
+                detail: "stub".into(),
+            }
+        }
+
+        fn synthesize(
+            &self,
+            _system_prompt: &str,
+            _user_prompt: &str,
+            _cancel: &CancelToken,
+        ) -> std::result::Result<String, StrategistError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn cli_synthesize_updates_doc_from_jsonl_file_and_prints_json() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = store(dir.path());
+        s.init("sess-cli-1", Some("Launch".into()), &["Ship date".into()])
+            .unwrap();
+
+        let jsonl = dir.path().join("live.jsonl");
+        std::fs::write(
+            &jsonl,
+            "{\"line\":1,\"offset_ms\":1000,\"text\":\"We ship Tuesday.\",\"speaker\":\"SPEAKER_1\"}\n",
+        )
+        .unwrap();
+
+        let backend = StubStrategistBackend(
+            serde_json::json!({
+                "outline": { "bullets": ["Launch locked for Tuesday."], "cite_lines": [1] },
+                "agenda_updates": [{ "item_id": "a1", "status": "covered", "cite_lines": [1] }],
+                "decisions": [{ "text": "Ship on Tuesday.", "cite_lines": [1] }],
+                "questions": [],
+                "advice": [],
+                "callback_topics": []
+            })
+            .to_string(),
+        );
+
+        let mut out = Vec::new();
+        run_synthesize_with_backend(
+            &s,
+            &Config::default(),
+            &backend,
+            Some("sess-cli-1".into()),
+            Some(&jsonl),
+            false,
+            false,
+            true,
+            &mut out,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["outlineUpdated"], true);
+        assert_eq!(parsed["agendaUpdated"], 1);
+        assert_eq!(parsed["decisionsProposed"], 1);
+    }
 
     fn store(dir: &std::path::Path) -> MeetingDocStore {
         MeetingDocStore::in_dir(

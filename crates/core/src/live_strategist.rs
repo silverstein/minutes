@@ -2878,17 +2878,48 @@ mod tests {
             std::thread::spawn(move || {
                 for stream in listener.incoming().take(2) {
                     let Ok(mut stream) = stream else { break };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    // Drain headers AND the full Content-Length body before
+                    // closing so Windows Winsock never sends TCP RST (10054)
+                    // while ureq is still writing or reading the response.
+                    let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.starts_with("GET /api/tags") {
+                    let header_end = loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break raw.len();
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_read = raw.len().saturating_sub(header_end);
+                    while body_read < content_length {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body_read += n;
+                    }
+                    if header_str.starts_with("GET /api/tags") {
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             tags_body.len(),
                             tags_body
                         );
                         let _ = stream.write_all(resp.as_bytes());
-                    } else if req.starts_with("POST /api/chat") {
+                    } else if header_str.starts_with("POST /api/chat") {
                         chat_hits_bg.fetch_add(1, Ordering::SeqCst);
                         let body = "{\"message\":{\"content\":\"{}\"},\"done\":true}\n";
                         let resp = format!(
@@ -2898,6 +2929,8 @@ mod tests {
                         );
                         let _ = stream.write_all(resp.as_bytes());
                     }
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             });
             (format!("http://127.0.0.1:{}", addr.port()), chat_hits)

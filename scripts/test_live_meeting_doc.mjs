@@ -585,6 +585,7 @@ test("Live Transcript feed renders enrolled voice badge, XSS-safe named speaker 
       echo: args,
     }),
     cmd_meeting_doc_live_feed: () => ({
+      docSessionId: doc.session_id,
       enrolledVoiceCount: 2,
       totalLines: 14,
       activeSpeakers: [
@@ -643,4 +644,58 @@ test("Live Transcript feed renders enrolled voice badge, XSS-safe named speaker 
   assert.equal(rows[1].children.length, 2);
   assert.equal(rows[1].children[0].textContent, "#14 · 02:21");
   assert.equal(rows[1].children[1].textContent, "Sounds good.");
+});
+
+test("Late live-feed response from an earlier document session is discarded after switching docs", async () => {
+  const docA = sampleDoc({ session_id: "sess-a", title: "Meeting A" });
+  const docB = sampleDoc({ session_id: "sess-b", title: "Meeting B" });
+  let activeDoc = docA;
+  let resolveFeedA = null;
+  let feedCall = 0;
+
+  const { get, flush } = makeHarness({
+    cmd_meeting_doc_get: () => activeDoc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_live_feed: () => {
+      feedCall += 1;
+      if (feedCall === 1) {
+        return new Promise((resolve) => {
+          resolveFeedA = resolve;
+        });
+      }
+      return {
+        docSessionId: activeDoc.session_id,
+        enrolledVoiceCount: 1,
+        totalLines: 0,
+        activeSpeakers: [],
+        lines: [],
+      };
+    },
+  });
+
+  await flush();
+  const openPromise = get("btn-live-doc-open").emit("click");
+  await flush();
+
+  // Switch to Meeting B and refresh before Meeting A's slow feed resolves.
+  activeDoc = docB;
+  await get("btn-live-doc-refresh").emit("click");
+  await flush();
+  assert.equal(get("live-doc-title").textContent, "Meeting B");
+
+  // Now resolve Meeting A's late feed response — must NOT render under Meeting B!
+  resolveFeedA({
+    docSessionId: "sess-a",
+    enrolledVoiceCount: 1,
+    totalLines: 1,
+    activeSpeakers: [{ name: "Alice", lineCount: 1, lastLine: 1 }],
+    lines: [{ line: 1, offsetMs: 1000, speaker: "Alice", text: "Confidential Meeting A line" }],
+  });
+  await openPromise;
+  await flush();
+
+  assert.equal(get("live-doc-title").textContent, "Meeting B");
+  assert.equal(get("live-doc-active-speakers").hidden, true);
+  assert.equal(get("live-doc-feed-list").children.length, 1);
+  assert.match(get("live-doc-feed-list").children[0].textContent, /No live utterances yet/);
 });

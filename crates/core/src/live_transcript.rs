@@ -1209,8 +1209,12 @@ fn run_with_partials_internal(
     // Clear any stale stop sentinel after this session owns capture.
     pid::check_and_clear_sentinel();
 
-    // Guard holds the flock — dropped when this function returns, cleaning up the PID file
-    write_live_status_transition(LiveStatusState::Starting, None);
+    // Guard holds the flock — dropped when this function returns, cleaning up the PID file.
+    // Assign a fresh, unique session ID unconditionally (even when desktop
+    // context collection is disabled), clear any leftover JSONL from an earlier
+    // interrupted meeting, and write a brand-new `Starting` status so no reader
+    // can ever associate this live PID with a previous meeting's session ID or
+    // transcript lines during microphone/model startup.
     let context_session_id = if let Some(session_id) = existing_context_session_id {
         Some(session_id)
     } else {
@@ -1219,15 +1223,35 @@ fn run_with_partials_internal(
             Local::now(),
         )
     };
+    let live_session_id = context_session_id.clone().unwrap_or_else(|| {
+        format!(
+            "live-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_millis()
+        )
+    });
+    let jsonl_path = pid::live_transcript_jsonl_path();
+    if jsonl_path.exists() {
+        std::fs::write(&jsonl_path, "").ok();
+    }
+    let start_now = Local::now();
+    write_live_status(&LiveStatus {
+        start_time: start_now,
+        updated_at: start_now,
+        state: LiveStatusState::Starting,
+        line_count: 0,
+        last_offset_ms: 0,
+        last_duration_ms: 0,
+        last_final_at: None,
+        session_id: Some(live_session_id.clone()),
+        diagnostic: None,
+        pending_utterances: None,
+        dropped_utterances: None,
+    });
 
     let live_result = {
         let _activity = crate::live_activity::begin_live_work();
-        run_inner(
-            stop_flag,
-            config,
-            context_session_id.clone(),
-            partial_publisher,
-        )
+        run_inner(stop_flag, config, Some(live_session_id), partial_publisher)
     };
     // The activity ends here, before archival/batch processing, including errors.
     match live_result {

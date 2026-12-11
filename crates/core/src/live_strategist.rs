@@ -707,15 +707,20 @@ pub fn redact_url_for_display(raw: &str) -> String {
     if host.is_empty() || host.chars().any(char::is_whitespace) {
         return "<invalid-url>".to_string();
     }
+    let host_port = authority
+        .as_str()
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority.as_str());
     match authority.port_u16() {
-        Some(port) => format!("{}://{host}:{port}", scheme.to_ascii_lowercase()),
+        Some(port) => {
+            // Reject malformed bracketed authorities like `[::1]extra:11434`.
+            if host_port != format!("{host}:{port}") {
+                return "<invalid-url>".to_string();
+            }
+            format!("{}://{host}:{port}", scheme.to_ascii_lowercase())
+        }
         None => {
-            // Reject empty trailing ':' or non-standard authority tails.
-            let host_port = authority
-                .as_str()
-                .rsplit_once('@')
-                .map(|(_, hp)| hp)
-                .unwrap_or(authority.as_str());
             if host_port != host {
                 return "<invalid-url>".to_string();
             }
@@ -747,8 +752,17 @@ pub fn is_local_ollama_url(raw: &str) -> bool {
         return false;
     }
     let raw_host = authority.host();
-    if authority.port_u16().is_none() && authority.as_str() != raw_host {
-        return false;
+    match authority.port_u16() {
+        Some(port) => {
+            if authority.as_str() != format!("{raw_host}:{port}") {
+                return false;
+            }
+        }
+        None => {
+            if authority.as_str() != raw_host {
+                return false;
+            }
+        }
     }
     let host = raw_host
         .strip_prefix('[')
@@ -1562,11 +1576,18 @@ pub fn live_transcript_owner() -> LiveTranscriptOwner {
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
         let sidecar_active = recording_active
-            && parsed
-                .as_ref()
-                .and_then(|v| v.get("state"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|state| matches!(state, "starting" | "healthy" | "degraded"));
+            && parsed.as_ref().is_some_and(|v| {
+                let state_ok = v
+                    .get("state")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|state| matches!(state, "healthy" | "degraded"));
+                let fresh = v
+                    .get("updated_at")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|ts| (Utc::now() - ts.with_timezone(&Utc)).num_seconds() <= 3);
+                state_ok && fresh
+            });
         let active = standalone_active || sidecar_active;
         let session_id = if active {
             parsed
@@ -2687,6 +2708,11 @@ mod tests {
             redact_url_for_display("http://127.0.0.1:/path"),
             "<invalid-url>"
         );
+        assert_eq!(
+            redact_url_for_display("http://[::1]extra:11434/api/tags"),
+            "<invalid-url>"
+        );
+        assert!(!is_local_ollama_url("http://[::1]extra:11434"));
         assert_eq!(
             redact_url_for_display("not-a-url?token=abc"),
             "<invalid-url>"

@@ -2197,7 +2197,7 @@ fn detect_silero_meeting_chunks(
 /// a Silero VAD model is installed, use Silero to find speech chunks so quiet
 /// speakers are not dropped by the 4x RMS energy gate while preserving
 /// Whisper's per-group KV-cache rotation.
-fn plan_meeting_decode_chunks(
+pub(crate) fn plan_meeting_decode_chunks(
     samples: &[f32],
     config: &Config,
 ) -> (crate::decode_groups::DecodePlan, &'static str) {

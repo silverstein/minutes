@@ -314,7 +314,7 @@ impl SpanTranscriber {
                     .into(),
             ));
         }
-        let plan = DecodePlan::for_source(samples, transcribe::meeting_group_target(&config));
+        let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(samples, &config);
         let clock_offset = usize::try_from(start_sample).map_err(|_| {
             TranscribeError::UnsupportedFormat("span starts past the audio budget".into())
         })?;
@@ -335,7 +335,7 @@ impl SpanTranscriber {
             source,
             start_sample,
             end_sample: start_sample + samples.len() as u64,
-            settings: settings_fingerprint(&config, &hints),
+            settings: settings_fingerprint_with_vad(&config, &hints, vad_source),
             pcm_sha256: pcm_digest(samples),
             lines: result.lines,
             segments: result.segments,
@@ -395,11 +395,15 @@ pub(crate) fn transcribe_meeting_with_spans(
         config,
         crate::pipeline::private_audio_processing_available(),
     ) || transcribe::sherpa_uses_native_vad(config);
-    let pass = SourcePass::new(
+    let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(&samples, config);
+    let pass = SourcePass::with_plan(
         &samples,
         source,
-        settings_fingerprint(config, hints),
+        settings_fingerprint_with_vad(config, hints, vad_source),
         transcribe::meeting_group_target(config),
+        plan,
+        vad_source,
+        Some(config),
     );
     let accepted = if bypass {
         Vec::new()
@@ -460,34 +464,61 @@ struct SourcePass<'a> {
     /// The settings fingerprint of this pass, for spans it accepts and saves.
     settings: String,
     group_target: usize,
-    /// The whole-source plan, made once.
+    /// The whole-source plan, made once (Silero or energy, matching `transcribe_meeting_samples`).
     plan: DecodePlan,
+    vad_source: &'static str,
+    config: Option<&'a Config>,
 }
 
 impl<'a> SourcePass<'a> {
+    #[cfg(test)]
     fn new(
         samples: &'a [f32],
         source: CheckpointSource,
         settings: String,
         group_target: usize,
     ) -> Self {
-        Self {
-            plan: DecodePlan::for_source(samples, group_target),
+        Self::with_plan(
             samples,
             source,
             settings,
             group_target,
+            DecodePlan::for_source(samples, group_target),
+            "energy",
+            None,
+        )
+    }
+
+    fn with_plan(
+        samples: &'a [f32],
+        source: CheckpointSource,
+        settings: String,
+        group_target: usize,
+        plan: DecodePlan,
+        vad_source: &'static str,
+        config: Option<&'a Config>,
+    ) -> Self {
+        Self {
+            plan,
+            samples,
+            source,
+            settings,
+            group_target,
+            vad_source,
+            config,
         }
     }
 
     /// The spans of `spans` that this pass can reuse.
     fn accept<'s>(&self, spans: &[&'s CheckpointSpan]) -> Vec<&'s CheckpointSpan> {
-        accepted_spans(
+        accepted_spans_with_planner(
             self.samples,
             spans,
             &self.settings,
             &self.plan,
             self.group_target,
+            self.vad_source,
+            self.config,
         )
     }
 
@@ -652,6 +683,7 @@ fn assemble_source(
 
 /// Spans that fit `samples` exactly, in order and without overlap, and whose
 /// decode groups are the groups of `plan` for that audio.
+#[cfg(test)]
 fn accepted_spans<'a>(
     samples: &[f32],
     spans: &[&'a CheckpointSpan],
@@ -659,11 +691,34 @@ fn accepted_spans<'a>(
     plan: &DecodePlan,
     group_target: usize,
 ) -> Vec<&'a CheckpointSpan> {
+    accepted_spans_with_planner(samples, spans, settings, plan, group_target, "energy", None)
+}
+
+fn accepted_spans_with_planner<'a>(
+    samples: &[f32],
+    spans: &[&'a CheckpointSpan],
+    settings: &str,
+    plan: &DecodePlan,
+    group_target: usize,
+    vad_source: &str,
+    config: Option<&Config>,
+) -> Vec<&'a CheckpointSpan> {
     let mut sorted = spans.to_vec();
     sorted.sort_by_key(|s| (s.start_sample, s.end_sample));
     let mut accepted = Vec::new();
     let mut covered_until = 0u64;
     for span in sorted {
+        let span_matches = |span_slice: &[f32], start: usize| -> bool {
+            if vad_source == "silero" {
+                if let Some(cfg) = config {
+                    let (span_plan, span_vad) =
+                        transcribe::plan_meeting_decode_chunks(span_slice, cfg);
+                    return span_vad == "silero"
+                        && plan.matches_span_plan(start, start + span_slice.len(), &span_plan);
+                }
+            }
+            plan.matches_span(span_slice, start, group_target)
+        };
         let reason = if span.start_sample >= span.end_sample {
             Some("empty range")
         } else if span.start_sample < covered_until {
@@ -676,10 +731,9 @@ fn accepted_spans<'a>(
             != pcm_digest(&samples[span.start_sample as usize..span.end_sample as usize])
         {
             Some("audio differs")
-        } else if !plan.matches_span(
+        } else if !span_matches(
             &samples[span.start_sample as usize..span.end_sample as usize],
             span.start_sample as usize,
-            group_target,
         ) {
             Some("span edges are not decode-group boundaries")
         } else {
@@ -707,12 +761,19 @@ fn accepted_spans<'a>(
     accepted
 }
 
+#[cfg(test)]
 fn settings_fingerprint(config: &Config, hints: &DecodeHints) -> String {
-    fingerprint_with_strategy(
-        config,
-        hints,
-        &crate::decode_groups::strategy_id(transcribe::meeting_group_target(config)),
-    )
+    settings_fingerprint_with_vad(config, hints, "energy")
+}
+
+fn settings_fingerprint_with_vad(config: &Config, hints: &DecodeHints, vad_source: &str) -> String {
+    let base = crate::decode_groups::strategy_id(transcribe::meeting_group_target(config));
+    let strategy = if vad_source == "energy" {
+        base
+    } else {
+        format!("{base}:{vad_source}")
+    };
+    fingerprint_with_strategy(config, hints, &strategy)
 }
 
 /// `strategy` names how audio is cut into decoder calls and when a call is
@@ -954,6 +1015,11 @@ mod tests {
         let other_target = fingerprint_with_strategy(&config, &hints, &strategy_id(25 * RATE));
         assert_ne!(grouped, per_chunk);
         assert_ne!(grouped, other_target);
+        assert_ne!(
+            settings_fingerprint_with_vad(&config, &hints, "energy"),
+            settings_fingerprint_with_vad(&config, &hints, "silero"),
+            "energy and Silero meeting planners must never reuse each other's spans"
+        );
         // Spans saved before the strategy was part of the fingerprint.
         let mut hasher = Sha256::new();
         hasher.update(env!("CARGO_PKG_VERSION").as_bytes());

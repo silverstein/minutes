@@ -48,9 +48,11 @@ const MIN_CORE_OBS_FOR_SHARD_CONSOLIDATION: usize = 15;
 /// speaker and is never consolidated.
 const MIN_MAJOR_CLUSTER_OBS: usize = 3;
 const SHARD_MAX_SPEECH_SHARE: f64 = 0.03;
-/// Minimum cosine similarity for reassigning a shard observation to a
-/// window-compatible major cluster; below this it abstains to `UNKNOWN`.
+/// Minimum cosine similarity and runner-up margin for reassigning a shard
+/// observation to a window-compatible major cluster; ties or weak leads abstain
+/// to `UNKNOWN`.
 const SHARD_REASSIGN_MIN_SIM: f32 = 0.25;
+const SHARD_REASSIGN_MARGIN: f32 = 0.05;
 /// Strict similarity floor and runner-up margin for assigning a short clean
 /// turn (`0.6..1.5s`) to an already-formed frozen speaker cluster.
 const SHORT_ASSIGN_MIN_SIM: f32 = 0.30;
@@ -116,27 +118,40 @@ pub(super) fn refine_and_assign_short_turns(
                     for &obs_idx in shard_members {
                         core_evidence[obs_idx] = false;
                         let window = observations[obs_idx].window;
-                        let best = major
-                            .iter()
-                            .copied()
-                            .filter(|mc| {
-                                !cluster_windows
-                                    .get(mc)
-                                    .is_some_and(|wins| wins.contains(&window))
-                            })
-                            .map(|mc| {
-                                (
-                                    crate::voice::cosine_similarity(
-                                        &observations[obs_idx].embedding,
-                                        &clustered.embeddings[mc],
-                                    ),
-                                    mc,
-                                )
-                            })
-                            .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+                        let mut best: Option<(f32, usize)> = None;
+                        let mut second_sim = -1.0_f32;
+                        for &mc in &major {
+                            if cluster_windows
+                                .get(&mc)
+                                .is_some_and(|wins| wins.contains(&window))
+                            {
+                                continue;
+                            }
+                            let sim = crate::voice::cosine_similarity(
+                                &observations[obs_idx].embedding,
+                                &clustered.embeddings[mc],
+                            );
+                            match best {
+                                None => best = Some((sim, mc)),
+                                Some((b_sim, b_mc))
+                                    if sim.total_cmp(&b_sim).then(b_mc.cmp(&mc)).is_gt() =>
+                                {
+                                    second_sim = b_sim;
+                                    best = Some((sim, mc));
+                                }
+                                Some(_) => {
+                                    if sim > second_sim {
+                                        second_sim = sim;
+                                    }
+                                }
+                            }
+                        }
 
                         match best {
-                            Some((sim, mc)) if sim >= SHARD_REASSIGN_MIN_SIM => {
+                            Some((sim, mc))
+                                if sim >= SHARD_REASSIGN_MIN_SIM
+                                    && (sim - second_sim) >= SHARD_REASSIGN_MARGIN =>
+                            {
                                 core_roots[obs_idx] = Some(mc);
                                 cluster_windows.entry(mc).or_default().insert(window);
                             }
@@ -682,5 +697,29 @@ mod tests {
         assert_eq!(refined.short_roots[3], None);
         // Frozen core centroids must never be mutated by short-turn assignment.
         assert_eq!(refined.embeddings[spk_a], centroid_a_before);
+    }
+
+    #[test]
+    fn outlier_shard_abstains_on_ambiguous_tie_between_major_clusters() {
+        // Two major speakers A=[1,0,0] and B=[0,1,0] with enough speech that a
+        // 1-observation cluster is < 3% of total clean speech (an outlier shard).
+        let mut obs = Vec::new();
+        for w in 0..20 {
+            obs.push(observation(&[1.0, 0.0, 0.0], w));
+        }
+        for w in 20..40 {
+            obs.push(observation(&[0.0, 1.0, 0.0], w));
+        }
+        // Shard observation equidistant between A and B (sim=0.30 to both,
+        // third orthogonal component so it forms its own outlier shard).
+        let tied_shard_idx = obs.len();
+        obs.push(observation(&[0.30, 0.30, 0.9055], 50));
+
+        let clustered = cluster_embeddings(&obs, 0.45, 64, || false).unwrap();
+        let refined = refine_and_assign_short_turns(&obs, &[], clustered);
+        assert_eq!(
+            refined.core_roots[tied_shard_idx], None,
+            "tied outlier shard must abstain to UNKNOWN instead of breaking ties by cluster ID"
+        );
     }
 }

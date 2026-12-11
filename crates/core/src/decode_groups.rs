@@ -257,13 +257,19 @@ impl DecodePlan {
     /// the lines that the whole-source pass gives for that audio. A group
     /// that crosses either edge of the span fails the check.
     pub fn matches_span(&self, span_samples: &[f32], start: usize, group_target: usize) -> bool {
-        let end = start + span_samples.len();
+        let span = Self::for_source(span_samples, group_target);
+        self.matches_span_plan(start, start + span_samples.len(), &span)
+    }
+
+    /// True when the groups of `self` intersecting `[start, end)` match `span`
+    /// shifted by `start`. Used so both energy and Silero meeting planners validate
+    /// checkpoint span edges with the same planner that produced them.
+    pub fn matches_span_plan(&self, start: usize, end: usize, span: &DecodePlan) -> bool {
         let inside: Vec<&DecodeGroup> = self
             .groups
             .iter()
             .filter(|group| group.end() > start && group.start() < end)
             .collect();
-        let span = Self::for_source(span_samples, group_target);
         span.groups.len() == inside.len()
             && span
                 .groups
@@ -676,16 +682,16 @@ fn decode_chunks(
                     .unwrap_or(0),
             };
             let start_secs = at / RATE as f64;
-            let end_secs =
-                joined_secs_to_planned_secs(&runs, segment.end.max(segment.start)).max(start_secs);
+            let end_secs = joined_end_secs_to_planned_secs(&runs, segment.end.max(segment.start))
+                .max(start_secs);
             let words = segment
                 .words
                 .into_iter()
                 .map(|word| {
-                    let w_start =
-                        joined_secs_to_planned_secs(&runs, word.start).clamp(start_secs, end_secs);
+                    let w_start = joined_start_secs_to_planned_secs(&runs, word.start)
+                        .clamp(start_secs, end_secs);
                     let w_end =
-                        joined_secs_to_planned_secs(&runs, word.end).clamp(w_start, end_secs);
+                        joined_end_secs_to_planned_secs(&runs, word.end).clamp(w_start, end_secs);
                     WordTiming {
                         start: w_start,
                         end: w_end,
@@ -769,14 +775,29 @@ fn place_segment(speech: &[Stretch], runs: &[Run], segment: &TimedText) -> (f64,
     }
 }
 
-/// Map a timestamp in seconds on the joined decoder audio back to planned-audio
-/// seconds, respecting pauses omitted between runs.
-fn joined_secs_to_planned_secs(runs: &[Run], joined_secs: f64) -> f64 {
+/// Map an inclusive start timestamp in seconds on the joined decoder audio back
+/// to planned-audio seconds (right-biased at splice boundaries).
+fn joined_start_secs_to_planned_secs(runs: &[Run], joined_secs: f64) -> f64 {
     let sample = (joined_secs * RATE as f64).max(0.0);
     let run = runs
         .iter()
         .rev()
         .find(|run| run.joined as f64 <= sample)
+        .unwrap_or(&runs[0]);
+    let offset_in_run = (sample - run.joined as f64).clamp(0.0, run.len as f64);
+    (run.source as f64 + offset_in_run) / RATE as f64
+}
+
+/// Map an exclusive end timestamp in seconds on the joined decoder audio back to
+/// planned-audio seconds (left-biased at splice boundaries so a word or segment
+/// ending right at a splice stays at the end of the preceding run instead of
+/// jumping across omitted silence to the start of the next run).
+fn joined_end_secs_to_planned_secs(runs: &[Run], joined_secs: f64) -> f64 {
+    let sample = (joined_secs * RATE as f64).max(0.0);
+    let run = runs
+        .iter()
+        .rev()
+        .find(|run| (run.joined as f64) < sample)
         .unwrap_or(&runs[0]);
     let offset_in_run = (sample - run.joined as f64).clamp(0.0, run.len as f64);
     (run.source as f64 + offset_in_run) / RATE as f64
@@ -1740,5 +1761,34 @@ mod tests {
             labeled,
             "[SPEAKER_1 1:42] First chunk\n[SPEAKER_1 2:50] Alice asks\n[SPEAKER_2 2:52] Bob answers\n"
         );
+    }
+
+    #[test]
+    fn word_and_segment_end_at_joined_splice_stays_in_preceding_run() {
+        // Two runs separated by 65s of omitted silence:
+        // Run 0: source 0..5s -> joined 0..5s
+        // Run 1: source 70..75s -> joined 5..10s
+        let runs = vec![
+            Run {
+                source: 0,
+                joined: 0,
+                len: 5 * S,
+            },
+            Run {
+                source: 70 * S,
+                joined: 5 * S,
+                len: 5 * S,
+            },
+        ];
+
+        // A word ending right at joined 5.0s belongs to the end of Run 0 (5.0s),
+        // NOT the start of Run 1 (70.0s).
+        assert_eq!(joined_end_secs_to_planned_secs(&runs, 5.0), 5.0);
+        // A word starting right at joined 5.0s belongs to the start of Run 1 (70.0s).
+        assert_eq!(joined_start_secs_to_planned_secs(&runs, 5.0), 70.0);
+        // Interior times map identically.
+        assert_eq!(joined_start_secs_to_planned_secs(&runs, 2.5), 2.5);
+        assert_eq!(joined_end_secs_to_planned_secs(&runs, 2.5), 2.5);
+        assert_eq!(joined_end_secs_to_planned_secs(&runs, 0.0), 0.0);
     }
 }

@@ -1247,8 +1247,18 @@ pub const LIVE_SPEAKER_MIN_MARGIN: f32 = 0.08;
 /// unanimous speaker agreement so a two-speaker utterance without a silence
 /// boundary stays anonymous instead of misattributing the second speaker's words.
 pub const LIVE_SPEAKER_MULTI_WINDOW_THRESHOLD: usize = 96_000;
-/// Maximum samples (5.0 s) per homogeneity sub-window on long utterances.
+/// Maximum samples (5.0 s) per overlapping homogeneity sub-window on long utterances.
 const LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES: usize = 80_000;
+/// Half-window stride (2.5 s) so overlapping 5 s windows cover every sample
+/// continuously with zero unchecked speaker intervals.
+const LIVE_SPEAKER_SUBWINDOW_STRIDE: usize = 40_000;
+/// Maximum overlapping windows evaluated per live utterance (4 × 5 s @ 2.5 s
+/// stride covers up to 12.5 s completely). Utterances longer than full-coverage
+/// budget stay anonymous rather than leaving unchecked interior speaker intervals.
+const LIVE_SPEAKER_MAX_WINDOWS: usize = 4;
+/// Maximum utterance length (12.5 s) eligible for full-coverage live speaker ID.
+pub const LIVE_SPEAKER_FULL_COVERAGE_MAX_SAMPLES: usize = LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES
+    + (LIVE_SPEAKER_MAX_WINDOWS - 1) * LIVE_SPEAKER_SUBWINDOW_STRIDE;
 
 fn normalize_live_slice(slice: &[f32]) -> Option<Vec<i16>> {
     if slice.len() < LIVE_SPEAKER_MIN_SAMPLES {
@@ -1292,13 +1302,14 @@ pub fn prepare_live_utterance_window(samples: &[f32]) -> Option<Vec<i16>> {
     normalize_live_slice(slice)
 }
 
-/// Prepare one or more homogeneity-checked windows covering a live utterance.
+/// Prepare one or more full-coverage, homogeneity-checked windows covering a
+/// live utterance with zero unchecked interior intervals.
 ///
 /// - `1.5s..=6.0s`: returns one window covering the whole utterance.
-/// - `>6.0s`: returns non-overlapping start and end windows (plus center when
-///   `>15.0s`). Returns `None` if ANY checked window is non-finite or silent,
-///   ensuring partially covered or mixed-speaker turns abstain rather than
-///   attaching one speaker's name to another speaker's words.
+/// - `>6.0s..=12.5s`: tiles the entire utterance with overlapping 5.0 s windows
+///   (2.5 s stride, final window anchored to the end) so every sample is covered.
+/// - `>12.5s`: returns `None` (abstains) rather than exceeding the live latency
+///   budget or leaving unchecked speaker intervals.
 pub fn prepare_live_utterance_windows(samples: &[f32]) -> Option<Vec<Vec<i16>>> {
     if samples.len() < LIVE_SPEAKER_MIN_SAMPLES {
         return None;
@@ -1306,24 +1317,67 @@ pub fn prepare_live_utterance_windows(samples: &[f32]) -> Option<Vec<Vec<i16>>> 
     if samples.len() <= LIVE_SPEAKER_MULTI_WINDOW_THRESHOLD {
         return Some(vec![normalize_live_slice(samples)?]);
     }
-
-    let half = samples.len() / 2;
-    let win_len = half.min(LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES);
-    let mut windows = Vec::with_capacity(3);
-    windows.push(normalize_live_slice(&samples[..win_len])?);
-    if samples.len() > LIVE_SPEAKER_MAX_SAMPLES + LIVE_SPEAKER_MIN_SAMPLES {
-        let mid_len = LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES.min(samples.len() / 3);
-        let mid_start = (samples.len() - mid_len) / 2;
-        windows.push(normalize_live_slice(
-            &samples[mid_start..mid_start + mid_len],
-        )?);
+    if samples.len() > LIVE_SPEAKER_FULL_COVERAGE_MAX_SAMPLES {
+        return None;
     }
-    windows.push(normalize_live_slice(&samples[samples.len() - win_len..])?);
+
+    let win_len = LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES.min(samples.len());
+    let mut starts: Vec<usize> = Vec::with_capacity(LIVE_SPEAKER_MAX_WINDOWS);
+    let mut pos = 0usize;
+    while pos + win_len < samples.len() {
+        starts.push(pos);
+        pos += LIVE_SPEAKER_SUBWINDOW_STRIDE;
+    }
+    let last_start = samples.len().saturating_sub(win_len);
+    if starts.last().copied() != Some(last_start) {
+        starts.push(last_start);
+    }
+    if starts.len() > LIVE_SPEAKER_MAX_WINDOWS {
+        return None;
+    }
+
+    let mut windows = Vec::with_capacity(starts.len());
+    for start in starts {
+        windows.push(normalize_live_slice(&samples[start..start + win_len])?);
+    }
     Some(windows)
 }
 
-/// Require unanimous agreement across every checked window embedding before
-/// labeling a live utterance. Returns `None` if empty or any window disagrees.
+/// Conservative live speaker matching policy ("a wrong rewrite is worse than none"),
+/// returning `(person_slug, winner_name)` so multi-window checks compare stable
+/// profile IDs rather than display labels alone.
+pub fn match_live_utterance_embedding_with_slug(
+    embedding: &[f32],
+    model_id: &str,
+    profiles: &[ActiveProfile],
+    threshold: f32,
+) -> Option<(String, String)> {
+    if embedding.is_empty() || embedding.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let evidence = match_active_profiles(embedding, model_id, profiles, threshold);
+    if !evidence.accepted {
+        return None;
+    }
+    if evidence
+        .runner_up_similarity
+        .is_some_and(|runner_up| runner_up >= evidence.threshold)
+    {
+        return None;
+    }
+    if evidence
+        .margin
+        .is_some_and(|margin| margin < LIVE_SPEAKER_MIN_MARGIN)
+    {
+        return None;
+    }
+    let slug = evidence.winner_slug.filter(|s| !s.trim().is_empty())?;
+    let name = evidence.winner_name.filter(|s| !s.trim().is_empty())?;
+    Some((slug, name))
+}
+
+/// Require unanimous agreement on the exact same stable `person_slug` across
+/// every checked window embedding before labeling a live utterance.
 pub fn match_live_utterance_embeddings_unanimous(
     embeddings: &[Vec<f32>],
     model_id: &str,
@@ -1333,16 +1387,17 @@ pub fn match_live_utterance_embeddings_unanimous(
     if embeddings.is_empty() {
         return None;
     }
-    let mut agreed: Option<String> = None;
+    let mut agreed: Option<(String, String)> = None;
     for emb in embeddings {
-        let winner = match_live_utterance_embedding(emb, model_id, profiles, threshold)?;
+        let (slug, name) =
+            match_live_utterance_embedding_with_slug(emb, model_id, profiles, threshold)?;
         match &agreed {
-            None => agreed = Some(winner),
-            Some(prev) if prev == &winner => {}
+            None => agreed = Some((slug, name)),
+            Some((prev_slug, _)) if prev_slug == &slug => {}
             Some(_) => return None,
         }
     }
-    agreed
+    agreed.map(|(_, name)| name)
 }
 
 /// Conservative live speaker matching policy ("a wrong rewrite is worse than none").
@@ -1392,19 +1447,23 @@ pub fn count_active_profiles(conn: &Connection, model_id: &str) -> Result<usize,
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
-/// Fast active voice profile count for desktop polling (SQL `COUNT(*)` only;
-/// does not load embedding blobs).
+/// Fast, read-only active voice profile count for desktop polling: opens SQLite
+/// read-only (never acquires a write lock or runs legacy embedding migration)
+/// and executes SQL `COUNT(*)` only.
 pub fn count_active_profiles_for_config(config: &Config) -> usize {
     if !config.voice.enabled {
         return 0;
     }
+    let path = db_path();
+    if !path.exists() {
+        return 0;
+    }
     let model_id = model_version(config);
-    open_db()
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(&path, flags)
         .ok()
-        .and_then(|conn| {
-            let _ = migrate_legacy_profiles(&conn);
-            count_active_profiles(&conn, model_id).ok()
-        })
+        .and_then(|conn| count_active_profiles(&conn, model_id).ok())
         .unwrap_or(0)
 }
 
@@ -1466,12 +1525,19 @@ impl LiveSpeakerIdentifier {
         }
         let model_id = model_version(config);
         let db_path = db_path();
+        // Read active profiles and their fingerprint inside a single SQLite
+        // transaction snapshot so a concurrent revocation cannot pair stale
+        // embeddings with a post-revocation fingerprint.
         let (profiles, profiles_fingerprint) = open_db_at(&db_path)
             .ok()
-            .and_then(|conn| {
+            .and_then(|mut conn| {
                 let _ = migrate_legacy_profiles(&conn);
-                let profiles = list_active_profiles(&conn, model_id).ok()?;
-                let fp = active_profiles_fingerprint(&conn, model_id).ok()?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .ok()?;
+                let profiles = list_active_profiles(&tx, model_id).ok()?;
+                let fp = active_profiles_fingerprint(&tx, model_id).ok()?;
+                let _ = tx.commit();
                 Some((profiles, fp))
             })
             .unwrap_or_default();
@@ -1516,14 +1582,26 @@ impl LiveSpeakerIdentifier {
             self.profiles_fingerprint.clear();
             return;
         }
-        let Ok(conn) = open_db_at(&self.db_path) else {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let Ok(mut conn) = Connection::open_with_flags(&self.db_path, flags) else {
+            // Fail closed: never emit cached speaker names when DB state cannot be verified.
+            self.profiles.clear();
+            self.profiles_fingerprint.clear();
             return;
         };
-        let Ok(fp) = active_profiles_fingerprint(&conn, self.model_id) else {
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Deferred) else {
+            self.profiles.clear();
+            self.profiles_fingerprint.clear();
+            return;
+        };
+        let Ok(fp) = active_profiles_fingerprint(&tx, self.model_id) else {
+            self.profiles.clear();
+            self.profiles_fingerprint.clear();
             return;
         };
         if fp != self.profiles_fingerprint {
-            match list_active_profiles(&conn, self.model_id) {
+            match list_active_profiles(&tx, self.model_id) {
                 Ok(updated) => {
                     tracing::info!(
                         profiles = updated.len(),
@@ -1561,6 +1639,12 @@ impl LiveSpeakerIdentifier {
                     return None;
                 }
             }
+        }
+        // Re-verify active profiles after inference so a revocation completed
+        // during embedding extraction never emits a revoked speaker's name.
+        self.refresh_profiles_if_changed();
+        if self.profiles.is_empty() {
+            return None;
         }
         match_live_utterance_embeddings_unanimous(
             &embeddings,
@@ -3308,12 +3392,31 @@ mod tests {
         let short_wins = prepare_live_utterance_windows(&short_audio).unwrap();
         assert_eq!(short_wins.len(), 1);
 
-        // Long audible utterance (12s) -> 2 non-overlapping start/end windows.
+        // Long audible utterance (12s) -> overlapping 5s windows covering every second (0..5, 2.5..7.5, 5..10, 7..12).
         let long_audio: Vec<f32> = (0..192_000)
             .map(|i| (i as f32 * 0.02).sin() * 0.1)
             .collect();
         let long_wins = prepare_live_utterance_windows(&long_audio).unwrap();
-        assert_eq!(long_wins.len(), 3); // >11.5s checks start, center, end
+        assert_eq!(long_wins.len(), 4);
+
+        // Utterance longer than full-coverage budget (>12.5s) abstains cleanly rather than leaving unchecked gaps.
+        let too_long: Vec<f32> = (0..240_000)
+            .map(|i| (i as f32 * 0.02).sin() * 0.1)
+            .collect();
+        assert!(prepare_live_utterance_windows(&too_long).is_none());
+
+        // Unanimous agreement compares stable person_slug (two distinct profiles sharing a display name still disagree!).
+        let same_name_profiles = vec![
+            make_active_profile("alex-1", "Alex", "wespeaker-resnet34-lm", &[1.0, 0.0, 0.0]),
+            make_active_profile("alex-2", "Alex", "wespeaker-resnet34-lm", &[0.0, 1.0, 0.0]),
+        ];
+        assert!(match_live_utterance_embeddings_unanimous(
+            &[vec![0.98, 0.05, 0.0], vec![0.05, 0.98, 0.0]],
+            "wespeaker-resnet34-lm",
+            &same_name_profiles,
+            0.72
+        )
+        .is_none());
 
         // Unanimous agreement labels the speaker; disagreement across windows abstains!
         let profiles = vec![

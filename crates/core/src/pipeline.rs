@@ -9552,9 +9552,33 @@ fn add_single_person_entity(
     }
 
     let label = format_person_entity_label(canonical, had_email_domain);
-    let slug = slugify(&label);
+    let mut slug = slugify(&label);
     if slug.is_empty() {
         return;
+    }
+
+    // If this reference carries an email address and `slug` already holds a
+    // distinct, disjoint email address (e.g. `alex@one.example` vs
+    // `alex@two.example`), disambiguate the slug by domain instead of merging
+    // two separate people before first-name folding even runs.
+    let incoming_email = had_email_domain.then(|| trimmed.to_lowercase());
+    if let Some(ref email) = incoming_email {
+        if let Some((_, existing_aliases)) = entities.get(&slug) {
+            let existing_emails: BTreeSet<&str> = existing_aliases
+                .iter()
+                .filter(|a| a.contains('@'))
+                .map(String::as_str)
+                .collect();
+            if !existing_emails.is_empty() && !existing_emails.contains(email.as_str()) {
+                if let Some((_, domain)) = email.split_once('@') {
+                    let domain_head = domain.split('.').next().unwrap_or(domain);
+                    let disambiguated = slugify(&format!("{slug}-{domain_head}"));
+                    if !disambiguated.is_empty() {
+                        slug = disambiguated;
+                    }
+                }
+            }
+        }
     }
 
     let entry = entities
@@ -15694,5 +15718,27 @@ mod prepare_transcription_input_tests {
         fold_unambiguous_first_names(&mut single_email, None);
         assert!(!single_email.contains_key("alex"));
         assert!(single_email["alex-wu"].1.contains("alex@example.org"));
+
+        // End-to-end through `build_entity_links`: same-local-part addresses on
+        // distinct domains (`alex@one.example` vs `alex@two.example`) stay separate!
+        let links = build_entity_links(
+            "Sync",
+            None,
+            &[
+                "alex@one.example".to_string(),
+                "alex@two.example".to_string(),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(
+            links.people.len(),
+            2,
+            "same-local-part emails on distinct domains must remain two people: {:?}",
+            links.people
+        );
     }
 }

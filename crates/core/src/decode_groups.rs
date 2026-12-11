@@ -218,7 +218,10 @@ impl DecodePlan {
             if next_is_open && group.audio_samples_with(next.chunks[0]) <= target {
                 break;
             }
-            cuts.push(chunker_reset_after(group.chunks[group.chunks.len() - 1]));
+            // Keep every cut strictly <= next.start() so external VAD planners
+            // (e.g. Silero with pauses < 800ms) never land a cut inside the next group.
+            let raw_cut = chunker_reset_after(group.chunks[group.chunks.len() - 1]);
+            cuts.push(raw_cut.min(next.start()));
         }
         Self {
             chunk_count: chunks.len(),
@@ -776,31 +779,33 @@ fn place_segment(speech: &[Stretch], runs: &[Run], segment: &TimedText) -> (f64,
 }
 
 /// Map an inclusive start timestamp in seconds on the joined decoder audio back
-/// to planned-audio seconds (right-biased at splice boundaries).
+/// to planned-audio seconds (right-biased at splice boundaries, using rounded
+/// integer sample ticks so fractional centiseconds like `4.03 * 16000` never
+/// drift across a splice boundary).
 fn joined_start_secs_to_planned_secs(runs: &[Run], joined_secs: f64) -> f64 {
-    let sample = (joined_secs * RATE as f64).max(0.0);
+    let sample = (joined_secs * RATE as f64).round().max(0.0) as usize;
     let run = runs
         .iter()
         .rev()
-        .find(|run| run.joined as f64 <= sample)
+        .find(|run| run.joined <= sample)
         .unwrap_or(&runs[0]);
-    let offset_in_run = (sample - run.joined as f64).clamp(0.0, run.len as f64);
-    (run.source as f64 + offset_in_run) / RATE as f64
+    let offset_in_run = sample.saturating_sub(run.joined).min(run.len);
+    (run.source + offset_in_run) as f64 / RATE as f64
 }
 
 /// Map an exclusive end timestamp in seconds on the joined decoder audio back to
-/// planned-audio seconds (left-biased at splice boundaries so a word or segment
-/// ending right at a splice stays at the end of the preceding run instead of
-/// jumping across omitted silence to the start of the next run).
+/// planned-audio seconds (left-biased at splice boundaries using rounded integer
+/// sample ticks so a word or segment ending right at a splice stays at the end
+/// of the preceding run instead of jumping across omitted silence).
 fn joined_end_secs_to_planned_secs(runs: &[Run], joined_secs: f64) -> f64 {
-    let sample = (joined_secs * RATE as f64).max(0.0);
+    let sample = (joined_secs * RATE as f64).round().max(0.0) as usize;
     let run = runs
         .iter()
         .rev()
-        .find(|run| (run.joined as f64) < sample)
+        .find(|run| run.joined < sample)
         .unwrap_or(&runs[0]);
-    let offset_in_run = (sample - run.joined as f64).clamp(0.0, run.len as f64);
-    (run.source as f64 + offset_in_run) / RATE as f64
+    let offset_in_run = sample.saturating_sub(run.joined).min(run.len);
+    (run.source + offset_in_run) as f64 / RATE as f64
 }
 
 /// Where the source sample `source` is in the decoder audio. `source` must be
@@ -1790,5 +1795,22 @@ mod tests {
         assert_eq!(joined_start_secs_to_planned_secs(&runs, 2.5), 2.5);
         assert_eq!(joined_end_secs_to_planned_secs(&runs, 2.5), 2.5);
         assert_eq!(joined_end_secs_to_planned_secs(&runs, 0.0), 0.0);
+
+        // Fractional centisecond boundary where `4.03 * 16000.0 = 64480.00000000001`:
+        // integer sample rounding must keep end at 4.03s instead of jumping to 70.0s!
+        let frac_runs = vec![
+            Run {
+                source: 0,
+                joined: 0,
+                len: 64_480,
+            },
+            Run {
+                source: 70 * S,
+                joined: 64_480,
+                len: 5 * S,
+            },
+        ];
+        assert!((joined_end_secs_to_planned_secs(&frac_runs, 4.03) - 4.03).abs() < 1e-6);
+        assert_eq!(joined_start_secs_to_planned_secs(&frac_runs, 4.03), 70.0);
     }
 }

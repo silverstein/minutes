@@ -1625,8 +1625,8 @@ pub(crate) fn transcribe_meeting_samples(
     config: &Config,
     hints: &DecodeHints,
 ) -> Result<TranscribeResult, TranscribeError> {
-    let audio_duration_secs = samples.len() as f64 / 16000.0;
     if sherpa_uses_native_vad(config) {
+        let audio_duration_secs = samples.len() as f64 / 16000.0;
         tracing::info!(
             engine = %config.transcription.engine,
             audio_secs = format!("{:.1}", audio_duration_secs),
@@ -1636,6 +1636,23 @@ pub(crate) fn transcribe_meeting_samples(
     }
 
     let (plan, vad_source) = plan_meeting_decode_chunks(samples, config);
+    transcribe_meeting_samples_with_plan(audio_path, samples, config, hints, plan, vad_source)
+}
+
+/// Same as [`transcribe_meeting_samples`], reusing a pre-computed decode plan
+/// (avoids running Silero VAD twice when called as fallback from checkpointing).
+pub(crate) fn transcribe_meeting_samples_with_plan(
+    audio_path: &Path,
+    samples: &[f32],
+    config: &Config,
+    hints: &DecodeHints,
+    plan: crate::decode_groups::DecodePlan,
+    vad_source: &'static str,
+) -> Result<TranscribeResult, TranscribeError> {
+    let audio_duration_secs = samples.len() as f64 / 16000.0;
+    if sherpa_uses_native_vad(config) {
+        return transcribe_dispatch(audio_path, config, hints);
+    }
 
     if plan.chunk_count() < MIN_MEETING_CHUNKS {
         return transcribe_dispatch(audio_path, config, hints);

@@ -395,7 +395,17 @@ pub(crate) fn transcribe_meeting_with_spans(
         config,
         crate::pipeline::private_audio_processing_available(),
     ) || transcribe::sherpa_uses_native_vad(config);
+    if bypass {
+        return transcribe::transcribe_meeting_samples(audio_path, &samples, config, hints);
+    }
+
     let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(&samples, config);
+    // Match `transcribe_meeting_samples`: recordings with fewer than
+    // MIN_MEETING_CHUNKS always take whole-file dispatch before accepting spans.
+    if plan.chunk_count() < transcribe::MIN_MEETING_CHUNKS {
+        return transcribe::transcribe_dispatch(audio_path, config, hints);
+    }
+
     let pass = SourcePass::with_plan(
         &samples,
         source,
@@ -405,11 +415,7 @@ pub(crate) fn transcribe_meeting_with_spans(
         vad_source,
         Some(config),
     );
-    let accepted = if bypass {
-        Vec::new()
-    } else {
-        pass.accept(spans)
-    };
+    let accepted = pass.accept(spans);
     let covered_secs = accepted
         .iter()
         .map(|s| (s.end_sample - s.start_sample) as f64 / SAMPLE_RATE as f64)
@@ -436,12 +442,10 @@ pub(crate) fn transcribe_meeting_with_spans(
             }),
         );
     }
-    // Spans are cut from decode groups. Where the meeting path does not
-    // decode groups, there is nothing to save.
-    let chunked = !bypass && pass.plan.chunk_count() >= transcribe::MIN_MEETING_CHUNKS;
-    let progress = progress.filter(|_| chunked);
     if accepted.is_empty() && progress.is_none() {
-        return transcribe::transcribe_meeting_samples(audio_path, &samples, config, hints);
+        return transcribe::transcribe_meeting_samples_with_plan(
+            audio_path, &samples, config, hints, pass.plan, vad_source,
+        );
     }
 
     let mut decoder = transcribe::MeetingGroupDecoder::default();

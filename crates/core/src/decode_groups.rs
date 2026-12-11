@@ -65,7 +65,7 @@ pub const GROUP_PAUSE_SAMPLES: usize = RATE;
 /// Change when grouping, the line timing or a retry changes in a way that the
 /// values in [`strategy_id`] do not show. Checkpoint spans made with another
 /// strategy are then rejected and decoded again.
-const GROUPED_STRATEGY_VERSION: u32 = 3;
+const GROUPED_STRATEGY_VERSION: u32 = 4;
 
 /// The pause that a group keeps between two chunks that are `gap` samples
 /// apart.
@@ -626,14 +626,35 @@ impl DecodedCall {
         }
     }
 
+    /// True when an emitted line either starts in `stretch` or overlaps a
+    /// meaningful portion of it on the planned clock. Checking coverage (not
+    /// only `line.stretch == Some(index)`) avoids falsely retrying a chunk
+    /// whose speech was already transcribed as part of a multi-stretch or
+    /// cross-chunk segment.
+    fn stretch_is_covered(&self, index: usize, stretch: &Stretch) -> bool {
+        let stretch_start = stretch.start as f64;
+        let stretch_end = stretch.end as f64;
+        let stretch_len = (stretch_end - stretch_start).max(0.0);
+        let min_overlap = (SPEECH_START_MIN_SAMPLES as f64).min(stretch_len * 0.5);
+        self.lines.iter().any(|line| {
+            if line.stretch == Some(index) {
+                return true;
+            }
+            let line_start = line.at;
+            let line_end = line.end_secs * RATE as f64;
+            let overlap = line_end.min(stretch_end) - line_start.max(stretch_start);
+            overlap > 0.0 && overlap >= min_overlap
+        })
+    }
+
     /// The chunks, by index in the call, that have a stretch of speech with
-    /// no line that starts in it.
+    /// no line covering it.
     fn chunks_with_lost_speech(&self) -> Vec<usize> {
         let mut lost: Vec<usize> = self
             .stretches
             .iter()
             .enumerate()
-            .filter(|&(index, _)| !self.lines.iter().any(|line| line.stretch == Some(index)))
+            .filter(|&(index, stretch)| !self.stretch_is_covered(index, stretch))
             .map(|(_, stretch)| stretch.chunk)
             .collect();
         lost.dedup();
@@ -1840,5 +1861,91 @@ mod tests {
         let (at, stretch) = place_segment(&[], &fallback_runs, &seg);
         assert!(stretch.is_none());
         assert_eq!(at, (70 * S) as f64);
+    }
+
+    #[test]
+    fn a_segment_spanning_multiple_stretches_or_chunks_is_not_retried_and_duplicated() {
+        // Two chunks in one group separated by a 3 s pause (cut to 1 s in the
+        // joined decoder audio), where Whisper emits one continuous sentence
+        // spanning both chunks. Neither chunk is lost, so `decode_groups` must
+        // keep the group decode instead of retrying chunk 1 alone and
+        // duplicating its text.
+        let samples = burst_audio(14.0, &[(1.0, 3.0, 1), (7.0, 3.0, 2)]);
+        let plan = DecodePlan::for_source(&samples, 30 * S);
+        assert_eq!(plan.groups().len(), 1);
+        assert_eq!(plan.groups()[0].chunks.len(), 2);
+
+        let mut calls = 0;
+        let mut decoder = |audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+            calls += 1;
+            let dur = audio.len() as f64 / S as f64;
+            Ok(Some(DecodedAudio {
+                segments: vec![TimedText {
+                    start: 0.0,
+                    end: dur,
+                    text: "Single sentence across both chunks.".into(),
+                    words: Vec::new(),
+                }],
+                stats: FilterStats::default(),
+            }))
+        };
+        let out = decode_groups(&mut decoder, &samples, plan.groups(), 0).unwrap();
+        assert_eq!(
+            calls, 1,
+            "covered second chunk must not trigger a lone-chunk retry"
+        );
+        assert_eq!(
+            out.lines,
+            vec!["[0:01] Single sentence across both chunks."]
+        );
+    }
+
+    #[test]
+    fn a_tiny_boundary_bleed_into_next_chunk_still_retries_lost_chunk() {
+        // Two chunks in one group where Whisper's segment for chunk 0 ends only
+        // 50 ms past the start of chunk 1 (< SPEECH_START_MIN_SAMPLES). Chunk 1
+        // is still genuinely uncovered and must be retried alone.
+        let samples = burst_audio(14.0, &[(1.0, 3.0, 1), (7.0, 3.0, 2)]);
+        let plan = DecodePlan::for_source(&samples, 30 * S);
+        assert_eq!(plan.groups().len(), 1);
+        assert_eq!(plan.groups()[0].chunks.len(), 2);
+        let runs = group_runs(&plan.groups()[0].chunks);
+        let chunk1_joined_start =
+            joined_position(&runs, plan.groups()[0].chunks[1].0) as f64 / S as f64;
+
+        let mut calls = 0;
+        let mut decoder = |audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+            calls += 1;
+            if audio.len() > 5 * S {
+                Ok(Some(DecodedAudio {
+                    segments: vec![TimedText {
+                        start: 0.0,
+                        end: chunk1_joined_start + 0.05,
+                        text: "First chunk only.".into(),
+                        words: Vec::new(),
+                    }],
+                    stats: FilterStats::default(),
+                }))
+            } else {
+                Ok(Some(DecodedAudio {
+                    segments: vec![TimedText {
+                        start: 0.0,
+                        end: 2.8,
+                        text: "Recovered second chunk.".into(),
+                        words: Vec::new(),
+                    }],
+                    stats: FilterStats::default(),
+                }))
+            }
+        };
+        let out = decode_groups(&mut decoder, &samples, plan.groups(), 0).unwrap();
+        assert_eq!(
+            calls, 2,
+            "tiny 50ms bleed must not suppress lost-speech retry"
+        );
+        assert_eq!(
+            out.lines,
+            vec!["[0:01] First chunk only.", "[0:07] Recovered second chunk."]
+        );
     }
 }

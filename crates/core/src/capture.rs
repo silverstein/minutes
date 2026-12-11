@@ -2098,6 +2098,90 @@ pub fn record_to_wav(
     record_to_wav_with_lifecycle(output_path, stop_flag, config, None)
 }
 
+/// Capture an ephemeral, bounded mono 16 kHz microphone clip directly in RAM.
+///
+/// Designed for Voice Studio enrollment & verification:
+/// - Writes zero raw audio files to disk (crash/SIGKILL leaves nothing behind).
+/// - Never starts a live sidecar, mutates `live-transcript.jsonl`, or checks
+///   recording stop sentinels.
+/// - Still streams live RMS levels through [`audio_level`] for the UI meter.
+pub fn record_ephemeral_mic_16khz(
+    stop_flag: Arc<AtomicBool>,
+    config: &Config,
+    max_secs: u64,
+) -> Result<Vec<f32>, CaptureError> {
+    let host = cached_default_host();
+    let voice_override = normalize_source_name(
+        config
+            .recording
+            .sources
+            .as_ref()
+            .and_then(|sources| sources.voice.as_deref()),
+    )
+    .or_else(|| normalize_source_name(config.recording.device.as_deref()));
+    let device = select_input_device(host, voice_override.as_deref())?;
+
+    let max_samples = (max_secs.clamp(1, 60) as usize).saturating_add(1) * 16_000;
+    let buffer: Arc<std::sync::Mutex<Vec<f32>>> = Arc::new(std::sync::Mutex::new(
+        Vec::with_capacity(max_samples.min(16_000 * 16)),
+    ));
+    let err_flag = Arc::new(AtomicBool::new(false));
+
+    let buf_cb = Arc::clone(&buffer);
+    let stop_cb = Arc::clone(&stop_flag);
+    let mut level_accum: f64 = 0.0;
+    let mut level_count: u32 = 0;
+    let level_interval: u32 = 1600;
+
+    AUDIO_LEVEL.store(0, Ordering::Relaxed);
+    let (stream, _device_name, _stream_config) = crate::resample::build_resampled_input_stream(
+        &device,
+        &stop_flag,
+        &err_flag,
+        move |resampled: &[f32]| {
+            for &sample in resampled {
+                level_accum += (sample as f64) * (sample as f64);
+                level_count += 1;
+                if level_count >= level_interval {
+                    let rms = (level_accum / level_count as f64).sqrt();
+                    let level = (rms * 2000.0).min(100.0) as u32;
+                    AUDIO_LEVEL.store(level, Ordering::Relaxed);
+                    level_accum = 0.0;
+                    level_count = 0;
+                }
+            }
+            if let Ok(mut guard) = buf_cb.lock() {
+                let remaining = max_samples.saturating_sub(guard.len());
+                if remaining > 0 {
+                    let take = remaining.min(resampled.len());
+                    guard.extend_from_slice(&resampled[..take]);
+                }
+                if guard.len() >= max_samples {
+                    stop_cb.store(true, Ordering::Release);
+                }
+            }
+        },
+    )?;
+
+    while !stop_flag.load(Ordering::Acquire) && !err_flag.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(stream);
+    AUDIO_LEVEL.store(0, Ordering::Relaxed);
+
+    if err_flag.load(Ordering::Acquire) {
+        return Err(CaptureError::Io(std::io::Error::other(
+            "microphone stream interrupted during ephemeral voice capture",
+        )));
+    }
+
+    let samples = buffer
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    Ok(samples)
+}
+
 pub fn record_to_wav_with_lifecycle(
     output_path: &Path,
     stop_flag: Arc<AtomicBool>,

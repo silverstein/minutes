@@ -574,12 +574,12 @@ fn solo_embedding_windows(samples: &[f32]) -> Vec<Vec<i16>> {
     }
 }
 
-/// Embed a known-single-speaker WAV using overlapping, independently
-/// normalized windows and reject clips that cannot safely form a voiceprint.
+/// Embed an in-memory 16 kHz mono single-speaker clip using overlapping,
+/// independently normalized windows and reject clips that cannot safely form
+/// a voiceprint. Works with zero raw audio files on disk.
 #[cfg(feature = "diarize")]
-pub fn embed_solo_clip(wav_path: &Path, config: &Config) -> Result<SoloEmbedding, VoiceError> {
-    let samples = decode_wav_mono_16khz(wav_path)?;
-    let (speech_seconds, snr, clipping, peak_rms) = solo_audio_quality(&samples);
+pub fn embed_solo_samples(samples: &[f32], config: &Config) -> Result<SoloEmbedding, VoiceError> {
+    let (speech_seconds, snr, clipping, peak_rms) = solo_audio_quality(samples);
     ensure_usable_microphone_signal(peak_rms)?;
     if speech_seconds < SOLO_MIN_SPEECH_SECONDS {
         return aggregate_solo_embeddings(
@@ -590,7 +590,7 @@ pub fn embed_solo_clip(wav_path: &Path, config: &Config) -> Result<SoloEmbedding
             clipping,
         );
     }
-    let windows = solo_embedding_windows(&samples);
+    let windows = solo_embedding_windows(samples);
     let embeddings = crate::diarize::extract_speaker_embeddings(&windows, config)
         .map_err(|error| VoiceError::Other(format!("voice embedding failed: {error}")))?;
     aggregate_solo_embeddings(
@@ -600,6 +600,23 @@ pub fn embed_solo_clip(wav_path: &Path, config: &Config) -> Result<SoloEmbedding
         snr,
         clipping,
     )
+}
+
+/// Compile-safe enrollment stub for builds without the local diarization model.
+#[cfg(not(feature = "diarize"))]
+pub fn embed_solo_samples(_samples: &[f32], _config: &Config) -> Result<SoloEmbedding, VoiceError> {
+    Err(VoiceError::Other(
+        "voice enrollment requires the `diarize` feature; reinstall Minutes with diarization enabled"
+            .to_string(),
+    ))
+}
+
+/// Embed a known-single-speaker WAV using overlapping, independently
+/// normalized windows and reject clips that cannot safely form a voiceprint.
+#[cfg(feature = "diarize")]
+pub fn embed_solo_clip(wav_path: &Path, config: &Config) -> Result<SoloEmbedding, VoiceError> {
+    let samples = decode_wav_mono_16khz(wav_path)?;
+    embed_solo_samples(&samples, config)
 }
 
 /// Compile-safe enrollment stub for builds without the local diarization model.
@@ -1225,19 +1242,18 @@ const LIVE_SPEAKER_MIN_RMS: f32 = 0.005;
 /// before labeling a live utterance with a person's name.
 pub const LIVE_SPEAKER_MIN_MARGIN: f32 = 0.08;
 
-/// Prepare a bounded, RMS-normalized 16 kHz mono PCM window from a live utterance.
-///
-/// Returns `None` when the utterance is shorter than 1.5 s, non-finite, or silent.
-pub fn prepare_live_utterance_window(samples: &[f32]) -> Option<Vec<i16>> {
-    if samples.len() < LIVE_SPEAKER_MIN_SAMPLES {
+/// Utterances longer than 6.0 s are checked across multiple non-overlapping
+/// windows covering the start and end of the utterance; labeling requires
+/// unanimous speaker agreement so a two-speaker utterance without a silence
+/// boundary stays anonymous instead of misattributing the second speaker's words.
+pub const LIVE_SPEAKER_MULTI_WINDOW_THRESHOLD: usize = 96_000;
+/// Maximum samples (5.0 s) per homogeneity sub-window on long utterances.
+const LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES: usize = 80_000;
+
+fn normalize_live_slice(slice: &[f32]) -> Option<Vec<i16>> {
+    if slice.len() < LIVE_SPEAKER_MIN_SAMPLES {
         return None;
     }
-    let slice = if samples.len() > LIVE_SPEAKER_MAX_SAMPLES {
-        let start = (samples.len() - LIVE_SPEAKER_MAX_SAMPLES) / 2;
-        &samples[start..start + LIVE_SPEAKER_MAX_SAMPLES]
-    } else {
-        samples
-    };
     let mut sum_sq = 0.0f64;
     for &s in slice {
         if !s.is_finite() {
@@ -1258,6 +1274,75 @@ pub fn prepare_live_utterance_window(samples: &[f32]) -> Option<Vec<i16>> {
             .map(|sample| (sample * 32767.0) as i16)
             .collect(),
     )
+}
+
+/// Prepare a bounded, RMS-normalized 16 kHz mono PCM window from a live utterance.
+///
+/// Returns `None` when the utterance is shorter than 1.5 s, non-finite, or silent.
+pub fn prepare_live_utterance_window(samples: &[f32]) -> Option<Vec<i16>> {
+    if samples.len() < LIVE_SPEAKER_MIN_SAMPLES {
+        return None;
+    }
+    let slice = if samples.len() > LIVE_SPEAKER_MAX_SAMPLES {
+        let start = (samples.len() - LIVE_SPEAKER_MAX_SAMPLES) / 2;
+        &samples[start..start + LIVE_SPEAKER_MAX_SAMPLES]
+    } else {
+        samples
+    };
+    normalize_live_slice(slice)
+}
+
+/// Prepare one or more homogeneity-checked windows covering a live utterance.
+///
+/// - `1.5s..=6.0s`: returns one window covering the whole utterance.
+/// - `>6.0s`: returns non-overlapping start and end windows (plus center when
+///   `>15.0s`). Returns `None` if ANY checked window is non-finite or silent,
+///   ensuring partially covered or mixed-speaker turns abstain rather than
+///   attaching one speaker's name to another speaker's words.
+pub fn prepare_live_utterance_windows(samples: &[f32]) -> Option<Vec<Vec<i16>>> {
+    if samples.len() < LIVE_SPEAKER_MIN_SAMPLES {
+        return None;
+    }
+    if samples.len() <= LIVE_SPEAKER_MULTI_WINDOW_THRESHOLD {
+        return Some(vec![normalize_live_slice(samples)?]);
+    }
+
+    let half = samples.len() / 2;
+    let win_len = half.min(LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES);
+    let mut windows = Vec::with_capacity(3);
+    windows.push(normalize_live_slice(&samples[..win_len])?);
+    if samples.len() > LIVE_SPEAKER_MAX_SAMPLES + LIVE_SPEAKER_MIN_SAMPLES {
+        let mid_len = LIVE_SPEAKER_SUBWINDOW_MAX_SAMPLES.min(samples.len() / 3);
+        let mid_start = (samples.len() - mid_len) / 2;
+        windows.push(normalize_live_slice(
+            &samples[mid_start..mid_start + mid_len],
+        )?);
+    }
+    windows.push(normalize_live_slice(&samples[samples.len() - win_len..])?);
+    Some(windows)
+}
+
+/// Require unanimous agreement across every checked window embedding before
+/// labeling a live utterance. Returns `None` if empty or any window disagrees.
+pub fn match_live_utterance_embeddings_unanimous(
+    embeddings: &[Vec<f32>],
+    model_id: &str,
+    profiles: &[ActiveProfile],
+    threshold: f32,
+) -> Option<String> {
+    if embeddings.is_empty() {
+        return None;
+    }
+    let mut agreed: Option<String> = None;
+    for emb in embeddings {
+        let winner = match_live_utterance_embedding(emb, model_id, profiles, threshold)?;
+        match &agreed {
+            None => agreed = Some(winner),
+            Some(prev) if prev == &winner => {}
+            Some(_) => return None,
+        }
+    }
+    agreed
 }
 
 /// Conservative live speaker matching policy ("a wrong rewrite is worse than none").
@@ -1323,15 +1408,45 @@ pub fn count_active_profiles_for_config(config: &Config) -> usize {
         .unwrap_or(0)
 }
 
+/// Lightweight fingerprint of currently active profiles for `model_id`
+/// (reads only `person_slug` and `updated_at`, never embedding blobs). Used by
+/// live matchers to detect mid-session profile revocations or deletions across
+/// processes.
+pub fn active_profiles_fingerprint(
+    conn: &Connection,
+    model_id: &str,
+) -> Result<String, VoiceError> {
+    let mut stmt = conn.prepare(
+        "SELECT person_slug, updated_at
+         FROM voice_active_profiles
+         WHERE model_id = ?1
+         ORDER BY person_slug ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![model_id], |row| {
+            let slug: String = row.get(0)?;
+            let updated: String = row.get(1)?;
+            Ok(format!("{slug}:{updated}"))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.join("|"))
+}
+
 /// Failure-isolated real-time speaker identifier backed by enrolled Voice Studio profiles.
 ///
 /// Holds the configured ONNX embedding model warm in memory for the duration of
 /// a live session. When no voice profiles are enrolled or the embedding model
 /// is unavailable, [`Self::try_from_config`] returns `None` so live transcription
-/// incurs zero overhead.
+/// incurs zero overhead. Automatically checks the SQLite profile fingerprint
+/// before matching so mid-session revocations or data deletions take effect
+/// immediately (including across processes).
 pub struct LiveSpeakerIdentifier {
     #[cfg(feature = "diarize")]
     model_id: &'static str,
+    #[cfg(feature = "diarize")]
+    db_path: PathBuf,
+    #[cfg(feature = "diarize")]
+    profiles_fingerprint: String,
     #[cfg(feature = "diarize")]
     profiles: Vec<ActiveProfile>,
     #[cfg(feature = "diarize")]
@@ -1350,11 +1465,14 @@ impl LiveSpeakerIdentifier {
             return None;
         }
         let model_id = model_version(config);
-        let profiles = open_db()
+        let db_path = db_path();
+        let (profiles, profiles_fingerprint) = open_db_at(&db_path)
             .ok()
             .and_then(|conn| {
                 let _ = migrate_legacy_profiles(&conn);
-                list_active_profiles(&conn, model_id).ok()
+                let profiles = list_active_profiles(&conn, model_id).ok()?;
+                let fp = active_profiles_fingerprint(&conn, model_id).ok()?;
+                Some((profiles, fp))
             })
             .unwrap_or_default();
         if profiles.is_empty() {
@@ -1378,6 +1496,8 @@ impl LiveSpeakerIdentifier {
         );
         Some(Self {
             model_id,
+            db_path,
+            profiles_fingerprint,
             profiles,
             threshold: config.voice.match_threshold,
             session,
@@ -1389,19 +1509,65 @@ impl LiveSpeakerIdentifier {
         None
     }
 
+    #[cfg(feature = "diarize")]
+    fn refresh_profiles_if_changed(&mut self) {
+        if !self.db_path.exists() {
+            self.profiles.clear();
+            self.profiles_fingerprint.clear();
+            return;
+        }
+        let Ok(conn) = open_db_at(&self.db_path) else {
+            return;
+        };
+        let Ok(fp) = active_profiles_fingerprint(&conn, self.model_id) else {
+            return;
+        };
+        if fp != self.profiles_fingerprint {
+            match list_active_profiles(&conn, self.model_id) {
+                Ok(updated) => {
+                    tracing::info!(
+                        profiles = updated.len(),
+                        model = self.model_id,
+                        "reloaded active voice profiles after mid-session change"
+                    );
+                    self.profiles = updated;
+                    self.profiles_fingerprint = fp;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "failed to reload voice profiles; abstaining");
+                    self.profiles.clear();
+                    self.profiles_fingerprint.clear();
+                }
+            }
+        }
+    }
+
     /// Identify the enrolled speaker for one finalized 16 kHz mono live utterance.
-    /// Returns `None` on short/silent clips, ONNX errors, or low-confidence matches.
+    /// Returns `None` on short/silent clips, revoked profiles, multi-speaker
+    /// disagreement across windows, ONNX errors, or low-confidence matches.
     #[cfg(feature = "diarize")]
     pub fn identify(&mut self, samples: &[f32]) -> Option<String> {
-        let window = prepare_live_utterance_window(samples)?;
-        let embedding = match self.session.extract_window(&window) {
-            Ok(emb) => emb,
-            Err(error) => {
-                tracing::debug!(%error, "live speaker embedding failed; leaving utterance anonymous");
-                return None;
+        self.refresh_profiles_if_changed();
+        if self.profiles.is_empty() {
+            return None;
+        }
+        let windows = prepare_live_utterance_windows(samples)?;
+        let mut embeddings = Vec::with_capacity(windows.len());
+        for window in &windows {
+            match self.session.extract_window(window) {
+                Ok(emb) => embeddings.push(emb),
+                Err(error) => {
+                    tracing::debug!(%error, "live speaker embedding failed; leaving utterance anonymous");
+                    return None;
+                }
             }
-        };
-        match_live_utterance_embedding(&embedding, self.model_id, &self.profiles, self.threshold)
+        }
+        match_live_utterance_embeddings_unanimous(
+            &embeddings,
+            self.model_id,
+            &self.profiles,
+            self.threshold,
+        )
     }
 
     #[cfg(not(feature = "diarize"))]
@@ -3133,5 +3299,72 @@ mod tests {
             0.72
         )
         .is_none());
+    }
+
+    #[test]
+    fn live_utterance_windows_enforce_multi_window_homogeneity() {
+        // Short audible utterance (3s) -> 1 window.
+        let short_audio: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.02).sin() * 0.1).collect();
+        let short_wins = prepare_live_utterance_windows(&short_audio).unwrap();
+        assert_eq!(short_wins.len(), 1);
+
+        // Long audible utterance (12s) -> 2 non-overlapping start/end windows.
+        let long_audio: Vec<f32> = (0..192_000)
+            .map(|i| (i as f32 * 0.02).sin() * 0.1)
+            .collect();
+        let long_wins = prepare_live_utterance_windows(&long_audio).unwrap();
+        assert_eq!(long_wins.len(), 3); // >11.5s checks start, center, end
+
+        // Unanimous agreement labels the speaker; disagreement across windows abstains!
+        let profiles = vec![
+            make_active_profile("alice", "Alice", "wespeaker-resnet34-lm", &[1.0, 0.0, 0.0]),
+            make_active_profile("bob", "Bob", "wespeaker-resnet34-lm", &[0.0, 1.0, 0.0]),
+        ];
+        assert_eq!(
+            match_live_utterance_embeddings_unanimous(
+                &[vec![0.98, 0.05, 0.0], vec![0.96, 0.08, 0.0]],
+                "wespeaker-resnet34-lm",
+                &profiles,
+                0.72
+            ),
+            Some("Alice".to_string())
+        );
+        // Alice starts, Bob finishes -> MUST abstain instead of labeling Bob's words as Alice!
+        assert!(match_live_utterance_embeddings_unanimous(
+            &[vec![0.98, 0.05, 0.0], vec![0.05, 0.98, 0.0]],
+            "wespeaker-resnet34-lm",
+            &profiles,
+            0.72
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn active_profiles_fingerprint_changes_on_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("voices.db");
+        let conn = open_db_at(&db_path).unwrap();
+        let fp_empty = active_profiles_fingerprint(&conn, "community-1-resnet34").unwrap();
+        assert!(fp_empty.is_empty());
+
+        insert_voice_sample(
+            &conn,
+            &voice_sample_input(
+                "alice",
+                "Alice",
+                &[1.0, 0.0, 0.0],
+                "community-1-resnet34",
+                "2026-12-10T10:00:00Z",
+            ),
+        )
+        .unwrap();
+        let fp_enrolled = active_profiles_fingerprint(&conn, "community-1-resnet34").unwrap();
+        assert!(fp_enrolled.contains("alice:"));
+        assert_ne!(fp_enrolled, fp_empty);
+
+        revoke_voice_person(&conn, "alice").unwrap();
+        let fp_revoked = active_profiles_fingerprint(&conn, "community-1-resnet34").unwrap();
+        assert!(fp_revoked.is_empty());
+        assert_ne!(fp_revoked, fp_enrolled);
     }
 }

@@ -3,8 +3,9 @@
 //! All speaker embedding extraction, quality gating, and voiceprint matching
 //! delegate directly to `minutes_core::voice` so desktop and CLI share the
 //! exact same local SQLite database (`~/.minutes/voices.db`), model scoping,
-//! and conservative safety thresholds. Raw microphone clips live only in an
-//! ephemeral `0600` temp directory and are removed immediately via RAII drop.
+//! and conservative safety thresholds. Raw microphone clips are captured
+//! strictly in RAM (never written to disk) and dropped immediately once the
+//! embedding vector is extracted.
 
 use crate::commands::AppState;
 use futures_util::StreamExt;
@@ -16,10 +17,9 @@ use minutes_core::voice::{
 };
 use serde::Serialize;
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, State};
 
 const DEFAULT_ENROLL_SECONDS: u64 = 15;
@@ -38,39 +38,18 @@ struct ActiveVoiceCapture {
 static ACTIVE_CAPTURE: Mutex<Option<ActiveVoiceCapture>> = Mutex::new(None);
 static DOWNLOADING_MODELS: AtomicBool = AtomicBool::new(false);
 
-struct TempCaptureClip {
-    dir: PathBuf,
-    wav_path: PathBuf,
-}
-
-impl TempCaptureClip {
-    fn new() -> Result<Self, String> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "minutes-voice-studio-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to prepare temp dir: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+/// Best-effort cleanup of any legacy `minutes-voice-studio-*` temp directories
+/// left on disk by earlier versions that captured via a temporary WAV file.
+fn sweep_legacy_voice_studio_temp_dirs() {
+    let temp_dir = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("minutes-voice-studio-") {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
-        let wav_path = dir.join("voice-sample.wav");
-        Ok(Self { dir, wav_path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.wav_path
-    }
-}
-
-impl Drop for TempCaptureClip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -545,29 +524,7 @@ pub async fn cmd_start_voice_capture(
             }
         }
         let _release = ReleaseCaptureSlot;
-
-        let clip = match TempCaptureClip::new() {
-            Ok(clip) => clip,
-            Err(err) => {
-                let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
-                    .unwrap_or_else(|_| empty_fallback_status(&config));
-                let _ = app_for_worker.emit(
-                    "voice-enroll-complete",
-                    VoiceCaptureCompleteEvent {
-                        ok: false,
-                        mode: mode_for_worker,
-                        error: Some(err),
-                        error_kind: Some("system"),
-                        speech_seconds: None,
-                        sample_count: None,
-                        quality: None,
-                        test_match: None,
-                        status,
-                    },
-                );
-                return;
-            }
-        };
+        sweep_legacy_voice_studio_temp_dirs();
 
         // Background ticker: enforces max duration and streams live mic level (0..100).
         let ticker_stop = Arc::clone(&stop_for_worker);
@@ -598,45 +555,43 @@ pub async fn cmd_start_voice_capture(
             }
         });
 
-        // Never spin up the live transcript sidecar during voice enrollment/test:
-        // training clips are ephemeral and must not load Whisper or overwrite
-        // ~/.minutes/live-transcript.jsonl.
-        let mut capture_config = config.clone();
-        capture_config.live_transcript.recording_sidecar = false;
-        let record_result = minutes_core::capture::record_to_wav(
-            clip.path(),
+        // Capture directly in memory so a crash/force-quit leaves zero raw audio
+        // on disk and ~/.minutes/live-transcript.jsonl is never touched or truncated.
+        let record_result = minutes_core::capture::record_ephemeral_mic_16khz(
             Arc::clone(&stop_for_worker),
-            &capture_config,
+            &config,
+            duration_secs,
         );
         ticker_done.store(true, Ordering::Relaxed);
         let _ = ticker.join();
 
         if cancel_for_worker.load(Ordering::Relaxed) {
-            drop(clip);
             let _ = app_for_worker.emit("voice-enroll-cancelled", &mode_for_worker);
             return;
         }
 
-        if let Err(err) = record_result {
-            drop(clip);
-            let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
-                .unwrap_or_else(|_| empty_fallback_status(&config));
-            let _ = app_for_worker.emit(
-                "voice-enroll-complete",
-                VoiceCaptureCompleteEvent {
-                    ok: false,
-                    mode: mode_for_worker,
-                    error: Some(format!("Microphone capture failed: {err}")),
-                    error_kind: Some("system"),
-                    speech_seconds: None,
-                    sample_count: None,
-                    quality: None,
-                    test_match: None,
-                    status,
-                },
-            );
-            return;
-        }
+        let samples = match record_result {
+            Ok(samples) => samples,
+            Err(err) => {
+                let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
+                    .unwrap_or_else(|_| empty_fallback_status(&config));
+                let _ = app_for_worker.emit(
+                    "voice-enroll-complete",
+                    VoiceCaptureCompleteEvent {
+                        ok: false,
+                        mode: mode_for_worker,
+                        error: Some(format!("Microphone capture failed: {err}")),
+                        error_kind: Some("system"),
+                        speech_seconds: None,
+                        sample_count: None,
+                        quality: None,
+                        test_match: None,
+                        status,
+                    },
+                );
+                return;
+            }
+        };
 
         let _ = app_for_worker.emit(
             "voice-enroll-phase",
@@ -646,7 +601,7 @@ pub async fn cmd_start_voice_capture(
             },
         );
 
-        let solo = match voice::embed_solo_clip(clip.path(), &config) {
+        let solo = match voice::embed_solo_samples(&samples, &config) {
             Ok(solo) => solo,
             Err(VoiceError::LowQuality { reason }) => {
                 let _ = minutes_core::logging::append_log(&serde_json::json!({
@@ -661,7 +616,6 @@ pub async fn cmd_start_voice_capture(
                         "diarization_model": config.diarization.model,
                     },
                 }));
-                drop(clip);
                 let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
                     .unwrap_or_else(|_| empty_fallback_status(&config));
                 let _ = app_for_worker.emit(
@@ -694,7 +648,6 @@ pub async fn cmd_start_voice_capture(
                         "diarization_model": config.diarization.model,
                     },
                 }));
-                drop(clip);
                 let status = load_current_status(recording_flag_ref.load(Ordering::Relaxed))
                     .unwrap_or_else(|_| empty_fallback_status(&config));
                 let _ = app_for_worker.emit(
@@ -715,8 +668,8 @@ pub async fn cmd_start_voice_capture(
             }
         };
 
-        // Raw audio is no longer needed once the embedding vector is extracted.
-        drop(clip);
+        // Drop raw in-memory samples immediately once the embedding is extracted.
+        drop(samples);
 
         let outcome = if mode_for_worker == "enroll" {
             finalize_enrollment(&config, identity_name.as_deref().unwrap_or_default(), solo)

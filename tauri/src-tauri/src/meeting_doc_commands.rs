@@ -9,8 +9,8 @@ use chrono::Utc;
 use minutes_core::events;
 use minutes_core::live_strategist::{
     probe_strategist_backend, read_live_transcript_lines, resolve_strategist_backend,
-    run_strategist_pass, StrategistBackendInfo, StrategistError, StrategistRunOptions,
-    StrategistRunReport,
+    run_strategist_pass, summarize_named_speakers, LiveSpeakerSummary, StrategistBackendInfo,
+    StrategistError, StrategistRunOptions, StrategistRunReport, StrategistUtterance,
 };
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
@@ -858,6 +858,33 @@ pub struct LiveFeedResponse {
     pub lines: Vec<LiveFeedLine>,
     pub total_lines: usize,
     pub enrolled_voice_count: usize,
+    pub active_speakers: Vec<LiveSpeakerSummary>,
+}
+
+fn build_live_feed_response(
+    all: Vec<StrategistUtterance>,
+    cap: usize,
+    enrolled_voice_count: usize,
+) -> LiveFeedResponse {
+    let total_lines = all.len();
+    let active_speakers = summarize_named_speakers(&all);
+    let start = total_lines.saturating_sub(cap);
+    let lines = all
+        .into_iter()
+        .skip(start)
+        .map(|u| LiveFeedLine {
+            line: u.line,
+            offset_ms: u.offset_ms,
+            speaker: u.speaker,
+            text: u.text,
+        })
+        .collect();
+    LiveFeedResponse {
+        lines,
+        total_lines,
+        enrolled_voice_count,
+        active_speakers,
+    }
 }
 
 #[tauri::command]
@@ -867,23 +894,7 @@ pub async fn cmd_meeting_doc_live_feed(limit: Option<usize>) -> Result<LiveFeedR
         let config = Config::load();
         let enrolled_voice_count = minutes_core::voice::count_active_profiles_for_config(&config);
         let all = read_live_transcript_lines(0).unwrap_or_default();
-        let total_lines = all.len();
-        let start = total_lines.saturating_sub(cap);
-        let lines = all
-            .into_iter()
-            .skip(start)
-            .map(|u| LiveFeedLine {
-                line: u.line,
-                offset_ms: u.offset_ms,
-                speaker: u.speaker,
-                text: u.text,
-            })
-            .collect();
-        Ok(LiveFeedResponse {
-            lines,
-            total_lines,
-            enrolled_voice_count,
-        })
+        Ok(build_live_feed_response(all, cap, enrolled_voice_count))
     })
     .await
     .map_err(|e| format!("Live feed task failed: {e}"))?
@@ -1160,5 +1171,46 @@ mod tests {
         );
         let raw_final = std::fs::read_to_string(&allow_path).unwrap();
         assert!(!raw_final.contains("eve:"));
+    }
+
+    #[test]
+    fn live_feed_response_summarizes_active_speakers_across_full_transcript() {
+        let utterances = vec![
+            StrategistUtterance {
+                line: 1,
+                offset_ms: 1_000,
+                text: "Kickoff".into(),
+                speaker: Some("Mat Silverstein".into()),
+            },
+            StrategistUtterance {
+                line: 2,
+                offset_ms: 4_000,
+                text: "Generic tag".into(),
+                speaker: Some("SPEAKER_0".into()),
+            },
+            StrategistUtterance {
+                line: 3,
+                offset_ms: 9_000,
+                text: "Timeline update".into(),
+                speaker: Some("Alex Rivera".into()),
+            },
+            StrategistUtterance {
+                line: 4,
+                offset_ms: 14_000,
+                text: "Agreed".into(),
+                speaker: Some("Mat Silverstein".into()),
+            },
+        ];
+
+        // Cap visible lines to 2 while still summarizing speakers across all 4 lines.
+        let feed = build_live_feed_response(utterances, 2, 2);
+        assert_eq!(feed.total_lines, 4);
+        assert_eq!(feed.lines.len(), 2);
+        assert_eq!(feed.lines[0].line, 3);
+        assert_eq!(feed.active_speakers.len(), 2);
+        assert_eq!(feed.active_speakers[0].name, "Mat Silverstein");
+        assert_eq!(feed.active_speakers[0].line_count, 2);
+        assert_eq!(feed.active_speakers[1].name, "Alex Rivera");
+        assert_eq!(feed.active_speakers[1].line_count, 1);
     }
 }

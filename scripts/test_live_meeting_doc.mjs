@@ -560,14 +560,37 @@ test("Live Autopilot toggle, Synthesize now, Live Outline, and agenda citation b
   assert.equal(get("live-doc-badge").textContent, "1");
 });
 
-test("Live Transcript feed renders enrolled voice badge and XSS-safe named speaker pills", async () => {
-  const doc = sampleDoc();
-  const { get, flush } = makeHarness({
+test("Live Transcript feed renders enrolled voice badge, XSS-safe named speaker pills, and one-click speaker memory prep", async () => {
+  const doc = sampleDoc({
+    advice: {
+      rev: 2,
+      cards: [
+        {
+          id: "adv2",
+          text: "Speaker context (Alex Rivera): Open commitment — Send SOC2 addendum",
+          author_agent: "minutes-speaker-memory",
+          citations: [{ source_kind: "meeting_artifact", event_id: "2026-12-01-q3.md" }],
+        },
+      ],
+    },
+  });
+  const { get, calls, flush } = makeHarness({
     cmd_meeting_doc_get: () => doc,
     cmd_list_meetings: () => [],
+    cmd_meeting_doc_prep: (args) => ({
+      doc,
+      adviceAdded: 1,
+      questionsProposed: 0,
+      skippedDuplicates: 0,
+      echo: args,
+    }),
     cmd_meeting_doc_live_feed: () => ({
       enrolledVoiceCount: 2,
       totalLines: 14,
+      activeSpeakers: [
+        { name: "Mat <script>", lineCount: 4, lastLine: 13 },
+        { name: "Alex Rivera", lineCount: 2, lastLine: 12 },
+      ],
       lines: [
         { line: 13, offsetMs: 134000, speaker: "Mat <script>", text: "Let's lock Q3 pricing today." },
         { line: 14, offsetMs: 141000, speaker: null, text: "Sounds good." },
@@ -581,6 +604,33 @@ test("Live Transcript feed renders enrolled voice badge and XSS-safe named speak
 
   assert.equal(get("live-doc-voice-chip").dataset.active, "true");
   assert.equal(get("live-doc-voice-chip").textContent, "2 enrolled voices active");
+
+  // Detected active speakers bar renders label + XSS-safe speaker pills.
+  const speakersBar = get("live-doc-active-speakers");
+  assert.equal(speakersBar.hidden, false);
+  assert.equal(speakersBar.children.length, 3);
+  assert.equal(speakersBar.children[0].textContent, "Detected:");
+  assert.equal(speakersBar.children[1].textContent, "Mat <script> · 4");
+  assert.equal(speakersBar.children[2].textContent, "Alex Rivera · 2");
+
+  // Clicking a detected speaker pill runs Local Memory Prep for that person.
+  await speakersBar.children[2].emit("click");
+  await flush();
+  assert.equal(get("live-doc-prep-person").value, "Alex Rivera");
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.cmd === "cmd_meeting_doc_prep" &&
+        c.args?.person === "Alex Rivera" &&
+        c.args?.topic === null
+    )
+  );
+
+  // Speaker Memory advice card renders pill badge and formatted meta.
+  const adviceCard = get("live-doc-advice-list").children[0];
+  assert.equal(adviceCard.children[0].children[0].textContent, "Speaker Memory");
+  assert.equal(adviceCard.children[0].children[0].dataset.kind, "speaker-memory");
+  assert.match(adviceCard.children[2].textContent, /^speaker memory · meeting_artifact:2026-12-01-q3\.md$/);
 
   const rows = get("live-doc-feed-list").children;
   assert.equal(rows.length, 2);

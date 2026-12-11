@@ -426,6 +426,20 @@ pub struct MeetingDoc {
     /// from an earlier finished meeting from bleeding into a brand-new doc).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_transcript_generation: Option<u64>,
+    /// Verified active live-transcript writer session ID this doc is bound to
+    /// (prevents a later meeting's live transcript from binding an earlier doc
+    /// that was initialized before line 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_live_session_id: Option<String>,
+}
+
+/// Initial live-transcript binding/exclusion policy stamped atomically when a
+/// [`MeetingDoc`] is created.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptInitPolicy {
+    pub bound_transcript_generation: Option<u64>,
+    pub excluded_transcript_generation: Option<u64>,
+    pub bound_live_session_id: Option<String>,
 }
 
 impl MeetingDoc {
@@ -460,6 +474,7 @@ impl MeetingDoc {
             last_projection_sha256: None,
             bound_transcript_generation: None,
             excluded_transcript_generation: None,
+            bound_live_session_id: None,
         })
     }
 
@@ -1309,6 +1324,17 @@ pub struct MeetingDocStore {
     notes_mirror_path: Option<PathBuf>,
 }
 
+fn open_lock_file_0600(lock_path: &Path) -> Result<fs::File, MeetingDocError> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    set_file_permissions_0600(lock_path);
+    Ok(file)
+}
+
 impl MeetingDocStore {
     /// Default store rooted at `~/.minutes/live-doc`, checking
     /// `~/.minutes/agents.allow` and mirroring user notes to
@@ -1348,13 +1374,7 @@ impl MeetingDocStore {
         fs::create_dir_all(&self.root)?;
         set_dir_permissions_0700(&self.root);
         let lock_path = self.root.join(".meeting-doc.lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        set_file_permissions_0600(&lock_path);
+        let file = open_lock_file_0600(&lock_path)?;
         file.lock_exclusive()?;
         Ok(file)
     }
@@ -1367,8 +1387,32 @@ impl MeetingDocStore {
         title: Option<String>,
         agenda_items: &[String],
     ) -> Result<MeetingDoc, MeetingDocError> {
+        self.init_with_transcript_policy(
+            session_id,
+            title,
+            agenda_items,
+            TranscriptInitPolicy::default(),
+        )
+    }
+
+    /// Atomically initialize a new meeting doc together with its live-transcript
+    /// binding/exclusion policy inside one exclusive store lock so no reader or
+    /// strategist pass can observe an unbound intermediate state.
+    pub fn init_with_transcript_policy(
+        &self,
+        session_id: impl Into<String>,
+        title: Option<String>,
+        agenda_items: &[String],
+        policy: TranscriptInitPolicy,
+    ) -> Result<MeetingDoc, MeetingDocError> {
         let _lock = self.lock_exclusive()?;
         let mut doc = MeetingDoc::new(session_id, title)?;
+        doc.bound_transcript_generation = policy.bound_transcript_generation;
+        doc.excluded_transcript_generation = policy.excluded_transcript_generation;
+        doc.bound_live_session_id = policy
+            .bound_live_session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         for item in agenda_items {
             let trimmed = item.trim();
             if !trimmed.is_empty() {
@@ -1822,25 +1866,34 @@ impl MeetingDocStore {
         session_id: Option<&str>,
         patch: &StrategistPassInput,
     ) -> Result<StrategistApplyOutcome, MeetingDocError> {
-        self.apply_strategist_pass_guarded(session_id, None, patch, || Ok(()))
+        self.apply_strategist_pass_guarded(session_id, None, false, None, None, patch, || Ok(()))
     }
 
     /// Atomically apply one strategist pass while executing `pre_commit_guard`
-    /// and checking/binding `transcript_generation` **inside** the exclusive
-    /// store lock so a superseded pass or rolled-over transcript can never race
-    /// past the lock and publish stale output.
-    pub fn apply_strategist_pass_guarded<F>(
+    /// and holding its returned commit permit across load, validation, and the
+    /// canonical store write inside the exclusive store lock.
+    ///
+    /// When `bind_transcript_generation` is true (verified live transcript
+    /// source), `transcript_generation`, `live_source_session_id`, and
+    /// `live_source_active` are enforced against and bound to the document's
+    /// live transcript identity. When false (one-shot `--transcript-file`
+    /// import), the document's live binding is left untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_strategist_pass_guarded<F, G>(
         &self,
         session_id: Option<&str>,
         transcript_generation: Option<u64>,
+        bind_transcript_generation: bool,
+        live_source_session_id: Option<&str>,
+        live_source_active: Option<bool>,
         patch: &StrategistPassInput,
         pre_commit_guard: F,
     ) -> Result<StrategistApplyOutcome, MeetingDocError>
     where
-        F: FnOnce() -> Result<(), MeetingDocError>,
+        F: FnOnce() -> Result<G, MeetingDocError>,
     {
         let _lock = self.lock_exclusive()?;
-        pre_commit_guard()?;
+        let _commit_permit = pre_commit_guard()?;
         let mut doc = self.load(session_id)?;
         if doc.frozen {
             return Err(MeetingDocError::Frozen {
@@ -1848,23 +1901,57 @@ impl MeetingDocStore {
             });
         }
         let mut binding_updated = false;
-        if let Some(gen) = transcript_generation {
-            if doc.excluded_transcript_generation == Some(gen) {
-                return Err(MeetingDocError::SessionMismatch {
-                    expected: format!("new-transcript-not-{gen}"),
-                    got: gen.to_string(),
-                });
+        if bind_transcript_generation {
+            let clean_live_sid = live_source_session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(bound_sid) = doc.bound_live_session_id.as_deref() {
+                if let Some(got_sid) = clean_live_sid {
+                    if got_sid != bound_sid {
+                        return Err(MeetingDocError::SessionMismatch {
+                            expected: bound_sid.to_string(),
+                            got: got_sid.to_string(),
+                        });
+                    }
+                }
             }
-            if let Some(bound) = doc.bound_transcript_generation {
-                if bound != gen {
+            if let Some(gen) = transcript_generation {
+                if doc.excluded_transcript_generation == Some(gen) {
                     return Err(MeetingDocError::SessionMismatch {
-                        expected: bound.to_string(),
+                        expected: format!("new-transcript-not-{gen}"),
                         got: gen.to_string(),
                     });
                 }
-            } else {
-                doc.bound_transcript_generation = Some(gen);
-                binding_updated = true;
+                if let Some(bound) = doc.bound_transcript_generation {
+                    if bound != gen {
+                        return Err(MeetingDocError::SessionMismatch {
+                            expected: bound.to_string(),
+                            got: gen.to_string(),
+                        });
+                    }
+                } else {
+                    // Never bind a brand-new live transcript generation from an
+                    // idle leftover file, or from a different live session than
+                    // the one this doc was created for.
+                    if live_source_active == Some(false) {
+                        return Err(MeetingDocError::SessionMismatch {
+                            expected: "active-live-transcript".into(),
+                            got: format!("idle-generation-{gen}"),
+                        });
+                    }
+                    if let Some(bound_sid) = doc.bound_live_session_id.as_deref() {
+                        if clean_live_sid != Some(bound_sid) {
+                            return Err(MeetingDocError::SessionMismatch {
+                                expected: bound_sid.to_string(),
+                                got: clean_live_sid.unwrap_or("none").to_string(),
+                            });
+                        }
+                    } else if let Some(got_sid) = clean_live_sid {
+                        doc.bound_live_session_id = Some(got_sid.to_string());
+                    }
+                    doc.bound_transcript_generation = Some(gen);
+                    binding_updated = true;
+                }
             }
         }
         let now = Utc::now();
@@ -2083,20 +2170,22 @@ impl MeetingDocStore {
                 meeting_path.display()
             )));
         }
-        // Also serialize against any external promoter targeting the same meeting file.
-        let target_lock_path = meeting_path.with_extension("minutes-promote.lock");
-        let target_lock = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&target_lock_path)?;
+        // Serialize against any cooperating promoter targeting the same meeting
+        // file (even from distinct store roots) via a persistent, never-unlinked
+        // per-target lock inside Minutes's controlled lock directory so the lock
+        // file inode stays stable across queued waiters.
+        let canonical_target = fs::canonicalize(meeting_path)?;
+        let target_hash = sha256_hex(canonical_target.to_string_lossy().as_bytes());
+        let locks_dir = crate::config::Config::minutes_dir().join("locks");
+        fs::create_dir_all(&locks_dir)?;
+        set_dir_permissions_0700(&locks_dir);
+        let target_lock_path = locks_dir.join(format!("promote-{target_hash}.lock"));
+        let target_lock = open_lock_file_0600(&target_lock_path)?;
         target_lock.lock_exclusive()?;
-        let existing = fs::read_to_string(meeting_path)?;
+        let existing = fs::read_to_string(&canonical_target)?;
         let merged = merge_approved_doc_into_markdown(&existing, block);
-        write_atomic_preserve_mode(meeting_path, merged.as_bytes())?;
+        write_atomic_preserve_mode(&canonical_target, merged.as_bytes())?;
         drop(target_lock);
-        let _ = fs::remove_file(&target_lock_path);
 
         Ok(PromoteOutcome {
             promoted_notes,

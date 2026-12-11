@@ -8,15 +8,15 @@
 use chrono::Utc;
 use minutes_core::events;
 use minutes_core::live_strategist::{
-    exclude_stale_live_transcript_if_idle, probe_strategist_backend,
-    read_transcript_lines_from_path, resolve_strategist_backend, run_strategist_pass_with_guard,
-    transcript_file_generation, IncrementalTranscriptCache, LiveSpeakerSummary,
-    LiveTranscriptSnapshot, StrategistBackendInfo, StrategistError, StrategistRunOptions,
-    StrategistRunReport,
+    current_live_transcript_init_policy, is_live_transcript_allowed_for_doc, live_transcript_owner,
+    probe_strategist_backend, read_transcript_lines_from_path, resolve_strategist_backend,
+    run_strategist_pass_with_commit_guard, transcript_file_generation, IncrementalTranscriptCache,
+    LiveSpeakerSummary, LiveTranscriptOwner, LiveTranscriptSnapshot, StrategistBackendInfo,
+    StrategistError, StrategistRunOptions, StrategistRunReport,
 };
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
-    SectionKind, UserDecisionAction,
+    SectionKind, TranscriptInitPolicy, UserDecisionAction,
 };
 use minutes_core::ollama::CancelToken;
 use minutes_core::pid;
@@ -78,10 +78,7 @@ pub struct MeetingDocPromoteResponse {
 }
 
 fn active_live_session_id() -> Option<String> {
-    minutes_core::live_transcript::session_status()
-        .session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    live_transcript_owner().session_id
 }
 
 fn validate_meeting_target_in_dir(raw_path: &str, meetings_dir: &Path) -> Result<PathBuf, String> {
@@ -125,16 +122,23 @@ fn init_in_store(
     title: Option<String>,
     session_id: Option<String>,
 ) -> Result<MeetingDoc, String> {
+    let is_default_store = store.store_path() == MeetingDocStore::default_store().store_path();
+    let policy = if is_default_store {
+        current_live_transcript_init_policy()
+    } else {
+        TranscriptInitPolicy::default()
+    };
     let resolved_session = session_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(active_live_session_id)
+        .or_else(|| policy.bound_live_session_id.clone())
+        .or_else(|| is_default_store.then(active_live_session_id).flatten())
         .unwrap_or_else(|| format!("desktop-{}", Utc::now().format("%Y%m%d-%H%M%S")));
     let clean_title = title
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
     store
-        .init(resolved_session, clean_title, &[])
+        .init_with_transcript_policy(resolved_session, clean_title, &[], policy)
         .map_err(|e| e.to_string())
 }
 
@@ -318,9 +322,7 @@ pub fn cmd_meeting_doc_init(
     session_id: Option<String>,
 ) -> Result<MeetingDoc, String> {
     let store = MeetingDocStore::default_store();
-    let doc = init_in_store(&store, title, session_id)?;
-    exclude_stale_live_transcript_if_idle(&store, Some(&doc.session_id));
-    store.load(Some(&doc.session_id)).map_err(|e| e.to_string())
+    init_in_store(&store, title, session_id)
 }
 
 #[tauri::command]
@@ -588,6 +590,40 @@ fn read_live_transcript_snapshot(limit: usize) -> LiveTranscriptSnapshot {
     cache.refresh(&path, limit)
 }
 
+fn scope_snapshot_to_doc(
+    snap: LiveTranscriptSnapshot,
+    doc: Option<&MeetingDoc>,
+    owner: &LiveTranscriptOwner,
+) -> LiveTranscriptSnapshot {
+    let allowed = match (doc, snap.generation) {
+        (Some(doc), Some(gen)) => is_live_transcript_allowed_for_doc(doc, gen, owner),
+        (Some(_), None) => false,
+        (None, Some(_)) => owner.active,
+        (None, None) => false,
+    };
+    if allowed {
+        snap
+    } else {
+        LiveTranscriptSnapshot {
+            generation: snap.generation,
+            total_lines: 0,
+            max_line: 0,
+            active_speakers: Vec::new(),
+            tail_lines: Vec::new(),
+        }
+    }
+}
+
+fn read_scoped_live_transcript_snapshot(
+    store: &MeetingDocStore,
+    limit: usize,
+) -> LiveTranscriptSnapshot {
+    let snap = read_live_transcript_snapshot(limit);
+    let doc = store.load(None).ok();
+    let owner = live_transcript_owner();
+    scope_snapshot_to_doc(snap, doc.as_ref(), &owner)
+}
+
 #[derive(Debug, Default)]
 struct AutopilotInner {
     running: bool,
@@ -725,14 +761,22 @@ impl LiveAutopilotState {
             if let Some(token) = guard.active_cancel.take() {
                 token.cancel();
             }
+            guard.active_pass_gen = None;
+            guard.running = false;
         }
     }
 
     fn snapshot(&self, force_probe: bool) -> AutopilotStatusResponse {
         let info = self.probe_cached(force_probe);
-        let transcript = read_live_transcript_snapshot(1);
+        let store = MeetingDocStore::default_store();
+        let doc_session = store.load(None).ok().map(|d| d.session_id);
+        let transcript = read_scoped_live_transcript_snapshot(&store, 1);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.sync_rollover(None, transcript.generation, transcript.max_line);
+        guard.sync_rollover(
+            doc_session.as_deref(),
+            transcript.generation,
+            transcript.max_line,
+        );
         AutopilotStatusResponse {
             enabled: self.enabled.load(Ordering::Acquire),
             running: guard.running,
@@ -767,8 +811,12 @@ impl LiveAutopilotState {
             let doc = store.load(None)?;
             let session_id = doc.session_id.clone();
             pinned_session_id = Some(session_id.clone());
+            let owner = live_transcript_owner();
             let gen_before = transcript_file_generation(&transcript_path)
                 .ok_or(StrategistError::NoTranscriptLines)?;
+            if !is_live_transcript_allowed_for_doc(&doc, gen_before, &owner) {
+                return Err(StrategistError::NoTranscriptLines);
+            }
             pinned_transcript_gen = Some(gen_before);
             let lines = read_transcript_lines_from_path(&transcript_path, 0).map_err(|e| {
                 StrategistError::BackendFailed(format!("could not read live transcript: {e}"))
@@ -776,10 +824,13 @@ impl LiveAutopilotState {
             let options = StrategistRunOptions {
                 session_id: Some(session_id),
                 expected_transcript_generation: Some((transcript_path.clone(), gen_before)),
+                bind_transcript_generation: true,
+                live_source_session_id: owner.session_id.clone(),
+                live_source_active: Some(owner.active),
                 ..Default::default()
             };
-            let inner_ref = Arc::clone(&self.inner);
-            run_strategist_pass_with_guard(
+            let inner_ref = &self.inner;
+            run_strategist_pass_with_commit_guard(
                 &store,
                 &config,
                 backend.as_ref(),
@@ -787,10 +838,8 @@ impl LiveAutopilotState {
                 &options,
                 &cancel,
                 move || {
-                    inner_ref
-                        .lock()
-                        .map(|g| g.is_current_pass(my_gen))
-                        .unwrap_or(false)
+                    let guard = inner_ref.lock().ok()?;
+                    guard.is_current_pass(my_gen).then_some(guard)
                 },
             )
         })();
@@ -827,6 +876,9 @@ impl LiveAutopilotState {
                 Ok(report)
             }
             Err(StrategistError::Cancelled) => Err("Live Autopilot pass cancelled.".to_string()),
+            Err(StrategistError::TranscriptRolledOver) => {
+                Err("Live transcript moved to a new meeting.".to_string())
+            }
             Err(err) => {
                 let msg = err.to_string();
                 if is_owner {
@@ -878,7 +930,7 @@ impl LiveAutopilotState {
                     break;
                 }
                 Ok(doc) => {
-                    let transcript = read_live_transcript_snapshot(1);
+                    let transcript = read_scoped_live_transcript_snapshot(&store, 1);
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.sync_rollover(
                         Some(doc.session_id.as_str()),
@@ -1015,7 +1067,8 @@ pub async fn cmd_meeting_doc_live_feed(limit: Option<usize>) -> Result<LiveFeedR
     tauri::async_runtime::spawn_blocking(move || {
         let config = Config::load();
         let enrolled_voice_count = minutes_core::voice::count_active_profiles_for_config(&config);
-        let snap = read_live_transcript_snapshot(cap);
+        let store = MeetingDocStore::default_store();
+        let snap = read_scoped_live_transcript_snapshot(&store, cap);
         let lines = snap
             .tail_lines
             .into_iter()
@@ -1382,5 +1435,46 @@ mod tests {
         assert!(inner.finish_pass_if_current(gen_b));
         assert!(!inner.running);
         assert!(inner.active_cancel.is_none());
+
+        // `scope_snapshot_to_doc` must hide excluded or mismatched generations
+        // from the live feed so another meeting's transcript never renders.
+        let doc = MeetingDoc {
+            excluded_transcript_generation: Some(1001),
+            ..MeetingDoc::new("meeting-b", Some("Meeting B".into())).unwrap()
+        };
+        let raw_snap = LiveTranscriptSnapshot {
+            generation: Some(1001),
+            total_lines: 3,
+            max_line: 3,
+            active_speakers: vec![LiveSpeakerSummary {
+                name: "Alice".into(),
+                line_count: 3,
+                last_line: 3,
+            }],
+            tail_lines: vec![minutes_core::live_strategist::StrategistUtterance {
+                line: 1,
+                offset_ms: 1000,
+                text: "Secret from Meeting A".into(),
+                speaker: Some("Alice".into()),
+            }],
+        };
+        let owner_idle = LiveTranscriptOwner {
+            active: false,
+            session_id: None,
+        };
+        let scoped = scope_snapshot_to_doc(raw_snap.clone(), Some(&doc), &owner_idle);
+        assert_eq!(scoped.total_lines, 0);
+        assert!(scoped.tail_lines.is_empty());
+        assert!(scoped.active_speakers.is_empty());
+
+        let owner_active = LiveTranscriptOwner {
+            active: true,
+            session_id: Some("meeting-b".into()),
+        };
+        let mut live_snap = raw_snap;
+        live_snap.generation = Some(2002);
+        let scoped_live = scope_snapshot_to_doc(live_snap, Some(&doc), &owner_active);
+        assert_eq!(scoped_live.total_lines, 3);
+        assert_eq!(scoped_live.tail_lines.len(), 1);
     }
 }

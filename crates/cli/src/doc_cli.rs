@@ -10,13 +10,15 @@ use crate::transcript_follow::should_use_color;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use minutes_core::live_strategist::{
-    exclude_stale_live_transcript_if_idle, read_transcript_lines_from_path,
-    resolve_strategist_backend, run_strategist_pass, transcript_file_generation,
-    IncrementalTranscriptCache, StrategistBackend, StrategistError, StrategistRunOptions,
+    current_live_transcript_init_policy, is_live_transcript_allowed_for_doc, live_transcript_owner,
+    read_transcript_lines_from_path, resolve_strategist_backend, run_strategist_pass,
+    transcript_file_generation, IncrementalTranscriptCache, StrategistBackend, StrategistError,
+    StrategistRunOptions,
 };
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation,
-    MeetingDoc, MeetingDocError, MeetingDocStore, SectionKind, UserDecisionAction, WriteOutcome,
+    MeetingDoc, MeetingDocError, MeetingDocStore, SectionKind, TranscriptInitPolicy,
+    UserDecisionAction, WriteOutcome,
 };
 use minutes_core::ollama::CancelToken;
 use minutes_core::Config;
@@ -300,16 +302,7 @@ fn read_content(text: Option<String>) -> Result<String> {
 }
 
 fn active_capture_session() -> Option<String> {
-    #[cfg(feature = "whisper")]
-    {
-        minutes_core::live_transcript::session_status()
-            .session_id
-            .filter(|id| !id.trim().is_empty())
-    }
-    #[cfg(not(feature = "whisper"))]
-    {
-        None
-    }
+    live_transcript_owner().session_id
 }
 
 fn report(outcome: &WriteOutcome, what: &str, out: &mut impl std::io::Write) -> Result<()> {
@@ -339,16 +332,23 @@ fn run_with_config(
             title,
             agenda,
         } => {
-            let session = match session.or_else(active_capture_session) {
+            let is_default_store =
+                store.store_path() == MeetingDocStore::default_store().store_path();
+            let policy = if is_default_store {
+                current_live_transcript_init_policy()
+            } else {
+                TranscriptInitPolicy::default()
+            };
+            let session = match session
+                .or_else(|| policy.bound_live_session_id.clone())
+                .or_else(|| is_default_store.then(active_capture_session).flatten())
+            {
                 Some(session) => session,
                 None => bail!(
                     "no active capture session; start `minutes live` or `minutes record`, or pass --session"
                 ),
             };
-            let doc = store.init(session, title, &agenda)?;
-            if store.store_path() == MeetingDocStore::default_store().store_path() {
-                exclude_stale_live_transcript_if_idle(store, Some(&doc.session_id));
-            }
+            let doc = store.init_with_transcript_policy(session, title, &agenda, policy)?;
             writeln!(
                 out,
                 "Meeting doc created for session {} with {} agenda item(s): {}",
@@ -1014,19 +1014,40 @@ fn run_synthesize_with_backend(
     };
     let doc_before = store.load(session.as_deref())?;
     let pinned_session = session.unwrap_or_else(|| doc_before.session_id.clone());
-    let gen_before = transcript_file_generation(&resolved_path);
-    let lines = read_transcript_lines_from_path(&resolved_path, 0).with_context(|| {
-        if is_live_default {
-            "reading live transcript JSONL".to_string()
+    // Capture a consistent (generation, lines) snapshot: never pass populated
+    // lines with `expected_transcript_generation == None`.
+    let read_snapshot = || -> Result<(Option<u64>, Vec<minutes_core::live_strategist::StrategistUtterance>)> {
+        let gen_before = transcript_file_generation(&resolved_path);
+        let lines = read_transcript_lines_from_path(&resolved_path, 0).with_context(|| {
+            if is_live_default {
+                "reading live transcript JSONL".to_string()
+            } else {
+                format!("reading transcript JSONL at {}", resolved_path.display())
+            }
+        })?;
+        let gen_after = transcript_file_generation(&resolved_path);
+        if gen_before == gen_after {
+            Ok((gen_before, lines))
         } else {
-            format!("reading transcript JSONL at {}", resolved_path.display())
+            Ok((None, lines))
         }
-    })?;
+    };
+    let (mut gen_before, mut lines) = read_snapshot()?;
+    if !lines.is_empty() && gen_before.is_none() {
+        (gen_before, lines) = read_snapshot()?;
+    }
+    if lines.is_empty() || gen_before.is_none() {
+        return Err(StrategistError::NoTranscriptLines.into());
+    }
+    let owner = is_live_default.then(live_transcript_owner);
     let options = StrategistRunOptions {
         session_id: Some(pinned_session),
         include_memory_callbacks,
         dry_run,
         expected_transcript_generation: gen_before.map(|g| (resolved_path.clone(), g)),
+        bind_transcript_generation: is_live_default,
+        live_source_session_id: owner.as_ref().and_then(|o| o.session_id.clone()),
+        live_source_active: owner.as_ref().map(|o| o.active),
         ..Default::default()
     };
     let report = run_strategist_pass(
@@ -1131,8 +1152,12 @@ fn cmd_doc_autopilot(
                     last_session_id = Some(doc.session_id.clone());
                     last_generation = snap.generation;
                 }
+                let owner = live_transcript_owner();
                 let new_count = snap.max_line.saturating_sub(last_line_seen);
-                let should_run = snap.generation.is_some()
+                let allowed_for_doc = snap
+                    .generation
+                    .is_some_and(|g| is_live_transcript_allowed_for_doc(&doc, g, &owner));
+                let should_run = allowed_for_doc
                     && (new_count >= min_new_lines || (once && snap.total_lines > 0));
                 if should_run {
                     let Some(gen_before) = snap.generation else {
@@ -1143,6 +1168,9 @@ fn cmd_doc_autopilot(
                         include_memory_callbacks,
                         dry_run: false,
                         expected_transcript_generation: Some((transcript_path.clone(), gen_before)),
+                        bind_transcript_generation: true,
+                        live_source_session_id: owner.session_id.clone(),
+                        live_source_active: Some(owner.active),
                         ..Default::default()
                     };
                     status.report(
@@ -1176,6 +1204,15 @@ fn cmd_doc_autopilot(
                             );
                         }
                         Err(StrategistError::Cancelled) => break,
+                        Err(StrategistError::TranscriptRolledOver) => {
+                            last_line_seen = 0;
+                            last_generation = None;
+                            let _ = write_notice(
+                                &mut stderr,
+                                use_color,
+                                "[minutes] Transcript rolled over to a new meeting; resetting Autopilot cursor.",
+                            );
+                        }
                         Err(StrategistError::Doc(MeetingDocError::Frozen { .. })) => {
                             status.report(program_status::State::Done, None, "Meeting doc frozen");
                             break;

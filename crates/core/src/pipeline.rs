@@ -9557,25 +9557,48 @@ fn add_single_person_entity(
         return;
     }
 
-    // If this reference carries an email address and `slug` already holds a
-    // distinct, disjoint email address (e.g. `alex@one.example` vs
-    // `alex@two.example`), disambiguate the slug by domain instead of merging
-    // two separate people before first-name folding even runs.
+    // Resolve by normalized full email first so repeated mentions of the same
+    // address always map to the same person, and distinct email addresses that
+    // share a local part (e.g. `alex@one.example`, `alex@team.example`,
+    // `alex@team.org`) or collide with an existing person's derived slug never
+    // merge into one entity before first-name folding runs.
     let incoming_email = had_email_domain.then(|| trimmed.to_lowercase());
     if let Some(ref email) = incoming_email {
-        if let Some((_, existing_aliases)) = entities.get(&slug) {
+        if let Some((existing_slug, _)) = entities
+            .iter()
+            .find(|(_, (_, aliases))| aliases.contains(email.as_str()))
+        {
+            slug = existing_slug.clone();
+        } else if let Some((_, existing_aliases)) = entities.get(&slug) {
             let existing_emails: BTreeSet<&str> = existing_aliases
                 .iter()
                 .filter(|a| a.contains('@'))
                 .map(String::as_str)
                 .collect();
             if !existing_emails.is_empty() && !existing_emails.contains(email.as_str()) {
+                let base_slug = slug.clone();
+                let mut chosen = None;
                 if let Some((_, domain)) = email.split_once('@') {
-                    let domain_head = domain.split('.').next().unwrap_or(domain);
-                    let disambiguated = slugify(&format!("{slug}-{domain_head}"));
-                    if !disambiguated.is_empty() {
-                        slug = disambiguated;
+                    let full_base = slugify(&format!("{base_slug}-{domain}"));
+                    if !full_base.is_empty() && !entities.contains_key(&full_base) {
+                        chosen = Some(full_base);
+                    } else {
+                        let prefix = if full_base.is_empty() {
+                            base_slug.as_str()
+                        } else {
+                            full_base.as_str()
+                        };
+                        for suffix in 2u32.. {
+                            let candidate = format!("{prefix}-{suffix}");
+                            if !entities.contains_key(&candidate) {
+                                chosen = Some(candidate);
+                                break;
+                            }
+                        }
                     }
+                }
+                if let Some(disambiguated) = chosen {
+                    slug = disambiguated;
                 }
             }
         }
@@ -15740,5 +15763,32 @@ mod prepare_transcription_input_tests {
             "same-local-part emails on distinct domains must remain two people: {:?}",
             links.people
         );
+
+        // Three-address collision where two share the first domain label
+        // (`alex@team.example` vs `alex@team.org`), plus a pre-existing
+        // `Alex Team` entity — must keep all 4 distinct regardless of order.
+        for order in [
+            vec![
+                "Alex Team".to_string(),
+                "alex@one.example".to_string(),
+                "alex@team.example".to_string(),
+                "alex@team.org".to_string(),
+                "alex@team.org".to_string(),
+            ],
+            vec![
+                "alex@team.org".to_string(),
+                "alex@team.example".to_string(),
+                "alex@one.example".to_string(),
+                "Alex Team".to_string(),
+            ],
+        ] {
+            let links3 = build_entity_links("Sync", None, &order, &[], &[], &[], &[], None);
+            assert_eq!(
+                links3.people.len(),
+                4,
+                "three colliding emails plus Alex Team must remain 4 distinct people for order {order:?}: {:?}",
+                links3.people
+            );
+        }
     }
 }

@@ -42,6 +42,7 @@ Already organized by type — keep as-is. Plans are forward-looking implementati
 ## Root-Level Docs (do NOT move these)
 
 - [Who Minutes is for](personas.md) — the two personas and how to triage against them
+- [Feature UX, UI & Intuitiveness Matrix](design/feature-intuitiveness-matrix.md) — living UX/intuitiveness scorecard, naming rules, and Pre-Ship UX Gate for desktop & CLI features
 
 - **`docs/coach.md`** — Product guide for the live Coach copilot, controls, privacy, and graceful degradation
 - **`docs/live-assistance.md`** — User-facing guide to Coach, Terminal Sidekick, and the planned session-aware Native Recall surface

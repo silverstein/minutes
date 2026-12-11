@@ -4496,43 +4496,125 @@
       }
     }
 
-    .live-doc-guide {
+    .live-doc-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+      padding: 4px;
       margin-bottom: 12px;
-      padding: 12px 14px;
       border-radius: var(--radius);
       border: 1px solid var(--border);
       background: var(--bg-elevated);
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
     }
 
-    .live-doc-guide[hidden] {
-      display: none;
-    }
-
-    .live-doc-guide-head {
-      display: flex;
+    .live-doc-tab {
+      display: inline-flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 8px;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border: 1px solid transparent;
+      border-radius: calc(var(--radius) - 2px);
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: var(--text-xs);
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
     }
 
-    .live-doc-guide-title {
-      font-size: var(--text-xs);
-      font-weight: 600;
+    .live-doc-tab:hover {
       color: var(--text);
     }
 
-    .live-doc-guide-list {
-      margin: 0;
-      padding-left: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      font-size: var(--text-xs);
+    .live-doc-tab[aria-selected="true"] {
+      background: var(--bg);
+      border-color: var(--border);
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .live-doc-tab-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--surface-fill-strong);
       color: var(--text-secondary);
-      line-height: 1.45;
+      font-size: var(--text-2xs);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .live-doc-tab[aria-selected="true"] .live-doc-tab-count {
+      background: var(--accent);
+      color: var(--bg);
+    }
+
+    .live-doc-tab-count[hidden] {
+      display: none;
+    }
+
+    .live-doc-phase-panel[hidden] {
+      display: none;
+    }
+
+    .live-doc-agents-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .live-doc-agents-warn-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--orange);
+      flex-shrink: 0;
+    }
+
+    .live-doc-agents-warn-dot[hidden] {
+      display: none;
+    }
+
+    .live-doc-feed-disclosure {
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+    }
+
+    .live-doc-feed-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      list-style: none;
+    }
+
+    .live-doc-feed-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .live-doc-feed-summary-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--text-xs);
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .live-doc-feed-disclosure[open] .live-doc-feed-summary {
+      margin-bottom: 10px;
     }
 
     .live-doc-warnings {
@@ -5036,17 +5118,27 @@
     }
 
     .live-doc-voice-chip {
+      font-family: var(--font-sans);
       font-size: var(--text-2xs);
       font-weight: 500;
       padding: 2px 8px;
       border-radius: 999px;
+      border: 1px solid var(--border);
       background: var(--surface-fill-strong);
       color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
+      cursor: pointer;
+      transition: border-color 140ms ease, color 140ms ease;
+    }
+
+    .live-doc-voice-chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
     }
 
     .live-doc-voice-chip[data-active="true"] {
+      border-color: transparent;
       background: var(--green-tint);
       color: var(--green);
     }
@@ -7309,6 +7401,7 @@
       <div class="recording-transcript-state" id="recording-transcript-state" role="status" aria-live="polite">Listening…</div>
       <div class="audio-viz" id="audio-viz"></div>
       <div class="recording-actions">
+        <button class="btn btn-secondary btn-sm" id="btn-live-doc-from-recording" type="button" title="Toggle Live Doc side panel (⌘⇧D)">Live Doc</button>
         <button class="btn btn-secondary btn-sm coach-toggle" id="btn-coach-recording" type="button" aria-pressed="false">Coach</button>
         <button class="btn btn-secondary btn-sm" id="btn-note-inline" title="Add a note">Add Note</button>
         <button class="btn btn-danger btn-sm" id="btn-stop">Stop Recording</button>
@@ -7437,7 +7530,7 @@
         <div class="upcoming-title" id="upcoming-title"></div>
         <div class="upcoming-time" id="upcoming-time"></div>
       </div>
-      <button class="btn btn-secondary btn-sm" id="btn-prep-upcoming" type="button" title="Seed local memory prep into Live Doc">Prep</button>
+      <button class="btn btn-secondary btn-sm" id="btn-prep-upcoming" type="button" title="Seed local memory into Live Doc before this call">Prep for call</button>
       <button class="btn btn-primary btn-sm" id="btn-record-upcoming">Record</button>
       <button class="upcoming-dismiss" id="btn-dismiss-upcoming" type="button" aria-haspopup="menu" aria-label="Hide this suggestion" title="Hide this suggestion">&times;</button>
     </div>
@@ -7756,7 +7849,7 @@
           <div class="detail-meta" id="detail-meta"></div>
         </div>
         <div class="detail-actions">
-          <button class="btn btn-secondary btn-sm" id="btn-prep-ai">Prep</button>
+          <button class="btn btn-secondary btn-sm" id="btn-prep-ai" title="Ask Recall to prep follow-ups from this meeting">Prep with Recall</button>
           <button class="btn btn-secondary btn-sm" id="btn-discuss-ai">Discuss with Agent</button>
           <button class="btn btn-primary btn-sm" id="btn-create-artifact">Create Draft</button>
           <button class="detail-more-btn" id="btn-detail-more" type="button" aria-haspopup="menu" aria-label="More actions" title="More actions">
@@ -7837,7 +7930,7 @@
       <div class="voice-studio-header">
         <div>
           <h2 class="voice-studio-title" id="voice-studio-title">Train your voice</h2>
-          <p class="voice-studio-sub" id="voice-studio-sub">100% local on this device · raw audio is deleted immediately after extracting your voiceprint.</p>
+          <p class="voice-studio-sub" id="voice-studio-sub">Speaker voiceprint · 100% local on this device · raw audio is deleted immediately after extracting your voiceprint.</p>
         </div>
         <button class="btn btn-secondary btn-sm" id="btn-voice-studio-close" type="button">Close</button>
       </div>
@@ -7858,10 +7951,14 @@
     <div class="readiness-card" role="complementary" aria-modal="false" aria-labelledby="live-doc-title">
       <div class="readiness-header">
         <div>
-          <div class="readiness-title" id="live-doc-title">Live Meeting Doc</div>
-          <div class="readiness-sub" id="live-doc-sub">Seed cited local memory before a call, review agent proposals, and promote only approved items into your saved meeting.</div>
+          <div class="readiness-title" id="live-doc-title">Live Doc</div>
+          <div class="readiness-sub" id="live-doc-sub">Prep before a call, review live notes &amp; proposals, and save approved items afterward.</div>
         </div>
         <div class="live-doc-header-actions">
+          <button class="btn btn-secondary btn-sm live-doc-agents-btn" id="btn-live-doc-agents" type="button" aria-expanded="false" aria-controls="live-doc-grants-section" title="Manage which AI agents can propose items into this Live Doc">
+            <span>Agents ▾</span>
+            <span class="live-doc-agents-warn-dot" id="live-doc-agents-warn-dot" hidden></span>
+          </button>
           <button class="btn btn-secondary btn-sm" id="btn-live-doc-refresh" type="button">Refresh</button>
           <button class="btn btn-secondary btn-sm" id="btn-live-doc-close" type="button">Close</button>
         </div>
@@ -7869,28 +7966,16 @@
       <div class="readiness-scroll">
         <div class="live-doc-status" id="live-doc-status" role="status" aria-live="polite" hidden></div>
 
-        <div class="live-doc-guide" id="live-doc-guide">
-          <div class="live-doc-guide-head">
-            <span class="live-doc-guide-title">Which Live Doc view to use</span>
-            <button class="btn btn-secondary btn-sm" id="btn-live-doc-guide-dismiss" type="button">Got it</button>
-          </div>
-          <ul class="live-doc-guide-list">
-            <li><strong>This side panel (recommended mid-call):</strong> stays docked beside Recall chat and recording controls (⌘⇧D).</li>
-            <li><strong>minutes doc review:</strong> temporary browser review page for terminal agents — closes when you click <em>Send to Agent &amp; Close Review</em>.</li>
-            <li><strong>minutes room --doc:</strong> keyboard-only terminal split for tmux / CLI workflows.</li>
-          </ul>
-        </div>
-
-        <div class="live-doc-section" id="live-doc-grants-section">
-          <div class="live-doc-section-title">Agent Access · Live Doc Proposals</div>
+        <div class="live-doc-section" id="live-doc-grants-section" hidden>
+          <div class="live-doc-section-title">Agent Access</div>
           <div class="live-doc-grants-row" id="live-doc-agent-grants"></div>
           <div class="live-doc-warnings" id="live-doc-grants-warnings" role="alert" hidden></div>
-          <div class="live-doc-empty-line" id="live-doc-grants-hint">Allowed agents can propose cited outlines, advice, questions, and draft decisions via ~/.minutes/agents.allow — never edit your notes or saved meetings.</div>
+          <div class="live-doc-empty-line" id="live-doc-grants-hint">Allowed agents can suggest outlines, questions, and draft decisions for your approval. They never edit your notes or saved meetings.</div>
         </div>
 
         <div id="live-doc-empty-pane">
           <div class="live-doc-section">
-            <div class="live-doc-section-title">Start or Prep a Live Meeting Doc</div>
+            <div class="live-doc-section-title">Start or Prep a Live Doc</div>
             <div class="live-doc-form-row">
               <input class="live-doc-input" id="live-doc-init-title" type="text" placeholder="Meeting title (optional)…" />
               <button class="btn btn-primary btn-sm" id="live-doc-init-btn" type="button">Start Live Doc</button>
@@ -7900,64 +7985,36 @@
               <input class="live-doc-input" id="live-doc-empty-person" type="text" placeholder="Person (e.g. Sarah)…" />
               <button class="btn btn-secondary btn-sm" id="live-doc-empty-prep-btn" type="button">Prep from Memory</button>
             </div>
-            <div class="live-doc-empty-line">Policy-authorized local memory only — sensitivity: restricted meetings are always excluded.</div>
+            <div class="live-doc-empty-line">Uses local meeting memory only — restricted meetings are always excluded.</div>
           </div>
         </div>
 
         <div id="live-doc-active-pane" hidden>
-          <div class="live-doc-autopilot-bar" id="live-doc-autopilot-bar">
-            <div class="live-doc-autopilot-info">
-              <div class="live-doc-autopilot-title-row">
-                <span>Live Autopilot Strategist</span>
-              </div>
-              <div class="live-doc-autopilot-meta" id="live-doc-autopilot-meta">Checking local strategist backend…</div>
-            </div>
-            <div class="live-doc-autopilot-controls">
-              <button class="live-doc-autopilot-toggle" id="live-doc-autopilot-toggle" type="button" aria-pressed="false" data-running="false">
-                <span class="live-doc-autopilot-dot" aria-hidden="true"></span>
-                <span id="live-doc-autopilot-toggle-label">Autopilot Off</span>
-              </button>
-              <button class="btn btn-secondary btn-sm" id="live-doc-synthesize-btn" type="button">Synthesize now</button>
-            </div>
+          <div class="live-doc-tabs" id="live-doc-phase-tabs" role="tablist" aria-label="Live Doc phases">
+            <button class="live-doc-tab" id="live-doc-tab-prep" type="button" role="tab" data-phase="prep" aria-selected="false" aria-controls="live-doc-phase-prep">
+              <span>Prep</span>
+              <span class="live-doc-tab-count" id="live-doc-tab-prep-count" hidden></span>
+            </button>
+            <button class="live-doc-tab" id="live-doc-tab-live" type="button" role="tab" data-phase="live" aria-selected="true" aria-controls="live-doc-phase-live">
+              <span>Live</span>
+              <span class="live-doc-tab-count" id="live-doc-tab-live-count" hidden></span>
+            </button>
+            <button class="live-doc-tab" id="live-doc-tab-wrapup" type="button" role="tab" data-phase="wrapup" aria-selected="false" aria-controls="live-doc-phase-wrapup">
+              <span>Wrap-up</span>
+              <span class="live-doc-tab-count" id="live-doc-tab-wrapup-count" hidden></span>
+            </button>
           </div>
 
-          <div class="live-doc-section" id="live-doc-outline-section">
-            <div class="live-doc-section-title">Live Outline</div>
-            <div class="live-doc-stack" id="live-doc-outline-box"></div>
-          </div>
-
-          <div class="live-doc-section" id="live-doc-feed-section">
-            <div class="live-doc-section-head">
-              <div class="live-doc-section-title">Live Transcript · Named Speakers</div>
-              <span class="live-doc-voice-chip" id="live-doc-voice-chip" data-active="false">Checking enrolled voices…</span>
-            </div>
-            <div class="live-doc-active-speakers" id="live-doc-active-speakers" hidden></div>
-            <div class="live-doc-feed-list" id="live-doc-feed-list"></div>
-          </div>
-
-          <div class="live-doc-section">
-            <div class="live-doc-section-title">Local Memory Prep &amp; Advice</div>
-            <div class="live-doc-form-row">
-              <input class="live-doc-input" id="live-doc-prep-topic" type="text" placeholder="Filter topic (optional)…" />
-              <input class="live-doc-input" id="live-doc-prep-person" type="text" placeholder="Filter person (optional)…" />
-              <button class="btn btn-secondary btn-sm" id="live-doc-prep-btn" type="button">Prep from Memory</button>
-            </div>
-            <div class="live-doc-stack" id="live-doc-advice-list"></div>
-          </div>
-
-          <div class="live-doc-section">
-            <div class="live-doc-section-title">Agent Proposals · Decisions &amp; Open Questions</div>
-            <div class="live-doc-stack" id="live-doc-proposals-list"></div>
-          </div>
-
-          <div class="live-doc-grid-two">
+          <!-- Phase 1: Prep (before call) -->
+          <div class="live-doc-phase-panel" id="live-doc-phase-prep" role="tabpanel" aria-labelledby="live-doc-tab-prep" hidden>
             <div class="live-doc-section">
-              <div class="live-doc-section-title">Your Notes</div>
+              <div class="live-doc-section-title">Memory Prep &amp; Context</div>
               <div class="live-doc-form-row">
-                <input class="live-doc-input" id="live-doc-note-input" type="text" placeholder="Add a note…" />
-                <button class="btn btn-secondary btn-sm" id="live-doc-note-btn" type="button">Add</button>
+                <input class="live-doc-input" id="live-doc-prep-topic" type="text" placeholder="Filter topic (optional)…" />
+                <input class="live-doc-input" id="live-doc-prep-person" type="text" placeholder="Filter person (optional)…" />
+                <button class="btn btn-secondary btn-sm" id="live-doc-prep-btn" type="button">Prep from Memory</button>
               </div>
-              <div class="live-doc-stack" id="live-doc-notes-list"></div>
+              <div class="live-doc-stack" id="live-doc-advice-list"></div>
             </div>
 
             <div class="live-doc-section">
@@ -7970,26 +8027,76 @@
             </div>
           </div>
 
-          <div class="live-doc-section">
-            <div class="live-doc-section-title">Promote Approved Record into Saved Meeting</div>
-            <div class="live-doc-form-row">
-              <select class="live-doc-select" id="live-doc-promote-target" aria-label="Target saved meeting"></select>
-              <button class="btn btn-secondary btn-sm" id="live-doc-promote-preview-btn" type="button" disabled>Preview</button>
-              <button class="btn btn-primary btn-sm" id="live-doc-promote-apply-btn" type="button" disabled>Promote</button>
-            </div>
-            <div class="live-doc-confirm-box" id="live-doc-promote-confirm" hidden>
-              <div class="live-doc-confirm-text" id="live-doc-promote-confirm-text"></div>
-              <div class="live-doc-inline-actions">
-                <button class="btn btn-primary btn-sm" id="live-doc-promote-confirm-btn" type="button">Confirm Promote</button>
-                <button class="btn btn-secondary btn-sm" id="live-doc-promote-cancel-btn" type="button">Cancel</button>
+          <!-- Phase 2: Live (during call) -->
+          <div class="live-doc-phase-panel" id="live-doc-phase-live" role="tabpanel" aria-labelledby="live-doc-tab-live">
+            <div class="live-doc-autopilot-bar" id="live-doc-autopilot-bar">
+              <div class="live-doc-autopilot-info">
+                <div class="live-doc-autopilot-title-row">
+                  <span>Auto-notes</span>
+                </div>
+                <div class="live-doc-autopilot-meta" id="live-doc-autopilot-meta">Checking local model…</div>
+              </div>
+              <div class="live-doc-autopilot-controls">
+                <button class="live-doc-autopilot-toggle" id="live-doc-autopilot-toggle" type="button" aria-pressed="false" data-running="false">
+                  <span class="live-doc-autopilot-dot" aria-hidden="true"></span>
+                  <span id="live-doc-autopilot-toggle-label">Auto-notes Off</span>
+                </button>
+                <button class="btn btn-secondary btn-sm" id="live-doc-synthesize-btn" type="button">Update now</button>
               </div>
             </div>
-            <div class="live-doc-undo-bar" id="live-doc-promote-undo-bar" hidden>
-              <span id="live-doc-promote-undo-text"></span>
-              <button class="btn btn-secondary btn-sm" id="live-doc-promote-undo-btn" type="button">Undo Promote</button>
+
+            <div class="live-doc-section" id="live-doc-outline-section">
+              <div class="live-doc-section-title">Live Outline</div>
+              <div class="live-doc-stack" id="live-doc-outline-box"></div>
             </div>
-            <div class="live-doc-empty-line">Choose the saved meeting explicitly before promoting. Merges only your notes, agenda, and accepted decisions/questions.</div>
-            <pre class="live-doc-preview" id="live-doc-promote-preview" hidden></pre>
+
+            <div class="live-doc-section">
+              <div class="live-doc-section-title">Proposals · Decisions &amp; Open Questions</div>
+              <div class="live-doc-stack" id="live-doc-proposals-list"></div>
+            </div>
+
+            <div class="live-doc-section">
+              <div class="live-doc-section-title">Your Notes</div>
+              <div class="live-doc-form-row">
+                <input class="live-doc-input" id="live-doc-note-input" type="text" placeholder="Add a note…" />
+                <button class="btn btn-secondary btn-sm" id="live-doc-note-btn" type="button">Add</button>
+              </div>
+              <div class="live-doc-stack" id="live-doc-notes-list"></div>
+            </div>
+
+            <details class="live-doc-feed-disclosure" id="live-doc-feed-section">
+              <summary class="live-doc-feed-summary">
+                <span class="live-doc-feed-summary-left">Live Transcript · Named Speakers</span>
+                <button class="live-doc-voice-chip" id="live-doc-voice-chip" type="button" data-active="false" title="Open speaker voiceprint setup">Checking voiceprints…</button>
+              </summary>
+              <div class="live-doc-active-speakers" id="live-doc-active-speakers" hidden></div>
+              <div class="live-doc-feed-list" id="live-doc-feed-list"></div>
+            </details>
+          </div>
+
+          <!-- Phase 3: Wrap-up (after call) -->
+          <div class="live-doc-phase-panel" id="live-doc-phase-wrapup" role="tabpanel" aria-labelledby="live-doc-tab-wrapup" hidden>
+            <div class="live-doc-section">
+              <div class="live-doc-section-title">Save Approved Items to Meeting</div>
+              <div class="live-doc-form-row">
+                <select class="live-doc-select" id="live-doc-promote-target" aria-label="Target saved meeting"></select>
+                <button class="btn btn-secondary btn-sm" id="live-doc-promote-preview-btn" type="button" disabled>Preview</button>
+                <button class="btn btn-primary btn-sm" id="live-doc-promote-apply-btn" type="button" disabled>Promote</button>
+              </div>
+              <div class="live-doc-confirm-box" id="live-doc-promote-confirm" hidden>
+                <div class="live-doc-confirm-text" id="live-doc-promote-confirm-text"></div>
+                <div class="live-doc-inline-actions">
+                  <button class="btn btn-primary btn-sm" id="live-doc-promote-confirm-btn" type="button">Confirm Promote</button>
+                  <button class="btn btn-secondary btn-sm" id="live-doc-promote-cancel-btn" type="button">Cancel</button>
+                </div>
+              </div>
+              <div class="live-doc-undo-bar" id="live-doc-promote-undo-bar" hidden>
+                <span id="live-doc-promote-undo-text"></span>
+                <button class="btn btn-secondary btn-sm" id="live-doc-promote-undo-btn" type="button">Undo Promote</button>
+              </div>
+              <div class="live-doc-empty-line">Choose the saved meeting explicitly before promoting. Merges only your notes, agenda, and accepted decisions/questions.</div>
+              <pre class="live-doc-preview" id="live-doc-promote-preview" hidden></pre>
+            </div>
           </div>
         </div>
       </div>
@@ -8276,10 +8383,10 @@
 
       <div class="settings-tab-panel" role="tabpanel" id="panel-capture" data-panel="capture" aria-labelledby="tab-capture">
       <section class="settings-section" id="settings-voice-section" hidden>
-        <div class="about-item-title">VOICE · EXPERIMENTAL</div>
+        <div class="about-item-title">VOICE ASSISTANT · EXPERIMENTAL</div>
         <div class="about-controls">
           <div class="about-controls-group">
-            <div class="about-controls-copy">Voice (Experimental)</div>
+            <div class="about-controls-copy">Voice Assistant (Gemini Live)</div>
             <div class="about-controls-meta">Talk with Minutes about your meetings. Early preview — may be buggy or rough around the edges. <button class="voice-key-link" id="settings-voice-feedback" type="button">Feedback welcome ↗</button></div>
           </div>
           <button class="btn btn-secondary btn-sm capture-switch" id="settings-voice-enabled" type="button" role="switch" aria-label="Voice" aria-checked="false">OFF</button>

@@ -1614,7 +1614,10 @@ fn run_inner(
         }
     }
 
-    let mut speaker_id = crate::voice::LiveSpeakerIdentifier::try_from_config(config);
+    let mut speaker_id = Some(StandaloneSpeakerId::spawn(
+        config.clone(),
+        Arc::clone(&stop_flag),
+    ));
 
     tracing::info!("live transcript session started");
 
@@ -3213,7 +3216,7 @@ fn finalize_live_utterance(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
-    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
+    speaker_id: &mut Option<StandaloneSpeakerId>,
     source: &'static str,
 ) -> bool {
     #[cfg(not(target_os = "macos"))]
@@ -3411,9 +3414,12 @@ fn finalize_on_exit(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
-    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
+    _speaker_id: &mut Option<StandaloneSpeakerId>,
     source: &'static str,
 ) {
+    // Skip optional voice identification during Stop/exit finalization so WAV
+    // sealing and stop return immediately even if ONNX is loading or busy.
+    let mut skip_speaker_id: Option<StandaloneSpeakerId> = None;
     if !finalize_live_utterance(
         writer,
         apple_live_enabled,
@@ -3425,7 +3431,7 @@ fn finalize_on_exit(
         config,
         streaming,
         whisper_ctx,
-        speaker_id,
+        &mut skip_speaker_id,
         source,
     ) {
         tracing::error!(
@@ -3444,7 +3450,7 @@ fn finalize_live_utterance(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
-    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
+    speaker_id: &mut Option<StandaloneSpeakerId>,
     source: &'static str,
 ) -> bool {
     #[cfg(target_os = "macos")]
@@ -3549,9 +3555,12 @@ fn finalize_on_exit(
     config: &Config,
     streaming: &mut StreamingWhisper,
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
-    speaker_id: &mut Option<crate::voice::LiveSpeakerIdentifier>,
+    _speaker_id: &mut Option<StandaloneSpeakerId>,
     source: &'static str,
 ) {
+    // Skip optional voice identification during Stop/exit finalization so WAV
+    // sealing and stop return immediately even if ONNX is loading or busy.
+    let mut skip_speaker_id: Option<StandaloneSpeakerId> = None;
     if !finalize_live_utterance(
         writer,
         apple_live_enabled,
@@ -3561,7 +3570,7 @@ fn finalize_on_exit(
         config,
         streaming,
         whisper_ctx,
-        speaker_id,
+        &mut skip_speaker_id,
         source,
     ) {
         tracing::error!(
@@ -3657,6 +3666,28 @@ const SIDECAR_SPEAKER_ID_POLL_SLICE: Duration = Duration::from_millis(25);
 struct SidecarSpeakerIdRequest {
     samples: Vec<f32>,
     reply: std::sync::mpsc::SyncSender<Option<String>>,
+}
+
+/// Detached, bounded speaker-ID wrapper for standalone `minutes live` sessions
+/// so neither session startup nor utterance finalization blocks on ONNX.
+#[cfg(feature = "whisper")]
+struct StandaloneSpeakerId {
+    worker: SidecarSpeakerIdWorker,
+    stop_flag: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "whisper")]
+impl StandaloneSpeakerId {
+    fn spawn(config: Config, stop_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            worker: SidecarSpeakerIdWorker::spawn(config),
+            stop_flag,
+        }
+    }
+
+    fn identify(&mut self, samples: &[f32]) -> Option<String> {
+        self.worker.identify_bounded(samples, &self.stop_flag)
+    }
 }
 
 /// Detached, bounded helper that isolates optional ONNX voice matching from the

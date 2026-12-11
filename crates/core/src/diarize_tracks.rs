@@ -701,19 +701,19 @@ mod tests {
 
     #[test]
     fn outlier_shard_abstains_on_ambiguous_tie_between_major_clusters() {
-        // Two major speakers A=[1,0,0] and B=[0,1,0] with >= 15 total obs so
-        // shard consolidation activates.
+        // Two major speakers A=[1,0,0] and B=[0,1,0] with enough speech that a
+        // 1-observation cluster is < 3% of total clean speech (an outlier shard).
         let mut obs = Vec::new();
-        for w in 0..8 {
+        for w in 0..20 {
             obs.push(observation(&[1.0, 0.0, 0.0], w));
         }
-        for w in 8..16 {
+        for w in 20..40 {
             obs.push(observation(&[0.0, 1.0, 0.0], w));
         }
         // Shard observation equidistant between A and B (sim=0.30 to both,
         // third orthogonal component so it forms its own outlier shard).
         let tied_shard_idx = obs.len();
-        obs.push(observation(&[0.30, 0.30, 0.9055], 20));
+        obs.push(observation(&[0.30, 0.30, 0.9055], 50));
 
         let clustered = cluster_embeddings(&obs, 0.45, 64, || false).unwrap();
         let refined = refine_and_assign_short_turns(&obs, &[], clustered);

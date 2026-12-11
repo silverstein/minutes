@@ -1,4 +1,4 @@
-/* Live Meeting Doc ("Living War Room") desktop modal controller.
+/* Live Meeting Doc docked side panel controller.
  * All storage, allowlist checks, restricted-meeting exclusion, and idempotent
  * promotion live in minutes-core; this script only renders and invokes Tauri
  * commands using safe textContent DOM construction. */
@@ -7,6 +7,7 @@
 
   const $ = (id) => document.getElementById(id);
   const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+  const GUIDE_DISMISSED_KEY = 'minutes_live_doc_guide_dismissed';
 
   let currentDoc = null;
   let currentGrants = null;
@@ -16,6 +17,8 @@
   let bgPollTimer = null;
   let meetingsLoaded = false;
   let pendingPromoteTarget = null;
+  let pendingPromoteConfirm = null;
+  let lastPromoted = null;
   let feedRequestSeq = 0;
 
   const overlay = () => $('live-doc-overlay');
@@ -37,6 +40,59 @@
     el.dataset.error = String(Boolean(isError));
   }
 
+  function isGuideDismissed() {
+    try {
+      return window.localStorage?.getItem(GUIDE_DISMISSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function dismissGuide() {
+    try {
+      window.localStorage?.setItem(GUIDE_DISMISSED_KEY, '1');
+    } catch {
+      // Non-fatal in restricted storage environments.
+    }
+    const el = $('live-doc-guide');
+    if (el) el.hidden = true;
+  }
+
+  function syncGuideVisibility() {
+    const el = $('live-doc-guide');
+    if (el) el.hidden = isGuideDismissed();
+  }
+
+  function syncPromoteButtons() {
+    const select = $('live-doc-promote-target');
+    const hasTarget = Boolean(select && select.value);
+    const previewBtn = $('live-doc-promote-preview-btn');
+    const applyBtn = $('live-doc-promote-apply-btn');
+    if (previewBtn) previewBtn.disabled = busy || !hasTarget;
+    if (applyBtn) applyBtn.disabled = busy || !hasTarget;
+  }
+
+  function clearPromoteConfirm() {
+    pendingPromoteConfirm = null;
+    const box = $('live-doc-promote-confirm');
+    if (box) box.hidden = true;
+  }
+
+  function renderUndoBar() {
+    const bar = $('live-doc-promote-undo-bar');
+    const textEl = $('live-doc-promote-undo-text');
+    if (!bar) return;
+    if (!lastPromoted?.path) {
+      bar.hidden = true;
+      if (textEl) textEl.textContent = '';
+      return;
+    }
+    if (textEl) {
+      textEl.textContent = `Promoted into ${lastPromoted.label}.`;
+    }
+    bar.hidden = false;
+  }
+
   function setBusy(next) {
     busy = next;
     for (const id of [
@@ -44,8 +100,8 @@
       'live-doc-prep-btn',
       'live-doc-note-btn',
       'live-doc-agenda-btn',
-      'live-doc-promote-preview-btn',
-      'live-doc-promote-apply-btn',
+      'live-doc-promote-confirm-btn',
+      'live-doc-promote-undo-btn',
       'btn-live-doc-refresh',
       'live-doc-autopilot-toggle',
       'live-doc-synthesize-btn',
@@ -53,6 +109,7 @@
       const el = $(id);
       if (el) el.disabled = busy;
     }
+    syncPromoteButtons();
   }
 
   function pendingCount(doc) {
@@ -274,7 +331,29 @@
     const running = Boolean(status.running);
     const available = Boolean(status.backendAvailable);
     const docFrozen = Boolean(currentDoc?.frozen);
+    const externalOwner = status.externalOwner ? String(status.externalOwner).trim() : '';
 
+    if (externalOwner) {
+      const ownerTag = externalOwner.toLowerCase() === 'cli'
+        ? 'CLI'
+        : externalOwner;
+      toggle.setAttribute('aria-pressed', 'true');
+      toggle.dataset.running = 'true';
+      toggle.dataset.external = 'true';
+      toggle.disabled = true;
+      if (toggleLabel) {
+        toggleLabel.textContent = `Running (${ownerTag})`;
+      }
+      if (synthBtn) {
+        synthBtn.disabled = busy || running || docFrozen || !available;
+      }
+      meta.dataset.error = 'false';
+      const pidNote = status.externalPid ? ` (PID ${status.externalPid})` : '';
+      meta.textContent = `Autopilot is already running via ${ownerTag}${pidNote} — stop that instance before toggling here.`;
+      return;
+    }
+
+    delete toggle.dataset.external;
     toggle.setAttribute('aria-pressed', enabled ? 'true' : 'false');
     toggle.dataset.running = running ? 'true' : 'false';
     toggle.disabled = busy || docFrozen || (!enabled && !available);
@@ -332,16 +411,32 @@
       row.className = 'live-doc-card';
 
       const authorId = card.author_agent || 'memory';
+      const head = document.createElement('div');
+      head.className = 'live-doc-card-head';
+
+      const pill = document.createElement('span');
+      pill.className = 'live-doc-pill';
       if (authorId === 'minutes-speaker-memory') {
-        const head = document.createElement('div');
-        head.className = 'live-doc-card-head';
-        const pill = document.createElement('span');
-        pill.className = 'live-doc-pill';
         pill.dataset.kind = 'speaker-memory';
         pill.textContent = 'Speaker Memory';
-        head.appendChild(pill);
-        row.appendChild(head);
+      } else if (authorId === 'minutes-memory-prep') {
+        pill.textContent = 'Memory Prep';
+      } else if (authorId === 'minutes-memory') {
+        pill.textContent = 'Memory Callback';
+      } else {
+        pill.textContent = 'Advice';
       }
+      head.appendChild(pill);
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'btn btn-secondary btn-sm';
+      dismissBtn.textContent = 'Dismiss';
+      dismissBtn.setAttribute('aria-label', `Dismiss advice card ${card.id || ''}`.trim());
+      dismissBtn.addEventListener('click', () => handleDecide('advice', card.id, 'dismiss'));
+      head.appendChild(dismissBtn);
+
+      row.appendChild(head);
 
       const body = document.createElement('div');
       body.className = 'live-doc-card-text';
@@ -564,25 +659,28 @@
       const prev = select.value;
       clearChildren(select);
       const list = Array.isArray(meetings) ? meetings : [];
-      if (list.length === 0) {
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = 'No saved meetings found yet';
-        select.appendChild(opt);
-        return;
-      }
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = list.length === 0
+        ? 'No saved meetings found yet'
+        : 'Choose a saved meeting…';
+      select.appendChild(placeholder);
       for (const m of list) {
         if (!m?.path) continue;
         const opt = document.createElement('option');
         opt.value = m.path;
         const dateStr = typeof m.date === 'string' ? m.date.slice(0, 10) : '';
+        opt.dataset.date = dateStr;
         opt.textContent = dateStr ? `${dateStr} · ${m.title || m.path}` : (m.title || m.path);
         select.appendChild(opt);
       }
       if (prev && Array.from(select.options).some((o) => o.value === prev)) {
         select.value = prev;
+      } else {
+        select.value = '';
       }
       meetingsLoaded = true;
+      syncPromoteButtons();
     } catch (err) {
       setStatus(`Could not load saved meetings: ${String(err)}`, true);
     }
@@ -591,6 +689,22 @@
   function renderAgentGrants(grants) {
     currentGrants = grants || null;
     const container = $('live-doc-agent-grants');
+    const warnEl = $('live-doc-grants-warnings');
+    if (warnEl) {
+      clearChildren(warnEl);
+      const warnings = Array.isArray(grants?.warnings) ? grants.warnings : [];
+      if (warnings.length === 0) {
+        warnEl.hidden = true;
+      } else {
+        for (const w of warnings) {
+          const line = document.createElement('div');
+          const suggestion = w.suggestion ? ` — did you mean "${w.suggestion}"?` : '';
+          line.textContent = `agents.allow line ${w.line}: unknown capability "${w.scope}" for ${w.agent}${suggestion}`;
+          warnEl.appendChild(line);
+        }
+        warnEl.hidden = false;
+      }
+    }
     if (!container) return;
     clearChildren(container);
     const list = Array.isArray(grants?.agents) ? grants.agents : [];
@@ -662,6 +776,13 @@
 
   async function handleToggleAutopilot() {
     if (busy) return;
+    if (currentAutopilot?.externalOwner) {
+      setStatus(
+        `Autopilot is already running via ${String(currentAutopilot.externalOwner).toUpperCase()} — stop that instance first.`,
+        true
+      );
+      return;
+    }
     const nextEnabled = !Boolean(currentAutopilot?.enabled);
     setBusy(true);
     try {
@@ -669,11 +790,15 @@
         enabled: nextEnabled,
       });
       renderAutopilotStatus(status);
-      setStatus(
-        nextEnabled
-          ? 'Live Autopilot enabled — quietly updating outline, agenda & cited proposals as speech arrives.'
-          : 'Live Autopilot paused.'
-      );
+      if (status?.lastError && nextEnabled && !status.enabled) {
+        setStatus(status.lastError, true);
+      } else {
+        setStatus(
+          status?.enabled
+            ? 'Live Autopilot enabled — quietly updating outline, agenda & cited proposals as speech arrives.'
+            : 'Live Autopilot paused.'
+        );
+      }
     } catch (err) {
       setStatus(`Could not update Live Autopilot: ${String(err)}`, true);
     } finally {
@@ -793,11 +918,13 @@
       });
       renderDoc(res.doc);
       const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
-      setStatus(
-        added > 0
-          ? `Seeded ${added} cited local-memory card(s) (restricted meetings excluded).`
-          : 'No new matching local-memory cards found (existing cards already seeded or none matched).'
-      );
+      if (added > 0) {
+        setStatus(`Seeded ${added} cited local-memory card(s) (restricted meetings excluded).`);
+      } else if (person) {
+        setStatus(`No prior history found for ${person}; nothing seeded.`);
+      } else {
+        setStatus('No new matching local-memory cards found (existing cards already seeded or none matched).');
+      }
       if (!meetingsLoaded) await populatePromoteTargets();
     } catch (err) {
       setStatus(String(err), true);
@@ -852,7 +979,8 @@
         action,
       });
       renderDoc(doc);
-      setStatus(`${action === 'accept' ? 'Accepted' : 'Dismissed'} ${section.slice(0, -1)} ${itemId}.`);
+      const label = section === 'advice' ? 'advice card' : section.slice(0, -1);
+      setStatus(`${action === 'accept' ? 'Accepted' : 'Dismissed'} ${label} ${itemId}.`);
     } catch (err) {
       setStatus(String(err), true);
     } finally {
@@ -860,14 +988,59 @@
     }
   }
 
+  function selectedPromoteOption() {
+    const select = $('live-doc-promote-target');
+    if (!select || !select.value) return null;
+    const opt = Array.from(select.options || []).find((o) => o.value === select.value);
+    const label = opt?.textContent || select.value.split(/[\\/]/).pop() || select.value;
+    const dateFromOpt = opt?.dataset?.date || '';
+    const fileMatch = (select.value.split(/[\\/]/).pop() || '').match(/^(\d{4}-\d{2}-\d{2})/);
+    const targetDate = dateFromOpt || (fileMatch ? fileMatch[1] : '');
+    return { path: select.value, label, targetDate };
+  }
+
+  function requestPromoteApply() {
+    if (busy) return;
+    const target = selectedPromoteOption();
+    if (!target) {
+      setStatus('Select a saved meeting file to promote into.', true);
+      return;
+    }
+    const confirmBox = $('live-doc-promote-confirm');
+    const confirmText = $('live-doc-promote-confirm-text');
+    if (!confirmBox || !confirmText) {
+      void handlePromote(false);
+      return;
+    }
+    const docDate = typeof currentDoc?.created_at === 'string'
+      ? currentDoc.created_at.slice(0, 10)
+      : '';
+    const dateMismatch = Boolean(docDate && target.targetDate && target.targetDate !== docDate);
+    const reasons = [];
+    if (dateMismatch) {
+      reasons.push(`That file is from ${target.targetDate}, while this live doc started ${docDate}.`);
+    }
+    if (currentDoc && !currentDoc.frozen) {
+      reasons.push('This live session is still active (not frozen yet).');
+    }
+    const count = promotableCount(currentDoc);
+    const lead = `Merge ${count} approved item${count === 1 ? '' : 's'} into "${target.label}"?`;
+    confirmText.textContent = reasons.length > 0 ? `${lead} ${reasons.join(' ')}` : lead;
+    pendingPromoteConfirm = target;
+    confirmBox.hidden = false;
+  }
+
   async function handlePromote(dryRun) {
     if (busy) return;
-    const select = $('live-doc-promote-target');
+    const target = selectedPromoteOption();
     const previewEl = $('live-doc-promote-preview');
-    const path = select ? select.value : '';
+    const path = target?.path || '';
     if (!path) {
       setStatus('Select a saved meeting file to promote into.', true);
       return;
+    }
+    if (dryRun) {
+      clearPromoteConfirm();
     }
     setBusy(true);
     setStatus(dryRun ? 'Building approved-record preview…' : 'Promoting approved record…');
@@ -883,8 +1056,15 @@
           `Preview ready: ${res.notesCount} note(s), ${res.agendaCount} agenda item(s), ${res.acceptedDecisions} accepted decision(s), ${res.acceptedQuestions} accepted question(s).`
         );
       } else {
+        clearPromoteConfirm();
         if (res.wrote) {
           hidePromoteNudge();
+          lastPromoted = {
+            path: res.path || path,
+            label: target.label,
+            previousApprovedBlock: res.previousApprovedBlock ?? null,
+          };
+          renderUndoBar();
         }
         setStatus(
           res.wrote
@@ -899,10 +1079,38 @@
     }
   }
 
+  async function handleUndoPromote() {
+    if (busy || !lastPromoted?.path) return;
+    const target = lastPromoted;
+    setBusy(true);
+    setStatus(`Undoing promote in ${target.label}…`);
+    try {
+      const undone = await invoke('cmd_meeting_doc_undo_promote', {
+        path: target.path,
+        previousApprovedBlock: target.previousApprovedBlock ?? null,
+      });
+      lastPromoted = null;
+      renderUndoBar();
+      setStatus(
+        undone
+          ? `Undid promote in ${target.label}.`
+          : `No promoted block remained in ${target.label}.`
+      );
+    } catch (err) {
+      setStatus(`Could not undo promote: ${String(err)}`, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function openModal() {
     const ov = overlay();
     if (!ov) return;
     ov.classList.add('active');
+    document.body?.classList?.add('live-doc-open');
+    openBtn()?.setAttribute('aria-pressed', 'true');
+    syncGuideVisibility();
+    clearPromoteConfirm();
     const previewEl = $('live-doc-promote-preview');
     if (previewEl) previewEl.hidden = true;
     await refreshDoc(false);
@@ -926,9 +1134,20 @@
     const ov = overlay();
     if (!ov) return;
     ov.classList.remove('active');
+    document.body?.classList?.remove('live-doc-open');
+    openBtn()?.setAttribute('aria-pressed', 'false');
+    clearPromoteConfirm();
     if (openPollTimer) {
       clearInterval(openPollTimer);
       openPollTimer = null;
+    }
+  }
+
+  function togglePanel() {
+    if (overlay()?.classList.contains('active')) {
+      closeModal();
+    } else {
+      void openModal();
     }
   }
 
@@ -1000,6 +1219,7 @@
         select.insertBefore(opt, select.firstChild);
       }
       select.value = chosen;
+      syncPromoteButtons();
       if (typeof select.scrollIntoView === 'function') {
         select.scrollIntoView({ block: 'nearest' });
       }
@@ -1010,15 +1230,13 @@
   }
 
   function wire() {
-    openBtn()?.addEventListener('click', openModal);
-    liveOpenBtn()?.addEventListener('click', openModal);
+    openBtn()?.addEventListener('click', togglePanel);
+    liveOpenBtn()?.addEventListener('click', togglePanel);
     $('btn-live-doc-close')?.addEventListener('click', closeModal);
     $('btn-live-doc-refresh')?.addEventListener('click', () => refreshDoc(false));
+    $('btn-live-doc-guide-dismiss')?.addEventListener('click', dismissGuide);
     $('btn-live-doc-promote-review')?.addEventListener('click', () => reviewAndPromote());
     $('btn-live-doc-promote-dismiss')?.addEventListener('click', hidePromoteNudge);
-    overlay()?.addEventListener('click', (e) => {
-      if (e.target === overlay()) closeModal();
-    });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && overlay()?.classList.contains('active')) {
         closeModal();
@@ -1032,11 +1250,7 @@
         e.key.toLowerCase() === 'd'
       ) {
         if (typeof e.preventDefault === 'function') e.preventDefault();
-        if (overlay()?.classList.contains('active')) {
-          closeModal();
-        } else {
-          void openModal();
-        }
+        togglePanel();
       }
     });
 
@@ -1059,8 +1273,19 @@
         handleAddAgenda();
       }
     });
+    $('live-doc-promote-target')?.addEventListener('change', () => {
+      clearPromoteConfirm();
+      syncPromoteButtons();
+    });
     $('live-doc-promote-preview-btn')?.addEventListener('click', () => handlePromote(true));
-    $('live-doc-promote-apply-btn')?.addEventListener('click', () => handlePromote(false));
+    $('live-doc-promote-apply-btn')?.addEventListener('click', requestPromoteApply);
+    $('live-doc-promote-confirm-btn')?.addEventListener('click', () => {
+      if (pendingPromoteConfirm) {
+        void handlePromote(false);
+      }
+    });
+    $('live-doc-promote-cancel-btn')?.addEventListener('click', clearPromoteConfirm);
+    $('live-doc-promote-undo-btn')?.addEventListener('click', handleUndoPromote);
 
     // Gentle background badge refresh; never interferes with capture.
     refreshDoc(true);

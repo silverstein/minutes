@@ -15,8 +15,8 @@ use minutes_core::live_strategist::{
     StrategistError, StrategistRunOptions, StrategistRunReport,
 };
 use minutes_core::meeting_doc::{
-    build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
-    SectionKind, TranscriptInitPolicy, UserDecisionAction,
+    build_memory_prep_cards, AutopilotLease, MeetingDoc, MeetingDocError, MeetingDocStore,
+    MemoryPrepCard, SectionKind, TranscriptInitPolicy, UserDecisionAction,
 };
 use minutes_core::ollama::CancelToken;
 use minutes_core::pid;
@@ -52,6 +52,8 @@ pub struct AgentGrantStatus {
 pub struct AgentGrantsResponse {
     pub allowlist_path: String,
     pub agents: Vec<AgentGrantStatus>,
+    #[serde(default)]
+    pub warnings: Vec<events::AllowlistScopeWarning>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +77,8 @@ pub struct MeetingDocPromoteResponse {
     pub accepted_questions: usize,
     pub notes_count: usize,
     pub agenda_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_approved_block: Option<String>,
 }
 
 fn active_live_session_id() -> Option<String> {
@@ -228,13 +232,9 @@ fn prep_in_store(
         .map_err(|e| e.to_string())?;
         push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
     } else {
-        // Multi-attendee / calendar prep: pull topic-scoped context first, then
-        // per-attendee open commitments & conflicts across past meetings.
-        if let Some(topic_str) = clean_topic.as_deref() {
-            let topic_batch = build_memory_prep_cards(config, Some(topic_str), None, bounded_limit)
-                .map_err(|e| e.to_string())?;
-            push_unique_cards(&mut cards, &mut seen_cards, topic_batch, bounded_limit);
-        }
+        // Multi-attendee / calendar prep: scope every lookup to the named
+        // attendees so a call with someone who has no prior history never
+        // pulls in unrelated global decision conflicts.
         for attendee in &clean_people {
             if cards.len() >= bounded_limit {
                 break;
@@ -243,6 +243,21 @@ fn prep_in_store(
                 build_memory_prep_cards(config, None, Some(attendee.as_str()), bounded_limit)
                     .map_err(|e| e.to_string())?;
             push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+        }
+        if let Some(topic_str) = clean_topic.as_deref() {
+            for attendee in &clean_people {
+                if cards.len() >= bounded_limit {
+                    break;
+                }
+                let batch = build_memory_prep_cards(
+                    config,
+                    Some(topic_str),
+                    Some(attendee.as_str()),
+                    bounded_limit,
+                )
+                .map_err(|e| e.to_string())?;
+                push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+            }
         }
     }
 
@@ -263,21 +278,31 @@ fn decide_in_store(
     item_id: &str,
     action: &str,
 ) -> Result<MeetingDoc, String> {
-    let section_kind = match section.trim().to_ascii_lowercase().as_str() {
-        "decisions" => SectionKind::Decisions,
-        "questions" => SectionKind::Questions,
-        other => {
-            return Err(format!(
-                "unsupported proposal section '{other}' (expected decisions or questions)"
-            ))
-        }
-    };
+    let section_raw = section.trim().to_ascii_lowercase();
     let decision_action = match action.trim().to_ascii_lowercase().as_str() {
         "accept" => UserDecisionAction::Accept,
         "dismiss" => UserDecisionAction::Dismiss,
         other => {
             return Err(format!(
                 "unsupported proposal action '{other}' (expected accept or dismiss)"
+            ))
+        }
+    };
+    if section_raw == "advice" {
+        if decision_action != UserDecisionAction::Dismiss {
+            return Err("advice cards only support dismiss".to_string());
+        }
+        let outcome = store
+            .dismiss_advice(None, item_id.trim())
+            .map_err(|e| e.to_string())?;
+        return Ok(outcome.doc);
+    }
+    let section_kind = match section_raw.as_str() {
+        "decisions" => SectionKind::Decisions,
+        "questions" => SectionKind::Questions,
+        other => {
+            return Err(format!(
+                "unsupported proposal section '{other}' (expected decisions, questions, or advice)"
             ))
         }
     };
@@ -308,7 +333,18 @@ fn promote_in_store(
         accepted_questions: promoted.promoted_questions,
         notes_count: promoted.promoted_notes,
         agenda_count: promoted.promoted_agenda,
+        previous_approved_block: promoted.previous_approved_block,
     })
+}
+
+fn undo_promote_in_store(
+    config: &Config,
+    raw_path: &str,
+    previous_approved_block: Option<&str>,
+) -> Result<bool, String> {
+    let target = validate_meeting_target_in_dir(raw_path, &config.output_dir)?;
+    MeetingDocStore::undo_promote_in_meeting_file(&target, previous_approved_block)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -456,9 +492,12 @@ fn read_agent_grants(allowlist_path: &Path) -> Result<AgentGrantsResponse, Strin
         }
     }
 
+    let warnings = events::validate_agents_allowlist(allowlist_path).unwrap_or_default();
+
     Ok(AgentGrantsResponse {
         allowlist_path: allowlist_path.to_string_lossy().into_owned(),
         agents,
+        warnings,
     })
 }
 
@@ -560,6 +599,15 @@ pub fn cmd_meeting_doc_promote(
 }
 
 #[tauri::command]
+pub fn cmd_meeting_doc_undo_promote(
+    path: String,
+    previous_approved_block: Option<String>,
+) -> Result<bool, String> {
+    let config = Config::load();
+    undo_promote_in_store(&config, &path, previous_approved_block.as_deref())
+}
+
+#[tauri::command]
 pub fn cmd_meeting_doc_get_agent_grants() -> Result<AgentGrantsResponse, String> {
     read_agent_grants(&events::agents_allowlist_path())
 }
@@ -654,6 +702,7 @@ struct AutopilotInner {
     last_error: Option<String>,
     cached_probe: Option<(Instant, StrategistBackendInfo)>,
     active_cancel: Option<CancelToken>,
+    lease: Option<AutopilotLease>,
 }
 
 impl AutopilotInner {
@@ -747,6 +796,10 @@ pub struct AutopilotStatusResponse {
     pub last_run_at: Option<String>,
     pub last_summary: Option<String>,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -789,6 +842,14 @@ impl LiveAutopilotState {
         let info = self.probe_cached(force_probe);
         let store = MeetingDocStore::default_store();
         let (doc_session, transcript) = read_scoped_live_transcript_snapshot(&store, 1);
+        let enabled_local = self.enabled.load(Ordering::Acquire);
+        let external_lease = if enabled_local {
+            None
+        } else {
+            store
+                .inspect_autopilot_lease()
+                .filter(|lease| lease.pid != std::process::id())
+        };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.sync_rollover(
             doc_session.as_deref(),
@@ -796,7 +857,7 @@ impl LiveAutopilotState {
             transcript.max_line,
         );
         AutopilotStatusResponse {
-            enabled: self.enabled.load(Ordering::Acquire),
+            enabled: enabled_local,
             running: guard.running,
             backend_provider: info.provider,
             backend_model: info.model,
@@ -808,6 +869,8 @@ impl LiveAutopilotState {
             last_run_at: guard.last_run_at.map(|t| t.to_rfc3339()),
             last_summary: guard.last_summary.clone(),
             last_error: guard.last_error.clone(),
+            external_owner: external_lease.as_ref().map(|l| l.source.clone()),
+            external_pid: external_lease.as_ref().map(|l| l.pid),
         }
     }
 
@@ -914,7 +977,31 @@ impl LiveAutopilotState {
         if !enabled {
             self.enabled.store(false, Ordering::Release);
             self.cancel_in_flight();
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.lease = None;
+            }
             return self.snapshot(false);
+        }
+
+        let store = MeetingDocStore::default_store();
+        let doc_session = store.load(None).ok().map(|d| d.session_id);
+        let needs_lease = self.inner.lock().map(|g| g.lease.is_none()).unwrap_or(true);
+        if needs_lease {
+            match store.try_acquire_autopilot_lease("desktop", doc_session.as_deref()) {
+                Ok(lease) => {
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.lease = Some(lease);
+                        guard.last_error = None;
+                    }
+                }
+                Err(err) => {
+                    self.enabled.store(false, Ordering::Release);
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.last_error = Some(err.to_string());
+                    }
+                    return self.snapshot(false);
+                }
+            }
         }
 
         self.enabled.store(true, Ordering::Release);
@@ -991,6 +1078,9 @@ impl LiveAutopilotState {
 
         if let Ok(mut guard) = self.inner.lock() {
             guard.worker_alive = false;
+            if !self.enabled.load(Ordering::Acquire) {
+                guard.lease = None;
+            }
         }
     }
 }
@@ -1500,5 +1590,93 @@ mod tests {
         let scoped_live = scope_snapshot_to_doc(live_snap, Some(&doc), &owner_active);
         assert_eq!(scoped_live.total_lines, 3);
         assert_eq!(scoped_live.tail_lines.len(), 1);
+    }
+
+    #[test]
+    fn prep_with_unknown_person_seeds_nothing_and_advice_dismiss_and_undo_promote_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).unwrap();
+
+        // Create two meetings involving Bob (NOT Jerry) with a real decision conflict.
+        std::fs::write(
+            meetings_dir.join("2026-04-01-bob-1.md"),
+            "---\ntitle: Pricing Sync\ntype: meeting\ndate: 2026-04-01T10:00:00Z\nduration: 20m\nattendees:\n  - Bob\ndecisions:\n  - text: \"Keep Starter plan free forever\"\n    topic: pricing\n---\n\nPricing discussion with Bob.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-04-05-bob-2.md"),
+            "---\ntitle: Pricing Sync\ntype: meeting\ndate: 2026-04-05T10:00:00Z\nduration: 20m\nattendees:\n  - Bob\ndecisions:\n  - text: \"Charge $29 monthly for Starter plan\"\n    topic: pricing\n---\n\nPricing change with Bob.\n",
+        )
+        .unwrap();
+
+        let store = test_store(dir.path());
+        let config = Config {
+            output_dir: meetings_dir.clone(),
+            ..Default::default()
+        };
+
+        // Prepping for Jerry (who has zero history) even with a matching topic
+        // must NOT leak Bob's unrelated pricing conflict!
+        let jerry_prep = prep_in_store(
+            &store,
+            &config,
+            Some("Pricing Sync with Jerry".into()),
+            Some("pricing".into()),
+            None,
+            Some(vec!["Jerry".into()]),
+            Some(6),
+        )
+        .unwrap();
+        assert_eq!(jerry_prep.advice_added, 0);
+        assert_eq!(jerry_prep.questions_proposed, 0);
+        assert!(jerry_prep.doc.advice.cards.is_empty());
+
+        // Prepping for Bob DOES seed the conflict, and dismissing the advice card works.
+        let bob_prep = prep_in_store(
+            &store,
+            &config,
+            None,
+            None,
+            Some("Bob".into()),
+            None,
+            Some(6),
+        )
+        .unwrap();
+        assert!(bob_prep.advice_added >= 1);
+        let card_id = bob_prep.doc.advice.cards[0].id.clone();
+        let after_dismiss = decide_in_store(&store, "advice", &card_id, "dismiss").unwrap();
+        assert!(after_dismiss.advice.cards.iter().all(|c| c.id != card_id));
+
+        // Promote + Undo Promote round-trip via desktop helpers.
+        store.append_user_note(None, "Check renewal", None).unwrap();
+        let target = meetings_dir.join("2026-04-05-bob-2.md");
+        let original = std::fs::read_to_string(&target).unwrap();
+        let promoted = promote_in_store(&store, &config, &target.to_string_lossy(), false).unwrap();
+        assert!(promoted.wrote);
+        assert!(promoted.previous_approved_block.is_none());
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("Check renewal"));
+
+        let undone = undo_promote_in_store(
+            &config,
+            &target.to_string_lossy(),
+            promoted.previous_approved_block.as_deref(),
+        )
+        .unwrap();
+        assert!(undone);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+
+        // Agent allowlist warnings surface typos with nearest-match suggestion.
+        let typo_allow = dir.path().join("typo.allow");
+        std::fs::write(&typo_allow, "claude: live_doc.decision\n").unwrap();
+        let grants = read_agent_grants(&typo_allow).unwrap();
+        assert_eq!(grants.warnings.len(), 1);
+        assert_eq!(grants.warnings[0].scope, "live_doc.decision");
+        assert_eq!(
+            grants.warnings[0].suggestion.as_deref(),
+            Some("live_doc.decisions")
+        );
     }
 }

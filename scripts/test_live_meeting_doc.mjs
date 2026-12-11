@@ -84,6 +84,7 @@ function makeHarness(handlers = {}) {
 
   const document = new Target();
   document.readyState = "complete";
+  document.body = new Element("body");
   const get = (id) => {
     if (!elements.has(id)) {
       const tag = id === "live-doc-promote-target" ? "select" : "div";
@@ -94,7 +95,14 @@ function makeHarness(handlers = {}) {
   document.getElementById = get;
   document.createElement = (tag) => new Element(tag);
 
-  const window = {};
+  const storage = new Map();
+  const window = {
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+  };
   window.__TAURI__ = {
     core: {
       invoke: async (cmd, args) => {
@@ -132,6 +140,7 @@ function sampleDoc(overrides = {}) {
     schema_version: 1,
     session_id: "sess-1",
     title: "Q2 Pricing Sync",
+    created_at: "2026-04-10T09:00:00Z",
     revision: 3,
     frozen: false,
     notes: { rev: 1, entries: [{ id: "n1", text: "Customer wants annual", elapsed: "02:15" }] },
@@ -211,7 +220,9 @@ test("Live Doc badge reflects pending proposals and modal runs prep, accept, not
       acceptedQuestions: 0,
       notesCount: 2,
       agendaCount: 2,
+      previousApprovedBlock: null,
     }),
+    cmd_meeting_doc_undo_promote: () => true,
   });
 
   await flush();
@@ -219,13 +230,23 @@ test("Live Doc badge reflects pending proposals and modal runs prep, accept, not
   assert.equal(get("live-doc-badge").textContent, "1");
   assert.equal(window.MinutesLiveDoc.pendingCount(), 1);
 
-  // Open modal via header button
+  // Open docked panel via header button — never auto-selects a saved meeting (#1533)
   await get("btn-live-doc-open").emit("click");
   await flush();
   assert.equal(get("live-doc-overlay").classList.contains("active"), true);
+  assert.equal(document.body.classList.contains("live-doc-open"), true);
+  assert.equal(get("btn-live-doc-open").getAttribute("aria-pressed"), "true");
   assert.equal(get("live-doc-active-pane").hidden, false);
   assert.equal(get("live-doc-empty-pane").hidden, true);
-  assert.equal(get("live-doc-promote-target").value, "/meetings/2026-04-10-pricing.md");
+  assert.equal(get("live-doc-promote-target").value, "");
+  assert.equal(get("live-doc-promote-preview-btn").disabled, true);
+  assert.equal(get("live-doc-promote-apply-btn").disabled, true);
+
+  // Explicitly choose a target meeting -> Preview & Promote unlock
+  get("live-doc-promote-target").value = "/meetings/2026-04-10-pricing.md";
+  await get("live-doc-promote-target").emit("change");
+  assert.equal(get("live-doc-promote-preview-btn").disabled, false);
+  assert.equal(get("live-doc-promote-apply-btn").disabled, false);
 
   // Prep from Memory passes topic & person
   get("live-doc-prep-topic").value = "pricing";
@@ -258,7 +279,7 @@ test("Live Doc badge reflects pending proposals and modal runs prep, accept, not
   await flush();
   assert.equal(get("live-doc-agenda-list").children.length, 2);
 
-  // Preview and then Promote approved record
+  // Preview and then Promote (requires explicit Confirm Promote click!)
   await get("live-doc-promote-preview-btn").emit("click");
   await flush();
   assert.equal(get("live-doc-promote-preview").hidden, false);
@@ -266,12 +287,32 @@ test("Live Doc badge reflects pending proposals and modal runs prep, accept, not
 
   await get("live-doc-promote-apply-btn").emit("click");
   await flush();
+  assert.equal(get("live-doc-promote-confirm").hidden, false);
+  assert.equal(calls.some((c) => c.cmd === "cmd_meeting_doc_promote" && c.args.dryRun === false), false);
+
+  await get("live-doc-promote-confirm-btn").emit("click");
+  await flush();
   assert.ok(calls.some((c) => c.cmd === "cmd_meeting_doc_promote" && c.args.dryRun === false));
   assert.match(get("live-doc-status").textContent, /Promoted approved record into 2026-04-10-pricing\.md/);
+  assert.equal(get("live-doc-promote-undo-bar").hidden, false);
 
-  // Escape closes modal
+  // Undo Promote restores the saved meeting file
+  await get("live-doc-promote-undo-btn").emit("click");
+  await flush();
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.cmd === "cmd_meeting_doc_undo_promote" &&
+        c.args.path === "/meetings/2026-04-10-pricing.md"
+    )
+  );
+  assert.equal(get("live-doc-promote-undo-bar").hidden, true);
+
+  // Escape closes docked side panel
   await document.emit("keydown", { key: "Escape" });
   assert.equal(get("live-doc-overlay").classList.contains("active"), false);
+  assert.equal(document.body.classList.contains("live-doc-open"), false);
+  assert.equal(get("btn-live-doc-open").getAttribute("aria-pressed"), "false");
 });
 
 test("Empty state initializes a new live doc on demand", async () => {
@@ -389,8 +430,11 @@ test("Post-recording promote nudge surfaces Review & Promote dry-run preview wit
     false
   );
 
-  // Explicit Promote writes and auto-hides the nudge banner.
+  // Explicit Promote -> Confirm Promote writes and auto-hides the nudge banner.
   await get("live-doc-promote-apply-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-promote-confirm").hidden, false);
+  await get("live-doc-promote-confirm-btn").emit("click");
   await flush();
   assert.equal(get("live-doc-promote-banner").hidden, true);
 });
@@ -698,4 +742,111 @@ test("Late live-feed response from an earlier document session is discarded afte
   assert.equal(get("live-doc-active-speakers").hidden, true);
   assert.equal(get("live-doc-feed-list").children.length, 1);
   assert.match(get("live-doc-feed-list").children[0].textContent, /No live utterances yet/);
+});
+
+test("Dogfooding safeguards: advice dismiss, date-mismatch confirm, external CLI Autopilot, allowlist warnings, and guide dismiss", async () => {
+  let doc = sampleDoc({ created_at: "2026-12-10T10:00:00Z", frozen: false });
+  const { get, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [
+      { path: "/meetings/2026-12-09-yasu.md", title: "Yasu Call", date: "2026-12-09T10:00:00Z" },
+    ],
+    cmd_meeting_doc_get_agent_grants: () => ({
+      allowlistPath: "/Users/mat/.minutes/agents.allow",
+      agents: [{ id: "claude", label: "Claude", allowed: false, custom: false }],
+      warnings: [
+        {
+          line: 3,
+          agent: "claude",
+          scope: "live_doc.decision",
+          suggestion: "live_doc.decisions",
+        },
+      ],
+    }),
+    cmd_meeting_doc_autopilot_status: () => ({
+      enabled: false,
+      running: false,
+      backendProvider: "ollama",
+      backendModel: "qwen3.5:4b",
+      backendAvailable: true,
+      backendDetail: "Local Ollama (qwen3.5:4b)",
+      lastProcessedLine: 0,
+      transcriptLinesAvailable: 5,
+      totalRuns: 0,
+      lastRunAt: null,
+      lastSummary: null,
+      lastError: null,
+      externalOwner: "cli",
+      externalPid: 4242,
+    }),
+    cmd_meeting_doc_prep: () => ({
+      doc,
+      adviceAdded: 0,
+      questionsProposed: 0,
+      skippedDuplicates: 0,
+    }),
+    cmd_meeting_doc_decide_proposal: ({ section, itemId, action }) => {
+      if (section === "advice" && action === "dismiss") {
+        doc = sampleDoc({
+          created_at: "2026-12-10T10:00:00Z",
+          advice: { rev: 2, cards: doc.advice.cards.filter((c) => c.id !== itemId) },
+        });
+      }
+      return doc;
+    },
+  });
+
+  await flush();
+  await get("btn-live-doc-open").emit("click");
+  await flush();
+
+  // #1538: Allowlist typo warning renders with nearest-match suggestion.
+  assert.equal(get("live-doc-grants-warnings").hidden, false);
+  assert.match(
+    get("live-doc-grants-warnings").children[0].textContent,
+    /live_doc\.decision.*did you mean "live_doc\.decisions"/
+  );
+
+  // #1536: External CLI Autopilot shows Running (CLI) and locks the toggle.
+  assert.equal(get("live-doc-autopilot-toggle-label").textContent, "Running (CLI)");
+  assert.equal(get("live-doc-autopilot-toggle").disabled, true);
+  assert.match(get("live-doc-autopilot-meta").textContent, /CLI \(PID 4242\)/);
+
+  // #1534: Advice card renders Dismiss button and dismissing calls cmd_meeting_doc_decide_proposal.
+  const adviceCard = get("live-doc-advice-list").children[0];
+  const dismissBtn = adviceCard.children[0].children[1];
+  assert.equal(dismissBtn.textContent, "Dismiss");
+  await dismissBtn.emit("click");
+  await flush();
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.cmd === "cmd_meeting_doc_decide_proposal" &&
+        c.args.section === "advice" &&
+        c.args.itemId === "adv1" &&
+        c.args.action === "dismiss"
+    )
+  );
+  assert.match(get("live-doc-status").textContent, /Dismissed advice card adv1/);
+
+  // #1534: Empty person prep shows honest message.
+  get("live-doc-prep-person").value = "Jerry";
+  await get("live-doc-prep-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-status").textContent, "No prior history found for Jerry; nothing seeded.");
+
+  // #1533: Selecting yesterday's meeting shows explicit date-mismatch warning in confirmation.
+  get("live-doc-promote-target").value = "/meetings/2026-12-09-yasu.md";
+  await get("live-doc-promote-target").emit("change");
+  await get("live-doc-promote-apply-btn").emit("click");
+  await flush();
+  assert.equal(get("live-doc-promote-confirm").hidden, false);
+  assert.match(get("live-doc-promote-confirm-text").textContent, /2026-12-09/);
+  assert.match(get("live-doc-promote-confirm-text").textContent, /2026-12-10/);
+  assert.match(get("live-doc-promote-confirm-text").textContent, /still active/);
+
+  // #1537: First-run surface guide is visible until dismissed.
+  assert.equal(get("live-doc-guide").hidden, false);
+  await get("btn-live-doc-guide-dismiss").emit("click");
+  assert.equal(get("live-doc-guide").hidden, true);
 });

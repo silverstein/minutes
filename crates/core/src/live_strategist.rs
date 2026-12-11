@@ -33,11 +33,13 @@ use crate::ollama::{
 use crate::pid;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::time::Duration;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 
 /// One finalized live utterance read from `~/.minutes/live-transcript.jsonl`.
@@ -89,6 +91,241 @@ pub fn read_transcript_lines_from_path(
         }
     }
     Ok(lines)
+}
+
+#[cfg(unix)]
+fn file_inode(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_inode(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+fn file_modified_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Compute a stable generation token for a live-transcript JSONL file that stays
+/// constant as utterances append within the same meeting and changes immediately
+/// when a new meeting truncates or recreates the file.
+pub fn transcript_file_generation(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut first_non_empty = String::new();
+    for line_result in reader.lines() {
+        let Ok(line) = line_result else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            first_non_empty = trimmed.to_string();
+            break;
+        }
+    }
+    if first_non_empty.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(file_inode(&meta).to_le_bytes());
+    hasher.update(first_non_empty.as_bytes());
+    let digest = hasher.finalize();
+    Some(u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8])))
+}
+
+/// Snapshot returned by [`IncrementalTranscriptCache`] without re-parsing
+/// unchanged lines on every desktop poll tick.
+#[derive(Debug, Clone)]
+pub struct LiveTranscriptSnapshot {
+    pub generation: Option<u64>,
+    pub total_lines: usize,
+    pub max_line: usize,
+    pub active_speakers: Vec<LiveSpeakerSummary>,
+    pub tail_lines: Vec<StrategistUtterance>,
+}
+
+/// Incremental, generation-aware reader for `~/.minutes/live-transcript.jsonl`.
+///
+/// - Idle polls (unchanged length, mtime, inode) perform zero JSONL parsing.
+/// - Normal appends seek to the previous byte offset and parse only new bytes.
+/// - File truncation or replacement resets state and recomputes generation.
+#[derive(Debug, Default)]
+pub struct IncrementalTranscriptCache {
+    inode: u64,
+    byte_offset: u64,
+    modified_nanos: u128,
+    generation: Option<u64>,
+    first_non_empty_line: Option<String>,
+    total_lines: usize,
+    max_line: usize,
+    speaker_counts: HashMap<String, LiveSpeakerSummary>,
+    tail: std::collections::VecDeque<StrategistUtterance>,
+    tail_capacity: usize,
+}
+
+impl IncrementalTranscriptCache {
+    pub fn new(tail_capacity: usize) -> Self {
+        Self {
+            tail_capacity: tail_capacity.clamp(1, 128),
+            ..Self::default()
+        }
+    }
+
+    fn reset(&mut self) {
+        self.inode = 0;
+        self.byte_offset = 0;
+        self.modified_nanos = 0;
+        self.generation = None;
+        self.first_non_empty_line = None;
+        self.total_lines = 0;
+        self.max_line = 0;
+        self.speaker_counts.clear();
+        self.tail.clear();
+    }
+
+    fn ingest_utterance(&mut self, item: StrategistUtterance) {
+        self.total_lines += 1;
+        self.max_line = self.max_line.max(item.line);
+        if let Some(raw) = item.speaker.as_deref() {
+            let trimmed = raw.trim();
+            if !is_generic_speaker_label(trimmed) {
+                let key = trimmed.to_ascii_lowercase();
+                self.speaker_counts
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.line_count += 1;
+                        entry.last_line = entry.last_line.max(item.line);
+                    })
+                    .or_insert_with(|| LiveSpeakerSummary {
+                        name: trimmed.to_string(),
+                        line_count: 1,
+                        last_line: item.line,
+                    });
+            }
+        }
+        let cap = self.tail_capacity.max(1);
+        if self.tail.len() >= cap {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(item);
+    }
+
+    fn snapshot_tail(&self, limit: usize) -> LiveTranscriptSnapshot {
+        let mut active_speakers: Vec<LiveSpeakerSummary> =
+            self.speaker_counts.values().cloned().collect();
+        active_speakers.sort_by(|a, b| {
+            b.line_count
+                .cmp(&a.line_count)
+                .then_with(|| b.last_line.cmp(&a.last_line))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let take = limit.min(self.tail.len());
+        let skip = self.tail.len().saturating_sub(take);
+        let tail_lines = self.tail.iter().skip(skip).cloned().collect();
+        LiveTranscriptSnapshot {
+            generation: self.generation,
+            total_lines: self.total_lines,
+            max_line: self.max_line,
+            active_speakers,
+            tail_lines,
+        }
+    }
+
+    /// Refresh from `path` (seeking past already-parsed bytes on append) and
+    /// return the latest generation, counts, speaker summary, and up to `limit` tail lines.
+    pub fn refresh(&mut self, path: &Path, limit: usize) -> LiveTranscriptSnapshot {
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.reset();
+            return self.snapshot_tail(limit);
+        };
+        let len = meta.len();
+        let ino = file_inode(&meta);
+        let mtime = file_modified_nanos(&meta);
+
+        if len == 0 {
+            self.reset();
+            return self.snapshot_tail(limit);
+        }
+
+        // Fast idle path: unchanged file metadata -> zero disk reads / zero JSON parsing.
+        if self.generation.is_some()
+            && self.inode == ino
+            && self.byte_offset == len
+            && self.modified_nanos == mtime
+        {
+            return self.snapshot_tail(limit);
+        }
+
+        // Check whether the file was replaced or truncated (or first line changed in place).
+        let can_append = self.generation.is_some() && self.inode == ino && len >= self.byte_offset;
+        if can_append {
+            // Verify first line still matches in case an in-place truncate+rewrite
+            // happened between polls and grew larger than the previous offset.
+            let current_gen = transcript_file_generation(path);
+            if current_gen != self.generation {
+                self.reset();
+            }
+        } else {
+            self.reset();
+        }
+
+        let Ok(mut file) = File::open(path) else {
+            self.reset();
+            return self.snapshot_tail(limit);
+        };
+        if self.byte_offset > 0 && file.seek(SeekFrom::Start(self.byte_offset)).is_err() {
+            self.reset();
+            let _ = file.seek(SeekFrom::Start(0));
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Only advance past complete newline-terminated lines so a
+                    // half-written concurrent append is re-read on the next poll.
+                    if !buf.ends_with('\n') {
+                        break;
+                    }
+                    self.byte_offset += n as u64;
+                    let trimmed = buf.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if self.first_non_empty_line.is_none() {
+                        self.first_non_empty_line = Some(trimmed.to_string());
+                        let mut hasher = Sha256::new();
+                        hasher.update(ino.to_le_bytes());
+                        hasher.update(trimmed.as_bytes());
+                        let digest = hasher.finalize();
+                        self.generation =
+                            Some(u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8])));
+                    }
+                    if let Ok(item) = serde_json::from_str::<StrategistUtterance>(trimmed) {
+                        self.ingest_utterance(item);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        self.inode = ino;
+        self.modified_nanos = mtime;
+        self.snapshot_tail(limit)
+    }
 }
 
 /// Default maximum finalized utterances sent to a single strategist pass.
@@ -155,6 +392,10 @@ pub struct StrategistRunOptions {
     pub max_window_chars: usize,
     pub include_memory_callbacks: bool,
     pub dry_run: bool,
+    /// Optional `(live_transcript_path, expected_generation)` guard checked
+    /// immediately before committing writes so a transcript rollover during
+    /// inference never publishes stale synthesis into the next meeting.
+    pub expected_transcript_generation: Option<(PathBuf, u64)>,
 }
 
 impl Default for StrategistRunOptions {
@@ -165,6 +406,7 @@ impl Default for StrategistRunOptions {
             max_window_chars: DEFAULT_MAX_WINDOW_CHARS,
             include_memory_callbacks: true,
             dry_run: false,
+            expected_transcript_generation: None,
         }
     }
 }
@@ -326,9 +568,10 @@ impl OllamaStrategistBackend {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>, timeout: Duration) -> Self {
         let base_url = base_url.into();
         let model = model.into();
-        let detail = format!("Local Ollama ({model}) at {base_url}");
+        let safe_url = redact_url_for_display(&base_url);
+        let detail = format!("Local Ollama ({model}) at {safe_url}");
         Self {
-            adapter: OllamaAdapter::new(base_url, model, timeout),
+            adapter: OllamaAdapter::new(base_url, model, timeout).with_no_redirects(),
             detail,
         }
     }
@@ -404,8 +647,78 @@ impl StrategistBackend for AppleFmStrategistBackend {
     }
 }
 
+fn normalize_ollama_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "http://localhost:11434".to_string();
+    }
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Strip any embedded `userinfo@` credentials from a URL before placing it in
+/// user-facing status text, errors, or logs.
+pub fn redact_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host_port)) => format!("{scheme}://{host_port}{suffix}"),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Strictly verify that `raw` points only to a loopback host (`localhost`,
+/// `127.0.0.0/8`, or `[::1]`) over `http` or `https`. Live Autopilot never
+/// sends meeting speech off-device, even if a remote `OLLAMA_HOST` is configured.
+pub fn is_local_ollama_url(raw: &str) -> bool {
+    let normalized = normalize_ollama_url(raw);
+    let Some((scheme, rest)) = normalized.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        // Also reject embedded credentials on local strategist URLs.
+        // Wait: if someone has userinfo@127.0.0.1, extract host after '@' only
+        // for redaction; refusing userinfo on local URLs prevents URL-authority
+        // confusion attacks like `http://localhost@evil.com`.
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, trailing)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !trailing.is_empty() && !trailing.starts_with(':') {
+            return false;
+        }
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
 fn ollama_base_url(config: &Config) -> String {
-    std::env::var("OLLAMA_HOST")
+    let raw = std::env::var("OLLAMA_HOST")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -413,7 +726,8 @@ fn ollama_base_url(config: &Config) -> String {
             let url = config.summarization.ollama_url.trim();
             (!url.is_empty()).then(|| url.to_string())
         })
-        .unwrap_or_else(|| "http://localhost:11434".to_string())
+        .unwrap_or_else(|| "http://localhost:11434".to_string());
+    normalize_ollama_url(&raw)
 }
 
 fn preferred_ollama_models(config: &Config) -> Vec<String> {
@@ -433,11 +747,15 @@ fn preferred_ollama_models(config: &Config) -> Vec<String> {
 }
 
 fn probe_ollama_installed_models(base_url: &str) -> Option<Vec<String>> {
+    if !is_local_ollama_url(base_url) {
+        return None;
+    }
     let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(Duration::from_secs(PROBE_TIMEOUT_SECS)))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build(),
     );
     let mut response = agent.get(&url).call().ok()?;
@@ -507,8 +825,15 @@ pub fn resolve_strategist_backend(
     }
 
     let base_url = ollama_base_url(config);
+    let safe_url = redact_url_for_display(&base_url);
     let preferred = preferred_ollama_models(config);
-    if let Some(installed) = probe_ollama_installed_models(&base_url) {
+    if !is_local_ollama_url(&base_url) {
+        if engine == "ollama" {
+            return Err(StrategistError::NoBackendAvailable(format!(
+                "Refusing non-local Ollama URL ({safe_url}) for Live Autopilot. Live Autopilot is local-only — point Ollama at localhost/127.0.0.1/[::1] or enable Apple Intelligence."
+            )));
+        }
+    } else if let Some(installed) = probe_ollama_installed_models(&base_url) {
         if let Some(model) = choose_installed_ollama_model(&installed, &preferred) {
             return Ok(Box::new(OllamaStrategistBackend::new(
                 base_url,
@@ -518,12 +843,12 @@ pub fn resolve_strategist_backend(
         }
         if engine == "ollama" {
             return Err(StrategistError::NoBackendAvailable(format!(
-                "Ollama is running at {base_url} but has no chat models pulled. Run `ollama pull qwen3.5:4b`."
+                "Ollama is running at {safe_url} but has no chat models pulled. Run `ollama pull qwen3.5:4b`."
             )));
         }
     } else if engine == "ollama" {
         return Err(StrategistError::NoBackendAvailable(format!(
-            "Ollama is not reachable at {base_url}. Start Ollama (`ollama serve`) to enable Live Autopilot."
+            "Ollama is not reachable at {safe_url}. Start Ollama (`ollama serve`) to enable Live Autopilot."
         )));
     }
 
@@ -533,7 +858,7 @@ pub fn resolve_strategist_backend(
     }
 
     Err(StrategistError::NoBackendAvailable(
-        "Start Ollama (`ollama serve` + `ollama pull qwen3.5:4b`) or enable Apple Intelligence to run Live Autopilot locally.".into(),
+        "Start local Ollama (`ollama serve` + `ollama pull qwen3.5:4b`) or enable Apple Intelligence to run Live Autopilot locally.".into(),
     ))
 }
 
@@ -1085,6 +1410,10 @@ pub fn run_strategist_pass(
         }
         .into());
     }
+    // Pin the loaded document's exact session ID before inference so that if a
+    // new meeting replaces `live-doc.json` while synthesis runs, commit refuses
+    // with `SessionMismatch` instead of publishing meeting A into meeting B.
+    let pinned_session_id = doc.session_id.clone();
 
     let window = bound_transcript_window(
         transcript_lines,
@@ -1203,7 +1532,13 @@ pub fn run_strategist_pass(
         return Err(StrategistError::Cancelled);
     }
 
-    let applied = store.apply_strategist_pass(options.session_id.as_deref(), &verified.patch)?;
+    if let Some((ref transcript_path, expected_gen)) = options.expected_transcript_generation {
+        if transcript_file_generation(transcript_path) != Some(expected_gen) {
+            return Err(StrategistError::Cancelled);
+        }
+    }
+
+    let applied = store.apply_strategist_pass(Some(pinned_session_id.as_str()), &verified.patch)?;
     let advice_from_strategist = applied.advice_added.min(direct_advice_count);
     let advice_from_memory = applied.advice_added.saturating_sub(advice_from_strategist);
 
@@ -1937,5 +2272,159 @@ mod tests {
         .unwrap();
         assert_eq!(report2.memory_callbacks_added, 0);
         assert_eq!(report2.doc.advice.cards.len(), 1);
+    }
+
+    #[test]
+    fn local_ollama_url_policy_rejects_remote_hosts_and_redacts_credentials() {
+        assert!(is_local_ollama_url("http://localhost:11434"));
+        assert!(is_local_ollama_url("http://127.0.0.1:11434"));
+        assert!(is_local_ollama_url("http://[::1]:11434"));
+        assert!(is_local_ollama_url("127.0.0.1:11434"));
+        assert!(!is_local_ollama_url("https://ollama.example.com:11434"));
+        assert!(!is_local_ollama_url("http://localhost.evil.com:11434"));
+        assert!(!is_local_ollama_url("http://localhost@evil.com:11434"));
+        assert!(!is_local_ollama_url("http://user:secret@127.0.0.1:11434"));
+        assert!(!is_local_ollama_url("file:///etc/passwd"));
+
+        assert_eq!(
+            redact_url_for_display("https://user:s3cr3t@remote.example.com:11434/v1"),
+            "https://remote.example.com:11434/v1"
+        );
+        assert_eq!(
+            redact_url_for_display("http://localhost:11434"),
+            "http://localhost:11434"
+        );
+
+        let mut cfg = Config::default();
+        cfg.summarization.engine = "ollama".into();
+        cfg.summarization.ollama_url = "https://alice:topsecret@remote.ollama.invalid:11434".into();
+        let err = resolve_strategist_backend(&cfg)
+            .err()
+            .expect("remote Ollama must be rejected")
+            .to_string();
+        assert!(err.contains("Refusing non-local Ollama URL"));
+        assert!(err.contains("remote.ollama.invalid:11434"));
+        assert!(!err.contains("topsecret"));
+    }
+
+    #[test]
+    fn run_strategist_pass_refuses_cross_meeting_bleed_on_session_or_transcript_rollover() {
+        let dir = TempDir::new().unwrap();
+        let store = make_store(&dir);
+        let config = Config::default();
+        store
+            .init("meeting-a", Some("Meeting A".into()), &[])
+            .unwrap();
+
+        struct RolloverBackend {
+            store: MeetingDocStore,
+        }
+        impl StrategistBackend for RolloverBackend {
+            fn info(&self) -> StrategistBackendInfo {
+                StrategistBackendInfo {
+                    provider: "mock".into(),
+                    model: "mock-1".into(),
+                    available: true,
+                    detail: "Mock".into(),
+                }
+            }
+            fn synthesize(
+                &self,
+                _sys: &str,
+                _user: &str,
+                _cancel: &CancelToken,
+            ) -> Result<String, StrategistError> {
+                // Simulate Meeting B replacing Meeting A while inference is in flight.
+                self.store
+                    .init("meeting-b", Some("Meeting B".into()), &[])
+                    .unwrap();
+                Ok(serde_json::json!({
+                    "outline": { "bullets": ["Meeting A confidential note"], "cite_lines": [1] },
+                    "agenda_updates": [],
+                    "decisions": [],
+                    "questions": [],
+                    "advice": [],
+                    "callback_topics": []
+                })
+                .to_string())
+            }
+        }
+
+        let lines = vec![make_line(1, 1_000, Some("Alice"), "Meeting A discussion.")];
+        let err = run_strategist_pass(
+            &store,
+            &config,
+            &RolloverBackend {
+                store: store.clone(),
+            },
+            &lines,
+            // Caller passed session_id: None (just like desktop Autopilot).
+            &StrategistRunOptions {
+                session_id: None,
+                include_memory_callbacks: false,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            StrategistError::Doc(MeetingDocError::SessionMismatch { .. })
+        ));
+        let doc_b = store.load(Some("meeting-b")).unwrap();
+        assert!(
+            doc_b.outline.body.is_empty(),
+            "Meeting A outline must never bleed into Meeting B"
+        );
+    }
+
+    #[test]
+    fn incremental_transcript_cache_detects_append_and_rollover() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("live-transcript.jsonl");
+        std::fs::write(
+            &path,
+            "{\"line\":1,\"offset_ms\":1000,\"text\":\"First\",\"speaker\":\"Alice\"}\n",
+        )
+        .unwrap();
+
+        let mut cache = IncrementalTranscriptCache::new(8);
+        let snap1 = cache.refresh(&path, 8);
+        assert_eq!(snap1.total_lines, 1);
+        assert_eq!(snap1.max_line, 1);
+        assert_eq!(snap1.active_speakers.len(), 1);
+        let gen1 = snap1.generation.expect("generation set");
+
+        // Append a second line -> generation stays identical, counts advance.
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            f,
+            "{{\"line\":2,\"offset_ms\":2000,\"text\":\"Second\",\"speaker\":\"Bob\"}}"
+        )
+        .unwrap();
+        drop(f);
+
+        let snap2 = cache.refresh(&path, 8);
+        assert_eq!(snap2.generation, Some(gen1));
+        assert_eq!(snap2.total_lines, 2);
+        assert_eq!(snap2.max_line, 2);
+        assert_eq!(snap2.active_speakers.len(), 2);
+
+        // Truncate and start a brand-new meeting -> generation MUST change and reset counts.
+        std::fs::write(
+            &path,
+            "{\"line\":1,\"offset_ms\":500,\"text\":\"Brand new meeting\",\"speaker\":\"Carol\"}\n",
+        )
+        .unwrap();
+        let snap3 = cache.refresh(&path, 8);
+        assert_ne!(snap3.generation, Some(gen1));
+        assert_eq!(snap3.total_lines, 1);
+        assert_eq!(snap3.max_line, 1);
+        assert_eq!(snap3.active_speakers.len(), 1);
+        assert_eq!(snap3.active_speakers[0].name, "Carol");
     }
 }

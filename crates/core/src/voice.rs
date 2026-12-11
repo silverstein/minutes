@@ -1296,6 +1296,19 @@ pub fn match_live_utterance_embedding(
 }
 
 /// Return how many active enrolled voice profiles match the active embedding model.
+/// Count active enrolled voice profiles for the active embedding model without
+/// loading or deserializing embedding vectors.
+pub fn count_active_profiles(conn: &Connection, model_id: &str) -> Result<usize, VoiceError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM voice_active_profiles WHERE model_id = ?1",
+        params![model_id],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// Fast active voice profile count for desktop polling (SQL `COUNT(*)` only;
+/// does not load embedding blobs).
 pub fn count_active_profiles_for_config(config: &Config) -> usize {
     if !config.voice.enabled {
         return 0;
@@ -1305,9 +1318,8 @@ pub fn count_active_profiles_for_config(config: &Config) -> usize {
         .ok()
         .and_then(|conn| {
             let _ = migrate_legacy_profiles(&conn);
-            list_active_profiles(&conn, model_id).ok()
+            count_active_profiles(&conn, model_id).ok()
         })
-        .map(|p| p.len())
         .unwrap_or(0)
 }
 

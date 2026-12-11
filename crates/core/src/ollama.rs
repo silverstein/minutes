@@ -103,6 +103,7 @@ pub struct OllamaAdapter {
     base_url: String,
     model: String,
     timeout: Duration,
+    no_redirects: bool,
 }
 
 impl OllamaAdapter {
@@ -111,7 +112,14 @@ impl OllamaAdapter {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             model: model.into(),
             timeout,
+            no_redirects: false,
         }
+    }
+
+    /// Disable HTTP redirects so a local endpoint cannot redirect requests off-device.
+    pub fn with_no_redirects(mut self) -> Self {
+        self.no_redirects = true;
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -123,12 +131,13 @@ impl OllamaAdapter {
     }
 
     fn agent(&self) -> ureq::Agent {
-        ureq::Agent::new_with_config(
-            ureq::config::Config::builder()
-                .timeout_global(Some(self.timeout))
-                .http_status_as_error(false)
-                .build(),
-        )
+        let mut builder = ureq::config::Config::builder()
+            .timeout_global(Some(self.timeout))
+            .http_status_as_error(false);
+        if self.no_redirects {
+            builder = builder.max_redirects(0);
+        }
+        ureq::Agent::new_with_config(builder.build())
     }
 
     /// Check whether Ollama is reachable without loading a model.

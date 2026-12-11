@@ -16,6 +16,8 @@
   let busy = false;
   let openPollTimer = null;
   let bgPollTimer = null;
+  let captureFeedTimer = null;
+  let barSpeakersSignature = '';
   let meetingsLoaded = false;
   let pendingPromoteTarget = null;
   let pendingPromoteConfirm = null;
@@ -27,6 +29,10 @@
   const liveOpenBtn = () => $('btn-live-doc-from-live');
   const recordingOpenBtn = () => $('btn-live-doc-from-recording');
   const badgeEl = () => $('live-doc-badge');
+  // Compact detected-speaker pills on the left Recording / Live cards.
+  const BAR_SPEAKER_CONTAINER_IDS = ['recording-bar-speakers', 'live-bar-speakers'];
+  const BAR_SPEAKER_LIMIT = 6;
+  const CAPTURE_FEED_POLL_MS = 5000;
 
   function setStatus(text, isError = false) {
     const el = $('live-doc-status');
@@ -230,7 +236,62 @@
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
 
+  // Opens Live Doc on the Prep tab and pulls policy-authorized local memory
+  // for one detected speaker (topic cleared so results stay person-scoped).
+  async function prepForSpeaker(name) {
+    const person = String(name || '').trim();
+    if (!person) return;
+    if (overlay()?.classList.contains('active')) {
+      setActivePhase('prep', { userChosen: true });
+    } else {
+      await openModal('prep');
+    }
+    const topicEl = $('live-doc-prep-topic');
+    const personEl = $('live-doc-prep-person');
+    if (topicEl) topicEl.value = '';
+    if (personEl) personEl.value = person;
+    await handlePrep(false);
+  }
+
+  function renderBarSpeakers(speakers) {
+    const names = [];
+    for (const speaker of Array.isArray(speakers) ? speakers : []) {
+      const name = String(speaker?.name || '').trim();
+      if (name && !names.includes(name)) names.push(name);
+      if (names.length >= BAR_SPEAKER_LIMIT) break;
+    }
+    // Only rebuild when the set of names changes so a keyboard-focused pill
+    // keeps focus across polls and the Live card's status region stays quiet.
+    const signature = JSON.stringify(names);
+    if (signature === barSpeakersSignature) return;
+    barSpeakersSignature = signature;
+    for (const id of BAR_SPEAKER_CONTAINER_IDS) {
+      const el = $(id);
+      if (!el) continue;
+      clearChildren(el);
+      if (names.length === 0) {
+        el.hidden = true;
+        continue;
+      }
+      el.hidden = false;
+      const label = document.createElement('span');
+      label.className = 'live-bar-speakers-label';
+      label.textContent = 'Detected:';
+      el.appendChild(label);
+      for (const name of names) {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'live-doc-speaker-pill';
+        pill.title = `Open Live Doc Prep with local memory for ${name}`;
+        pill.textContent = name;
+        pill.addEventListener('click', () => prepForSpeaker(name));
+        el.appendChild(pill);
+      }
+    }
+  }
+
   function renderLiveFeed(feed) {
+    renderBarSpeakers(feed?.activeSpeakers);
     const list = $('live-doc-feed-list');
     const chip = $('live-doc-voice-chip');
     const speakersEl = $('live-doc-active-speakers');
@@ -266,14 +327,7 @@
           pill.className = 'live-doc-speaker-pill';
           pill.title = `Pull local memory for ${name}`;
           pill.textContent = count > 0 ? `${name} · ${count}` : name;
-          pill.addEventListener('click', () => {
-            const topicEl = $('live-doc-prep-topic');
-            const personEl = $('live-doc-prep-person');
-            if (topicEl) topicEl.value = '';
-            if (personEl) personEl.value = name;
-            setActivePhase('prep', { userChosen: true });
-            handlePrep(false);
-          });
+          pill.addEventListener('click', () => prepForSpeaker(name));
           speakersEl.appendChild(pill);
         }
       }
@@ -826,6 +880,42 @@
     }
   }
 
+  // While recording or live transcription runs, poll the read-only live feed
+  // so the Recording / Live cards can show detected speakers even with the
+  // side panel closed. Polling stops as soon as capture ends; the open panel
+  // keeps its own poll. Read-only and failure-isolated from capture.
+  function captureFeedTick() {
+    if (!isCaptureActive()) {
+      syncCaptureFeedPolling();
+      return;
+    }
+    if (overlay()?.classList.contains('active')) return;
+    void refreshLiveFeed();
+  }
+
+  function syncCaptureFeedPolling() {
+    if (isCaptureActive()) {
+      if (captureFeedTimer) return;
+      captureFeedTimer = setInterval(captureFeedTick, CAPTURE_FEED_POLL_MS);
+      if (!overlay()?.classList.contains('active')) void refreshLiveFeed();
+      return;
+    }
+    if (captureFeedTimer) {
+      clearInterval(captureFeedTimer);
+      captureFeedTimer = null;
+    }
+    renderBarSpeakers([]);
+  }
+
+  function observeCaptureBars() {
+    if (typeof MutationObserver !== 'function') return;
+    const observer = new MutationObserver(() => syncCaptureFeedPolling());
+    for (const id of ['recording-bar', 'live-bar']) {
+      const bar = $(id);
+      if (bar) observer.observe(bar, { attributes: true, attributeFilter: ['class'] });
+    }
+  }
+
   async function handleToggleAutopilot() {
     if (busy) return;
     if (currentAutopilot?.externalOwner) {
@@ -1368,8 +1458,12 @@
 
     // Gentle background badge refresh; never interferes with capture.
     refreshDoc(true);
+    observeCaptureBars();
+    syncCaptureFeedPolling();
     bgPollTimer = setInterval(() => {
       if (!overlay()?.classList.contains('active')) refreshDoc(true);
+      // Fallback for capture start/stop if the class observer is unavailable.
+      syncCaptureFeedPolling();
     }, 12000);
   }
 

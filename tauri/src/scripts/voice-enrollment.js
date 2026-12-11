@@ -1272,6 +1272,31 @@
     });
   }
 
+  // Opens Settings → General on the voiceprint card with the learned-people
+  // list ("Also recognized on this Mac") expanded, so a voice remembered from
+  // a confirmed speaker (#1490) is one click away from review or removal.
+  async function managePeopleVoiceprints() {
+    othersExpanded = true;
+    removeOtherSlug = null;
+    window.openSettings?.({ tab: 'general', section: 'settings-voice-enroll-card' });
+    return refreshStatus();
+  }
+
+  // One-click "Manage voiceprints" action for confirmation feedback banners.
+  // Built with DOM nodes and textContent only.
+  function createManageVoiceprintsAction() {
+    const btn = el(
+      'button',
+      { type: 'button', className: 'detail-feedback-action', 'data-action': 'manage-voiceprints' },
+      'Manage voiceprints'
+    );
+    btn.addEventListener('click', (e) => {
+      if (typeof e?.stopPropagation === 'function') e.stopPropagation();
+      void managePeopleVoiceprints();
+    });
+    return btn;
+  }
+
   function closeStudio() {
     if (phase === 'recording') {
       cancelCapture();
@@ -1377,6 +1402,8 @@
       open: openStudio,
       close: closeStudio,
       refresh: refreshStatus,
+      managePeople: managePeopleVoiceprints,
+      createManageVoiceprintsAction,
       _testHooks: {
         friendlyQualityAdvice,
         formatTimer,

@@ -642,4 +642,67 @@ const flush = () => new Promise((r) => setTimeout(r, 10));
   );
 }
 
+// Scenario D (#1490 follow-up): a remembered confirmed-speaker voice offers a
+// 1-click "Manage voiceprints" action that opens Settings → General with the
+// learned people list expanded.
+{
+  const confirmFlowStart = html.indexOf("invoke('cmd_confirm_speaker'");
+  assert.ok(confirmFlowStart > 0, 'confirm speaker flow should exist');
+  const confirmFlow = html.slice(confirmFlowStart, confirmFlowStart + 1800);
+  assert.ok(
+    confirmFlow.includes("result.includes('Voice remembered')"),
+    'only a successfully remembered voice should offer Manage voiceprints'
+  );
+  assert.ok(
+    confirmFlow.includes('createManageVoiceprintsAction') && confirmFlow.includes('detailFeedback.appendChild(manageAction)'),
+    'confirmation feedback must append the Manage voiceprints action'
+  );
+  assert.ok(html.includes('.detail-feedback-action {'), 'Manage voiceprints action needs token-based styling');
+
+  const h = makeHarness({
+    identityName: 'Mat Silverstein',
+    selfSlug: 'mat-silverstein',
+    activeModelId: 'pyannote_community-1_wespeaker_resnet34_v1',
+    activeModelLabel: 'Community-1 (ResNet34)',
+    diarizationModel: 'community-1',
+    diarizationEnabled: true,
+    voiceMatchingEnabled: true,
+    modelsInstalled: true,
+    downloadingModels: false,
+    matchThreshold: 0.65,
+    selfEnrollment: null,
+    mismatchedSelfEnrollment: null,
+    mismatchedModelLabel: null,
+    enrollments: [
+      {
+        person_slug: 'alex-rivera',
+        name: 'Alex <b>Rivera</b>',
+        model_id: 'pyannote_community-1_wespeaker_resnet34_v1',
+        sample_count: 1,
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    ],
+    recordingBusy: false,
+    captureActive: false,
+  });
+  await flush();
+  const settingsOpens = [];
+  h.win.openSettings = (opts) => settingsOpens.push(opts);
+
+  assert.equal(h.doc.getElementById('voice-id-others-list'), null, 'people list starts collapsed');
+  const action = h.win.minutesVoiceStudio.createManageVoiceprintsAction();
+  assert.equal(action.tagName, 'BUTTON');
+  assert.equal(action.getAttribute('type'), 'button');
+  assert.equal(action.className, 'detail-feedback-action');
+  assert.equal(action.textContent, 'Manage voiceprints');
+  action.click();
+  await flush();
+  assert.equal(settingsOpens.length, 1);
+  assert.equal(settingsOpens[0].tab, 'general');
+  assert.equal(settingsOpens[0].section, 'settings-voice-enroll-card');
+  const othersList = h.doc.getElementById('voice-id-others-list');
+  assert.ok(othersList, 'Manage voiceprints should expand the learned people list');
+  assert.ok(othersList.textContent.includes('Alex <b>Rivera</b>'), othersList.textContent);
+}
+
 console.log('✓ Desktop Voice Enrollment Studio tests passed (all scenarios + CSS token checks)');

@@ -908,3 +908,121 @@ test("UX consolidation: auto-starts Live Doc when opened mid-recording, switches
   assert.equal(stopped, true);
   assert.deepEqual(studioOpens, ["enroll"]);
 });
+
+test("Phase 2: Recording/Live cards poll the live feed during capture, render detected speaker pills, and open Live Doc Prep for that speaker", async () => {
+  const doc = sampleDoc();
+  let speakers = [
+    { name: "Alex <img src=x onerror=alert(1)>", lineCount: 3, lastLine: 9 },
+    { name: "Priya Shah", lineCount: 1, lastLine: 8 },
+    { name: "  ", lineCount: 1, lastLine: 7 },
+  ];
+  const { get, calls, timers, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_prep: (args) => ({ doc, adviceAdded: 1, questionsProposed: 0, skippedDuplicates: 0, echo: args }),
+    cmd_meeting_doc_live_feed: () => ({
+      docSessionId: doc.session_id,
+      enrolledVoiceCount: 1,
+      totalLines: 9,
+      activeSpeakers: speakers,
+      lines: [],
+    }),
+  });
+  await flush();
+
+  const feedCalls = () => calls.filter((c) => c.cmd === "cmd_meeting_doc_live_feed").length;
+  // No capture and no open panel: never polls the live feed.
+  assert.equal(feedCalls(), 0);
+  assert.equal(get("recording-bar-speakers").hidden, true);
+  assert.equal(get("live-bar-speakers").hidden, true);
+
+  // Capture starts (panel still closed); the background fallback tick notices.
+  get("recording-bar").classList.add("active");
+  const bgTick = timers.find((t) => t.ms === 12000 && !t.cleared);
+  assert.ok(bgTick, "background tick should be registered");
+  bgTick.fn();
+  await flush();
+  assert.equal(feedCalls(), 1);
+  assert.equal(get("live-doc-overlay").classList.contains("active"), false);
+  const captureTick = timers.find((t) => t.ms === 5000 && !t.cleared);
+  assert.ok(captureTick, "capture-time live feed poll should start");
+
+  for (const id of ["recording-bar-speakers", "live-bar-speakers"]) {
+    const bar = get(id);
+    assert.equal(bar.hidden, false, `${id} should be visible`);
+    // Label + two named pills; blank names are dropped. textContent only.
+    assert.equal(bar.children.length, 3);
+    assert.equal(bar.children[0].textContent, "Detected:");
+    assert.equal(bar.children[1].tagName, "BUTTON");
+    assert.equal(bar.children[1].className, "live-doc-speaker-pill");
+    assert.equal(bar.children[1].textContent, "Alex <img src=x onerror=alert(1)>");
+    assert.equal(bar.children[2].textContent, "Priya Shah");
+    assert.equal(bar.innerHTML, undefined);
+  }
+
+  // A later poll with the same names keeps the same pill nodes (focus-safe).
+  const firstPill = get("recording-bar-speakers").children[2];
+  speakers = speakers.map((s) => ({ ...s, lineCount: s.lineCount + 1 }));
+  captureTick.fn();
+  await flush();
+  assert.equal(feedCalls(), 2);
+  assert.equal(get("recording-bar-speakers").children[2], firstPill);
+
+  // Clicking a pill on the Live card opens Live Doc on Prep for that person.
+  get("live-doc-prep-topic").value = "Q3 pricing";
+  await get("live-bar-speakers").children[2].emit("click");
+  await flush();
+  assert.equal(get("live-doc-overlay").classList.contains("active"), true);
+  assert.equal(get("live-doc-tab-prep").getAttribute("aria-selected"), "true");
+  assert.equal(get("live-doc-phase-prep").hidden, false);
+  assert.equal(get("live-doc-prep-person").value, "Priya Shah");
+  assert.equal(get("live-doc-prep-topic").value, "");
+  assert.ok(
+    calls.some(
+      (c) => c.cmd === "cmd_meeting_doc_prep" && c.args?.person === "Priya Shah" && c.args?.topic === null
+    )
+  );
+
+  // While the panel is open, the capture tick defers to the panel's own poll.
+  const beforeOpenTick = feedCalls();
+  captureTick.fn();
+  await flush();
+  assert.equal(feedCalls(), beforeOpenTick);
+
+  // Capture ends: polling stops and the bar pills clear.
+  get("recording-bar").classList.remove("active");
+  captureTick.fn();
+  await flush();
+  assert.equal(captureTick.cleared, true);
+  assert.equal(get("recording-bar-speakers").hidden, true);
+  assert.equal(get("live-bar-speakers").hidden, true);
+});
+
+test("Phase 2: index.html wires bar speaker containers, Coach vs Auto-notes copy, and Voice Assistant under AI & Privacy", () => {
+  const html = readFileSync(new URL("../tauri/src/index.html", import.meta.url), "utf8");
+  const between = (start, end) => {
+    const from = html.indexOf(start);
+    assert.ok(from >= 0, `missing ${start}`);
+    const to = html.indexOf(end, from);
+    assert.ok(to > from, `missing ${end}`);
+    return html.slice(from, to);
+  };
+
+  const recordingBar = between('id="recording-bar"', "<!-- Live transcript bar");
+  assert.match(recordingBar, /id="recording-bar-speakers"[^>]*\bhidden\b/);
+  assert.match(recordingBar, /id="btn-coach-recording"[^>]*title="Live coaching nudges during this call"/);
+  const liveBar = between('id="live-bar"', '<dialog class="herdr-live-dialog"');
+  assert.match(liveBar, /id="live-bar-speakers"[^>]*aria-live="off"[^>]*\bhidden\b/);
+  assert.match(liveBar, /id="btn-coach-live"[^>]*title="Live coaching nudges during this call"/);
+
+  const autopilot = between('id="live-doc-autopilot-bar"', 'id="live-doc-outline-section"');
+  assert.match(autopilot, /id="live-doc-autopilot-scope">Auto-notes updates this doc's outline, agenda and proposals\. Coach gives live tactical nudges\.</);
+
+  const capturePanel = between('id="panel-capture"', "<!-- /panel-capture -->");
+  const aiPanel = between('id="panel-ai"', "<!-- /panel-ai -->");
+  assert.ok(!capturePanel.includes('id="settings-voice-section"'), "Voice Assistant must leave Settings → Capture");
+  assert.ok(aiPanel.includes('id="settings-voice-section"'), "Voice Assistant must live in Settings → AI & Privacy");
+  assert.ok(aiPanel.includes("Voice Assistant (Gemini Live)"));
+  assert.ok(!html.includes("tab: 'capture', section: 'settings-voice-section'"));
+  assert.equal(html.split("openSettings({ tab: 'ai', section: 'settings-voice-section' })").length - 1, 2);
+});

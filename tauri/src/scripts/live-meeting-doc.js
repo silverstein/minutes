@@ -16,6 +16,7 @@
   let bgPollTimer = null;
   let meetingsLoaded = false;
   let pendingPromoteTarget = null;
+  let feedRequestSeq = 0;
 
   const overlay = () => $('live-doc-overlay');
   const openBtn = () => $('btn-live-doc-open');
@@ -512,7 +513,19 @@
   }
 
   function renderDoc(doc) {
+    const prevSessionId = currentDoc?.session_id || null;
+    const nextSessionId = doc?.session_id || null;
     currentDoc = doc;
+    if (prevSessionId !== nextSessionId) {
+      feedRequestSeq += 1;
+      renderLiveFeed({
+        docSessionId: nextSessionId,
+        lines: [],
+        totalLines: 0,
+        enrolledVoiceCount: 0,
+        activeSpeakers: [],
+      });
+    }
     updateBadge(doc);
 
     const titleEl = $('live-doc-title');
@@ -630,9 +643,18 @@
   }
 
   async function refreshLiveFeed() {
+    const reqSeq = ++feedRequestSeq;
+    const expectedSessionId = currentDoc?.session_id || null;
     try {
       const feed = await invoke('cmd_meeting_doc_live_feed', { limit: 8 });
-      if (feed) renderLiveFeed(feed);
+      if (!feed) return;
+      // Discard late responses if a newer poll or document switch occurred, or
+      // if the backend scoped this feed to a different document session.
+      if (reqSeq !== feedRequestSeq) return;
+      const activeSessionId = currentDoc?.session_id || null;
+      if (activeSessionId !== expectedSessionId) return;
+      if (activeSessionId && feed.docSessionId !== activeSessionId) return;
+      renderLiveFeed(feed);
     } catch {
       // Non-fatal if older backend.
     }
@@ -883,17 +905,17 @@
     ov.classList.add('active');
     const previewEl = $('live-doc-promote-preview');
     if (previewEl) previewEl.hidden = true;
+    await refreshDoc(false);
     await Promise.all([
-      refreshDoc(false),
       refreshAgentGrants(),
       refreshAutopilotStatus(true),
       refreshLiveFeed(),
       populatePromoteTargets(),
     ]);
     if (openPollTimer) clearInterval(openPollTimer);
-    openPollTimer = setInterval(() => {
+    openPollTimer = setInterval(async () => {
       if (!busy) {
-        refreshDoc(true);
+        await refreshDoc(true);
         refreshAutopilotStatus(false);
         refreshLiveFeed();
       }

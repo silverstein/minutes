@@ -590,6 +590,16 @@ fn read_live_transcript_snapshot(limit: usize) -> LiveTranscriptSnapshot {
     cache.refresh(&path, limit)
 }
 
+fn empty_live_snapshot(generation: Option<u64>) -> LiveTranscriptSnapshot {
+    LiveTranscriptSnapshot {
+        generation,
+        total_lines: 0,
+        max_line: 0,
+        active_speakers: Vec::new(),
+        tail_lines: Vec::new(),
+    }
+}
+
 fn scope_snapshot_to_doc(
     snap: LiveTranscriptSnapshot,
     doc: Option<&MeetingDoc>,
@@ -604,24 +614,28 @@ fn scope_snapshot_to_doc(
     if allowed {
         snap
     } else {
-        LiveTranscriptSnapshot {
-            generation: snap.generation,
-            total_lines: 0,
-            max_line: 0,
-            active_speakers: Vec::new(),
-            tail_lines: Vec::new(),
-        }
+        empty_live_snapshot(snap.generation)
     }
 }
 
 fn read_scoped_live_transcript_snapshot(
     store: &MeetingDocStore,
     limit: usize,
-) -> LiveTranscriptSnapshot {
+) -> (Option<String>, LiveTranscriptSnapshot) {
     let snap = read_live_transcript_snapshot(limit);
-    let doc = store.load(None).ok();
+    let doc = match store.load(None) {
+        Ok(doc) => Some(doc),
+        Err(MeetingDocError::NotFound) => None,
+        // Fail closed on corrupt or unreadable meeting docs instead of
+        // treating them as absent and exposing the raw live transcript.
+        Err(_) => return (None, empty_live_snapshot(snap.generation)),
+    };
+    let doc_session_id = doc.as_ref().map(|d| d.session_id.clone());
     let owner = live_transcript_owner();
-    scope_snapshot_to_doc(snap, doc.as_ref(), &owner)
+    (
+        doc_session_id,
+        scope_snapshot_to_doc(snap, doc.as_ref(), &owner),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -661,6 +675,11 @@ impl AutopilotInner {
         if session_changed || generation_changed || line_rewound {
             self.last_processed_line = 0;
             self.last_run_instant = None;
+            if session_changed || generation_changed {
+                self.last_run_at = None;
+                self.last_summary = None;
+                self.last_error = None;
+            }
             if let Some(sid) = doc_session_id {
                 self.doc_session_id = Some(sid.to_string());
             }
@@ -769,8 +788,7 @@ impl LiveAutopilotState {
     fn snapshot(&self, force_probe: bool) -> AutopilotStatusResponse {
         let info = self.probe_cached(force_probe);
         let store = MeetingDocStore::default_store();
-        let doc_session = store.load(None).ok().map(|d| d.session_id);
-        let transcript = read_scoped_live_transcript_snapshot(&store, 1);
+        let (doc_session, transcript) = read_scoped_live_transcript_snapshot(&store, 1);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.sync_rollover(
             doc_session.as_deref(),
@@ -793,10 +811,13 @@ impl LiveAutopilotState {
         }
     }
 
-    fn execute_pass(&self) -> Result<StrategistRunReport, String> {
+    fn execute_pass(&self, require_enabled: bool) -> Result<StrategistRunReport, String> {
         let cancel = CancelToken::new();
         let my_gen = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if require_enabled && !self.enabled.load(Ordering::Acquire) {
+                return Err("Live Autopilot paused.".to_string());
+            }
             guard.begin_pass(cancel.clone())
         };
 
@@ -930,7 +951,7 @@ impl LiveAutopilotState {
                     break;
                 }
                 Ok(doc) => {
-                    let transcript = read_scoped_live_transcript_snapshot(&store, 1);
+                    let (_, transcript) = read_scoped_live_transcript_snapshot(&store, 1);
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.sync_rollover(
                         Some(doc.session_id.as_str()),
@@ -956,7 +977,7 @@ impl LiveAutopilotState {
             };
 
             if should_trigger && self.enabled.load(Ordering::Acquire) {
-                let _ = self.execute_pass();
+                let _ = self.execute_pass(true);
             }
 
             let mut remaining = Duration::from_secs(AUTOPILOT_POLL_SECS);
@@ -1003,7 +1024,7 @@ pub async fn cmd_meeting_doc_synthesize_now(
 ) -> Result<AutopilotSynthesizeResponse, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let report = state.execute_pass()?;
+        let report = state.execute_pass(false)?;
         let doc = report.doc.clone();
         let status = state.snapshot(false);
         Ok(AutopilotSynthesizeResponse {
@@ -1028,6 +1049,7 @@ pub struct LiveFeedLine {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveFeedResponse {
+    pub doc_session_id: Option<String>,
     pub lines: Vec<LiveFeedLine>,
     pub total_lines: usize,
     pub enrolled_voice_count: usize,
@@ -1054,6 +1076,7 @@ fn build_live_feed_response(
         })
         .collect();
     LiveFeedResponse {
+        doc_session_id: None,
         lines,
         total_lines,
         enrolled_voice_count,
@@ -1068,7 +1091,7 @@ pub async fn cmd_meeting_doc_live_feed(limit: Option<usize>) -> Result<LiveFeedR
         let config = Config::load();
         let enrolled_voice_count = minutes_core::voice::count_active_profiles_for_config(&config);
         let store = MeetingDocStore::default_store();
-        let snap = read_scoped_live_transcript_snapshot(&store, cap);
+        let (doc_session_id, snap) = read_scoped_live_transcript_snapshot(&store, cap);
         let lines = snap
             .tail_lines
             .into_iter()
@@ -1080,6 +1103,7 @@ pub async fn cmd_meeting_doc_live_feed(limit: Option<usize>) -> Result<LiveFeedR
             })
             .collect();
         Ok(LiveFeedResponse {
+            doc_session_id,
             lines,
             total_lines: snap.total_lines,
             enrolled_voice_count,

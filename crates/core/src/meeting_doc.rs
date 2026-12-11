@@ -2173,18 +2173,35 @@ impl MeetingDocStore {
         // Serialize against any cooperating promoter targeting the same meeting
         // file (even from distinct store roots) via a persistent, never-unlinked
         // per-target lock inside Minutes's controlled lock directory so the lock
-        // file inode stays stable across queued waiters.
-        let canonical_target = fs::canonicalize(meeting_path)?;
-        let target_hash = sha256_hex(canonical_target.to_string_lossy().as_bytes());
+        // file inode stays stable across queued waiters. Hash the canonicalized
+        // parent + literal file name (never following a symlink on the target
+        // itself), re-validate `symlink_metadata` under the lock, and write to
+        // `meeting_path` directly.
+        let lock_key = match (meeting_path.parent(), meeting_path.file_name()) {
+            (Some(parent), Some(file_name)) => {
+                let canon_parent =
+                    fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                canon_parent.join(file_name)
+            }
+            _ => meeting_path.to_path_buf(),
+        };
+        let target_hash = sha256_hex(lock_key.to_string_lossy().as_bytes());
         let locks_dir = crate::config::Config::minutes_dir().join("locks");
         fs::create_dir_all(&locks_dir)?;
         set_dir_permissions_0700(&locks_dir);
         let target_lock_path = locks_dir.join(format!("promote-{target_hash}.lock"));
         let target_lock = open_lock_file_0600(&target_lock_path)?;
         target_lock.lock_exclusive()?;
-        let existing = fs::read_to_string(&canonical_target)?;
+        let locked_meta = fs::symlink_metadata(meeting_path)?;
+        if locked_meta.file_type().is_symlink() || !locked_meta.file_type().is_file() {
+            return Err(MeetingDocError::InvalidInput(format!(
+                "refusing to promote into non-regular or symlink path: {}",
+                meeting_path.display()
+            )));
+        }
+        let existing = fs::read_to_string(meeting_path)?;
         let merged = merge_approved_doc_into_markdown(&existing, block);
-        write_atomic_preserve_mode(&canonical_target, merged.as_bytes())?;
+        write_atomic_preserve_mode(meeting_path, merged.as_bytes())?;
         drop(target_lock);
 
         Ok(PromoteOutcome {

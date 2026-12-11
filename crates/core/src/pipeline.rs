@@ -9602,6 +9602,21 @@ fn add_single_person_entity(
                 }
             }
         }
+    } else if let Some((existing_label, existing_aliases)) = entities.get(&slug) {
+        // Never merge a natural full name (e.g. `Alex Morgan Li`) into a
+        // domain-disambiguated email entity whose display label differs
+        // (e.g. `alex@morgan.li` -> label `Alex`, slug `alex-morgan-li`).
+        let existing_has_email = existing_aliases.iter().any(|a| a.contains('@'));
+        if existing_has_email && !existing_label.eq_ignore_ascii_case(&label) {
+            let base_slug = slug.clone();
+            for suffix in 2u32.. {
+                let candidate = format!("{base_slug}-{suffix}");
+                if !entities.contains_key(&candidate) {
+                    slug = candidate;
+                    break;
+                }
+            }
+        }
     }
 
     let entry = entities
@@ -15788,6 +15803,29 @@ mod prepare_transcription_input_tests {
                 4,
                 "three colliding emails plus Alex Team must remain 4 distinct people for order {order:?}: {:?}",
                 links3.people
+            );
+        }
+
+        // Generated email slug (`alex@morgan.li` -> `alex-morgan-li`) must not
+        // absorb a later natural name (`Alex Morgan Li`) in either attendee order.
+        for order in [
+            vec![
+                "alex@one.example".to_string(),
+                "alex@morgan.li".to_string(),
+                "Alex Morgan Li".to_string(),
+            ],
+            vec![
+                "alex@one.example".to_string(),
+                "Alex Morgan Li".to_string(),
+                "alex@morgan.li".to_string(),
+            ],
+        ] {
+            let links_nat = build_entity_links("Sync", None, &order, &[], &[], &[], &[], None);
+            assert_eq!(
+                links_nat.people.len(),
+                3,
+                "email slug must not absorb natural name for order {order:?}: {:?}",
+                links_nat.people
             );
         }
     }

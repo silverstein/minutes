@@ -3643,6 +3643,7 @@ fn main() {
             meeting_doc_commands::cmd_meeting_doc_add_agenda,
             meeting_doc_commands::cmd_meeting_doc_decide_proposal,
             meeting_doc_commands::cmd_meeting_doc_promote,
+            meeting_doc_commands::cmd_meeting_doc_undo_promote,
             meeting_doc_commands::cmd_meeting_doc_get_agent_grants,
             meeting_doc_commands::cmd_meeting_doc_set_agent_grant,
             meeting_doc_commands::cmd_meeting_doc_autopilot_status,

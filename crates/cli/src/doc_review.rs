@@ -4,8 +4,8 @@
 //! per-session CSRF token, opens it in `terminal-browser` (or a `Rex` split
 //! when inside Rex, or the system browser), lets the user review prep cards,
 //! Accept/Dismiss cited agent proposals, add notes/agenda items, preview and
-//! promote approved items into a saved meeting, and click **Done & Send to Agent**
-//! to close the split and print a structured review summary to stdout.
+//! promote approved items into a saved meeting, and click **Send to Agent & Close Review**
+//! to close the temporary review server and print a structured review summary to stdout.
 
 use anyhow::{bail, Context, Result};
 use minutes_core::meeting_doc::{
@@ -603,17 +603,7 @@ fn handle_request(
                     return json_err(stream, "400 Bad Request", &format!("invalid JSON: {e}"))
                 }
             };
-            let section = match body.section.trim().to_ascii_lowercase().as_str() {
-                "decisions" => SectionKind::Decisions,
-                "questions" => SectionKind::Questions,
-                other => {
-                    return json_err(
-                        stream,
-                        "400 Bad Request",
-                        &format!("unsupported section '{other}'"),
-                    )
-                }
-            };
+            let section_raw = body.section.trim().to_ascii_lowercase();
             let action = match body.action.trim().to_ascii_lowercase().as_str() {
                 "accept" => UserDecisionAction::Accept,
                 "dismiss" => UserDecisionAction::Dismiss,
@@ -622,6 +612,39 @@ fn handle_request(
                         stream,
                         "400 Bad Request",
                         &format!("unsupported action '{other}'"),
+                    )
+                }
+            };
+            if section_raw == "advice" {
+                if action != UserDecisionAction::Dismiss {
+                    return json_err(
+                        stream,
+                        "400 Bad Request",
+                        "advice cards only support dismiss",
+                    );
+                }
+                return match state
+                    .store
+                    .dismiss_advice(state.session.as_deref(), body.item_id.trim())
+                {
+                    Ok(outcome) => {
+                        state
+                            .feedback
+                            .dismissed
+                            .push(format!("advice:{}", body.item_id.trim()));
+                        json_ok(stream, serde_json::json!({ "doc": outcome.doc }))
+                    }
+                    Err(e) => json_err(stream, "400 Bad Request", &e.to_string()),
+                };
+            }
+            let section = match section_raw.as_str() {
+                "decisions" => SectionKind::Decisions,
+                "questions" => SectionKind::Questions,
+                other => {
+                    return json_err(
+                        stream,
+                        "400 Bad Request",
+                        &format!("unsupported section '{other}'"),
                     )
                 }
             };
@@ -1135,7 +1158,7 @@ const REVIEW_HTML: &str = r##"<!DOCTYPE html>
     </div>
     <div class="row">
       <button class="btn" id="btn-refresh" type="button">Refresh</button>
-      <button class="btn btn-primary" id="btn-done" type="button">Done &amp; Send to Agent</button>
+      <button class="btn btn-primary" id="btn-done" type="button" title="Returns your review summary to the calling agent and closes this temporary review server">Send to Agent &amp; Close Review</button>
     </div>
   </header>
 
@@ -1248,9 +1271,18 @@ const REVIEW_HTML: &str = r##"<!DOCTYPE html>
       for (const c of cards) {
         const card = document.createElement('div');
         card.className = 'card';
+        const head = document.createElement('div');
+        head.className = 'card-head';
         const txt = document.createElement('div');
         txt.textContent = c.text || '';
-        card.appendChild(txt);
+        head.appendChild(txt);
+        const dis = document.createElement('button');
+        dis.type = 'button';
+        dis.className = 'btn';
+        dis.textContent = 'Dismiss';
+        dis.addEventListener('click', () => decide('advice', c.id, 'dismiss'));
+        head.appendChild(dis);
+        card.appendChild(head);
         const meta = document.createElement('div');
         meta.className = 'meta';
         const cites = formatCites(c.citations);
@@ -1346,14 +1378,17 @@ const REVIEW_HTML: &str = r##"<!DOCTYPE html>
     const prev = sel.value;
     clear(sel);
     const list = state.meetings || [];
-    if (list.length === 0) {
-      const opt = document.createElement('option'); opt.value = ''; opt.textContent = 'No saved meetings found'; sel.appendChild(opt);
-    } else {
-      for (const m of list) {
-        const opt = document.createElement('option'); opt.value = m.path; opt.textContent = m.name; sel.appendChild(opt);
-      }
-      if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = list.length === 0 ? 'No saved meetings found' : 'Choose a saved meeting…';
+    sel.appendChild(placeholder);
+    for (const m of list) {
+      const opt = document.createElement('option'); opt.value = m.path; opt.textContent = m.name; sel.appendChild(opt);
     }
+    if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+    const hasTarget = Boolean(sel.value);
+    $('btn-preview').disabled = !hasTarget;
+    $('btn-promote').disabled = !hasTarget;
   }
 
   async function refresh() {
@@ -1382,7 +1417,12 @@ const REVIEW_HTML: &str = r##"<!DOCTYPE html>
       state.doc = res.doc;
       render();
       const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
-      setStatus(`Seeded ${added} cited local-memory card(s) (restricted meetings excluded).`);
+      const personVal = $('prep-person').value.trim();
+      if (added === 0 && personVal) {
+        setStatus(`No prior history found for ${personVal}; nothing seeded.`);
+      } else {
+        setStatus(`Seeded ${added} cited local-memory card(s) (restricted meetings excluded).`);
+      }
     } catch (e) { setStatus(e.message, true); }
   }
 
@@ -1411,8 +1451,19 @@ const REVIEW_HTML: &str = r##"<!DOCTYPE html>
   }
 
   async function promote(dryRun) {
-    const path = $('promote-target').value;
+    const sel = $('promote-target');
+    const path = sel.value;
     if (!path) { setStatus('Select a saved meeting file first.', true); return; }
+    if (!dryRun) {
+      const targetName = sel.options[sel.selectedIndex]?.textContent || path;
+      const docDate = (state.doc?.created_at || '').slice(0, 10);
+      const targetDate = targetName.slice(0, 10);
+      const dateMismatch = docDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate) && targetDate !== docDate;
+      const warn = dateMismatch
+        ? `This saved meeting (${targetName}) is from ${targetDate}, not this doc's date (${docDate}). Promote approved notes & decisions into ${targetName}?`
+        : `Promote approved notes, agenda, and accepted decisions/questions into ${targetName}?`;
+      if (!window.confirm(warn)) return;
+    }
     try {
       const res = await api('/api/promote', { path, dryRun });
       if (res.doc) state.doc = res.doc;
@@ -1434,6 +1485,11 @@ const REVIEW_HTML: &str = r##"<!DOCTYPE html>
     } catch (e) { setStatus(e.message, true); }
   }
 
+  $('promote-target').addEventListener('change', () => {
+    const hasTarget = Boolean($('promote-target').value);
+    $('btn-preview').disabled = !hasTarget;
+    $('btn-promote').disabled = !hasTarget;
+  });
   $('btn-refresh').addEventListener('click', refresh);
   $('btn-prep').addEventListener('click', prep);
   $('btn-note').addEventListener('click', addNote);

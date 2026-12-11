@@ -897,6 +897,14 @@ pub enum MeetingDocError {
         /// Missing item ID.
         item_id: String,
     },
+    /// Another Autopilot process already holds the live-doc writer lease.
+    #[error("Autopilot is already running ({owner}, PID {pid}) — stop that instance before starting another")]
+    AutopilotAlreadyRunning {
+        /// Owner surface (`cli` or `desktop`).
+        owner: String,
+        /// Owner process ID (0 if unavailable).
+        pid: u32,
+    },
     /// Invalid caller input.
     #[error("{0}")]
     InvalidInput(String),
@@ -963,6 +971,49 @@ pub struct PromoteOutcome {
     pub promoted_questions: usize,
     pub wrote: bool,
     pub rendered: Option<String>,
+    /// Previously merged approved block in the target meeting file (if any),
+    /// allowing an immediate Undo Promote to restore the exact prior state.
+    pub previous_approved_block: Option<String>,
+}
+
+/// Metadata recorded while a process holds the live-doc Autopilot lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutopilotLeaseInfo {
+    /// Process ID holding the exclusive OS lock.
+    pub pid: u32,
+    /// Origin surface (`cli` or `desktop`).
+    pub source: String,
+    /// Optional meeting doc session ID targeted by the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// UTC timestamp when the lease was acquired.
+    pub started_at: DateTime<Utc>,
+}
+
+/// OS-enforced exclusive lease preventing concurrent CLI + Desktop Autopilot writers.
+///
+/// Dropping this handle removes `autopilot-owner.json` while the OS lock is still
+/// held and then releases `.autopilot.lock`. If the owner process crashes, the OS
+/// releases `.autopilot.lock` automatically so callers never see stale-PID false
+/// positives.
+#[derive(Debug)]
+pub struct AutopilotLease {
+    info: AutopilotLeaseInfo,
+    owner_path: PathBuf,
+    _lock_file: fs::File,
+}
+
+impl AutopilotLease {
+    /// Metadata describing this active lease.
+    pub fn info(&self) -> &AutopilotLeaseInfo {
+        &self.info
+    }
+}
+
+impl Drop for AutopilotLease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.owner_path);
+    }
 }
 
 /// One policy-authorized local memory item prepared for a live meeting doc.
@@ -1073,6 +1124,47 @@ pub(crate) fn is_near_duplicate_text(existing: &str, candidate: &str) -> bool {
     let intersection = a_tokens.intersection(&b_tokens).count();
     let union = a_tokens.union(&b_tokens).count();
     union > 0 && (intersection as f32 / union as f32) >= 0.72
+}
+
+/// Extract an existing managed approved meeting doc block from a markdown file,
+/// including its start and end HTML comment markers.
+pub fn extract_approved_doc_from_markdown(existing: &str) -> Option<String> {
+    let start_idx = existing.find(APPROVED_DOC_START_PREFIX)?;
+    let end_rel = existing[start_idx..].find(APPROVED_DOC_END_MARKER)?;
+    let end_idx = start_idx + end_rel + APPROVED_DOC_END_MARKER.len();
+    Some(existing[start_idx..end_idx].to_string())
+}
+
+/// Remove any managed approved meeting doc block from a markdown file while
+/// preserving surrounding content and clean trailing newlines.
+pub fn remove_approved_doc_from_markdown(existing: &str) -> String {
+    let Some(start_idx) = existing.find(APPROVED_DOC_START_PREFIX) else {
+        return existing.to_string();
+    };
+    let Some(end_rel) = existing[start_idx..].find(APPROVED_DOC_END_MARKER) else {
+        return existing.to_string();
+    };
+    let end_idx = start_idx + end_rel + APPROVED_DOC_END_MARKER.len();
+    let before = existing[..start_idx].trim_end_matches('\n');
+    let after = existing[end_idx..].trim_start_matches('\n');
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{before}\n"),
+        (true, false) => {
+            if after.ends_with('\n') {
+                after.to_string()
+            } else {
+                format!("{after}\n")
+            }
+        }
+        (false, false) => {
+            let mut out = format!("{before}\n\n{after}");
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out
+        }
+    }
 }
 
 /// Idempotently merge a rendered human-approved meeting doc block into an
@@ -1212,14 +1304,31 @@ pub fn build_memory_prep_cards(
                 let prevs: Vec<_> = conflict
                     .previous
                     .iter()
-                    .filter(|p| meeting_involves_person(&p.path, person))
+                    .filter(|p| {
+                        meeting_involves_person(&p.path, person)
+                            && p.path != conflict.latest.path
+                            && p.date != conflict.latest.date
+                            && !is_near_duplicate_text(&conflict.latest.what, &p.what)
+                    })
                     .collect();
                 if prevs.is_empty() {
                     continue;
                 }
                 prevs
             } else {
-                conflict.previous.iter().collect()
+                let prevs: Vec<_> = conflict
+                    .previous
+                    .iter()
+                    .filter(|p| {
+                        p.path != conflict.latest.path
+                            && p.date != conflict.latest.date
+                            && !is_near_duplicate_text(&conflict.latest.what, &p.what)
+                    })
+                    .collect();
+                if prevs.is_empty() {
+                    continue;
+                }
+                prevs
             };
             if let Some(ref needle) = topic_lower {
                 let hay = format!(
@@ -1377,6 +1486,91 @@ impl MeetingDocStore {
         let file = open_lock_file_0600(&lock_path)?;
         file.lock_exclusive()?;
         Ok(file)
+    }
+
+    fn autopilot_lock_path(&self) -> PathBuf {
+        self.root.join(".autopilot.lock")
+    }
+
+    fn autopilot_owner_path(&self) -> PathBuf {
+        self.root.join("autopilot-owner.json")
+    }
+
+    /// Inspect whether an active OS-locked Autopilot lease exists for this store.
+    ///
+    /// Returns `None` if no process currently holds `.autopilot.lock` (even if a
+    /// stale `autopilot-owner.json` was left behind after a crash).
+    pub fn inspect_autopilot_lease(&self) -> Option<AutopilotLeaseInfo> {
+        let lock_path = self.autopilot_lock_path();
+        if !lock_path.exists() {
+            return None;
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()?;
+        if file.try_lock_exclusive().is_ok() {
+            // Nobody holds the lock; clean up any stale metadata file.
+            let _ = fs::remove_file(self.autopilot_owner_path());
+            let _ = file.unlock();
+            return None;
+        }
+        // Active lock held by another open file descriptor (same or different process).
+        if let Ok(bytes) = fs::read(self.autopilot_owner_path()) {
+            if let Ok(info) = serde_json::from_slice::<AutopilotLeaseInfo>(&bytes) {
+                return Some(info);
+            }
+        }
+        Some(AutopilotLeaseInfo {
+            pid: 0,
+            source: "another process".to_string(),
+            session_id: None,
+            started_at: Utc::now(),
+        })
+    }
+
+    /// Acquire the exclusive Autopilot writer lease for this store.
+    ///
+    /// Fails with [`MeetingDocError::AutopilotAlreadyRunning`] if another CLI or
+    /// desktop Autopilot instance already holds the lease.
+    pub fn try_acquire_autopilot_lease(
+        &self,
+        source: &str,
+        session_id: Option<&str>,
+    ) -> Result<AutopilotLease, MeetingDocError> {
+        fs::create_dir_all(&self.root)?;
+        set_dir_permissions_0700(&self.root);
+        let lock_path = self.autopilot_lock_path();
+        let owner_path = self.autopilot_owner_path();
+        let file = open_lock_file_0600(&lock_path)?;
+        if file.try_lock_exclusive().is_err() {
+            let (owner_source, owner_pid) = fs::read(&owner_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<AutopilotLeaseInfo>(&bytes).ok())
+                .map(|info| (info.source, info.pid))
+                .unwrap_or_else(|| ("another process".to_string(), 0));
+            return Err(MeetingDocError::AutopilotAlreadyRunning {
+                owner: owner_source,
+                pid: owner_pid,
+            });
+        }
+        let info = AutopilotLeaseInfo {
+            pid: std::process::id(),
+            source: source.trim().to_string(),
+            session_id: session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            started_at: Utc::now(),
+        };
+        let bytes = serde_json::to_vec_pretty(&info)?;
+        write_atomic_0600(&owner_path, &bytes)?;
+        Ok(AutopilotLease {
+            info,
+            owner_path,
+            _lock_file: file,
+        })
     }
 
     /// Initialize a new meeting doc bound to `session_id` with optional seeded
@@ -1560,7 +1754,7 @@ impl MeetingDocStore {
                 doc.outline.rev += 1;
             }
             SectionKind::Advice => {
-                let id = format!("c{}", doc.advice.cards.len() + 1);
+                let id = next_advice_card_id("c", &doc.advice.cards);
                 let expires_at = req
                     .ttl_secs
                     .map(|secs| now + Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)));
@@ -1698,6 +1892,32 @@ impl MeetingDocStore {
         self.save_and_project(doc, false)
     }
 
+    /// Dismiss (remove) an advice card from the `advice` section.
+    /// Allowed even after the meeting doc is frozen.
+    pub fn dismiss_advice(
+        &self,
+        session_id: Option<&str>,
+        card_id: &str,
+    ) -> Result<WriteOutcome, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
+        let mut doc = self.load(session_id)?;
+        let idx = doc
+            .advice
+            .cards
+            .iter()
+            .position(|c| c.id == card_id)
+            .ok_or_else(|| MeetingDocError::ItemNotFound {
+                section: SectionKind::Advice.as_str().into(),
+                item_id: card_id.to_string(),
+            })?;
+        doc.advice.cards.remove(idx);
+        let now = Utc::now();
+        doc.advice.rev += 1;
+        doc.revision += 1;
+        doc.updated_at = now;
+        self.save_and_project(doc, false)
+    }
+
     /// Record a leftover transcript generation to exclude when a new doc is
     /// initialized while an earlier meeting's JSONL is still on disk.
     pub fn set_excluded_transcript_generation(
@@ -1801,7 +2021,7 @@ impl MeetingDocStore {
                 continue;
             }
             if !exists_advice {
-                let id = format!("adv{}", doc.advice.cards.len() + 1);
+                let id = next_advice_card_id("adv", &doc.advice.cards);
                 doc.advice.cards.push(AdviceCard {
                     id,
                     text: text.to_string(),
@@ -2067,7 +2287,7 @@ impl MeetingDocStore {
                 skipped_duplicates += 1;
                 continue;
             }
-            let id = format!("adv{}", doc.advice.cards.len() + 1);
+            let id = next_advice_card_id("adv", &doc.advice.cards);
             let expires_at = card
                 .ttl_secs
                 .map(|secs| now + Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)));
@@ -2149,6 +2369,7 @@ impl MeetingDocStore {
                 promoted_questions: 0,
                 wrote: false,
                 rendered: None,
+                previous_approved_block: None,
             });
         };
 
@@ -2160,46 +2381,13 @@ impl MeetingDocStore {
                 promoted_questions,
                 wrote: false,
                 rendered,
+                previous_approved_block: None,
             });
         }
 
-        let meta = fs::symlink_metadata(meeting_path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(MeetingDocError::InvalidInput(format!(
-                "refusing to promote into non-regular or symlink path: {}",
-                meeting_path.display()
-            )));
-        }
-        // Serialize against any cooperating promoter targeting the same meeting
-        // file (even from distinct store roots) via a persistent, never-unlinked
-        // per-target lock inside Minutes's controlled lock directory so the lock
-        // file inode stays stable across queued waiters. Hash the canonicalized
-        // parent + literal file name (never following a symlink on the target
-        // itself), re-validate `symlink_metadata` under the lock, and write to
-        // `meeting_path` directly.
-        let lock_key = match (meeting_path.parent(), meeting_path.file_name()) {
-            (Some(parent), Some(file_name)) => {
-                let canon_parent =
-                    fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                canon_parent.join(file_name)
-            }
-            _ => meeting_path.to_path_buf(),
-        };
-        let target_hash = sha256_hex(lock_key.to_string_lossy().as_bytes());
-        let locks_dir = crate::config::Config::minutes_dir().join("locks");
-        fs::create_dir_all(&locks_dir)?;
-        set_dir_permissions_0700(&locks_dir);
-        let target_lock_path = locks_dir.join(format!("promote-{target_hash}.lock"));
-        let target_lock = open_lock_file_0600(&target_lock_path)?;
-        target_lock.lock_exclusive()?;
-        let locked_meta = fs::symlink_metadata(meeting_path)?;
-        if locked_meta.file_type().is_symlink() || !locked_meta.file_type().is_file() {
-            return Err(MeetingDocError::InvalidInput(format!(
-                "refusing to promote into non-regular or symlink path: {}",
-                meeting_path.display()
-            )));
-        }
+        let target_lock = lock_meeting_target(meeting_path)?;
         let existing = fs::read_to_string(meeting_path)?;
+        let previous_approved_block = extract_approved_doc_from_markdown(&existing);
         let merged = merge_approved_doc_into_markdown(&existing, block);
         write_atomic_preserve_mode(meeting_path, merged.as_bytes())?;
         drop(target_lock);
@@ -2211,7 +2399,32 @@ impl MeetingDocStore {
             promoted_questions,
             wrote: true,
             rendered,
+            previous_approved_block,
         })
+    }
+
+    /// Undo a previous `promote_into_meeting_file` by restoring `previous_approved_block`
+    /// (if the file already had an earlier approved block) or removing the managed
+    /// approved block cleanly when none existed before.
+    pub fn undo_promote_in_meeting_file(
+        meeting_path: &Path,
+        previous_approved_block: Option<&str>,
+    ) -> Result<bool, MeetingDocError> {
+        let target_lock = lock_meeting_target(meeting_path)?;
+        let existing = fs::read_to_string(meeting_path)?;
+        if extract_approved_doc_from_markdown(&existing).is_none()
+            && previous_approved_block.is_none()
+        {
+            drop(target_lock);
+            return Ok(false);
+        }
+        let restored = match previous_approved_block {
+            Some(prev) => merge_approved_doc_into_markdown(&existing, prev),
+            None => remove_approved_doc_from_markdown(&existing),
+        };
+        write_atomic_preserve_mode(meeting_path, restored.as_bytes())?;
+        drop(target_lock);
+        Ok(true)
     }
 
     fn save_and_project(
@@ -2268,6 +2481,61 @@ impl MeetingDocStore {
             projection_tamper_detected: tamper_detected,
         })
     }
+}
+
+fn next_advice_card_id(prefix: &str, cards: &[AdviceCard]) -> String {
+    let max_num = cards
+        .iter()
+        .filter_map(|c| c.id.strip_prefix(prefix)?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    let mut n = max_num.max(cards.len()) + 1;
+    loop {
+        let candidate = format!("{prefix}{n}");
+        if !cards.iter().any(|c| c.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn lock_meeting_target(meeting_path: &Path) -> Result<fs::File, MeetingDocError> {
+    let meta = fs::symlink_metadata(meeting_path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(MeetingDocError::InvalidInput(format!(
+            "refusing to modify non-regular or symlink path: {}",
+            meeting_path.display()
+        )));
+    }
+    // Serialize against any cooperating promoter targeting the same meeting
+    // file (even from distinct store roots) via a persistent, never-unlinked
+    // per-target lock inside Minutes's controlled lock directory so the lock
+    // file inode stays stable across queued waiters. Hash the canonicalized
+    // parent + literal file name (never following a symlink on the target
+    // itself), re-validate `symlink_metadata` under the lock, and write to
+    // `meeting_path` directly.
+    let lock_key = match (meeting_path.parent(), meeting_path.file_name()) {
+        (Some(parent), Some(file_name)) => {
+            let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent.join(file_name)
+        }
+        _ => meeting_path.to_path_buf(),
+    };
+    let target_hash = sha256_hex(lock_key.to_string_lossy().as_bytes());
+    let locks_dir = crate::config::Config::minutes_dir().join("locks");
+    fs::create_dir_all(&locks_dir)?;
+    set_dir_permissions_0700(&locks_dir);
+    let target_lock_path = locks_dir.join(format!("promote-{target_hash}.lock"));
+    let target_lock = open_lock_file_0600(&target_lock_path)?;
+    target_lock.lock_exclusive()?;
+    let locked_meta = fs::symlink_metadata(meeting_path)?;
+    if locked_meta.file_type().is_symlink() || !locked_meta.file_type().is_file() {
+        return Err(MeetingDocError::InvalidInput(format!(
+            "refusing to modify non-regular or symlink path: {}",
+            meeting_path.display()
+        )));
+    }
+    Ok(target_lock)
 }
 
 fn verify_session(doc: &MeetingDoc, requested: Option<&str>) -> Result<(), MeetingDocError> {
@@ -2906,5 +3174,147 @@ mod tests {
             "all 8 concurrent human notes must survive"
         );
         assert!(final_doc.outline.body.contains("Outline pass"));
+    }
+
+    #[test]
+    fn dismiss_advice_removes_card_and_next_id_does_not_collide() {
+        let (_dir, store) = test_store(Some("claude: live_doc.advice\n"));
+        store
+            .init("sess-adv", Some("Advice Test".into()), &[])
+            .unwrap();
+        let cite = vec![Citation {
+            source_kind: CitationSourceKind::TranscriptFinal,
+            event_id: "line-1".into(),
+        }];
+        let out1 = store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-adv".into()),
+                section: SectionKind::Advice,
+                expected_rev: 0,
+                agent_id: "claude".into(),
+                content: "First advice card".into(),
+                citations: cite.clone(),
+                ttl_secs: None,
+            })
+            .unwrap();
+        let out2 = store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-adv".into()),
+                section: SectionKind::Advice,
+                expected_rev: out1.doc.advice.rev,
+                agent_id: "claude".into(),
+                content: "Second advice card".into(),
+                citations: cite.clone(),
+                ttl_secs: None,
+            })
+            .unwrap();
+        assert_eq!(out2.doc.advice.cards.len(), 2);
+        let first_id = out2.doc.advice.cards[0].id.clone();
+
+        // Dismiss works even when frozen.
+        store.freeze(Some("sess-adv")).unwrap();
+        let after = store.dismiss_advice(Some("sess-adv"), &first_id).unwrap();
+        assert_eq!(after.doc.advice.cards.len(), 1);
+        assert_eq!(after.doc.advice.cards[0].text, "Second advice card");
+
+        // Missing ID returns ItemNotFound.
+        let err = store
+            .dismiss_advice(Some("sess-adv"), "nonexistent")
+            .unwrap_err();
+        assert!(matches!(err, MeetingDocError::ItemNotFound { .. }));
+    }
+
+    #[test]
+    fn promote_and_undo_promote_restore_original_and_prior_blocks() {
+        let (dir, store) = test_store(None);
+        store
+            .init("sess-undo", Some("Undo Test".into()), &[])
+            .unwrap();
+        store
+            .append_user_note(Some("sess-undo"), "Important note to promote", None)
+            .unwrap();
+
+        let meeting_file = dir.path().join("2026-12-10-saved.md");
+        let original = "---\ntitle: Saved Call\n---\n\n## Summary\n\nOriginal summary.\n";
+        fs::write(&meeting_file, original).unwrap();
+
+        // First promote writes block and records previous_approved_block == None.
+        let outcome1 = store
+            .promote_into_meeting_file(Some("sess-undo"), &meeting_file, false)
+            .unwrap();
+        assert!(outcome1.wrote);
+        assert!(outcome1.previous_approved_block.is_none());
+        let promoted_content = fs::read_to_string(&meeting_file).unwrap();
+        assert!(promoted_content.contains("Important note to promote"));
+
+        // Undo restores exact original file without the approved block.
+        let undone1 = MeetingDocStore::undo_promote_in_meeting_file(&meeting_file, None).unwrap();
+        assert!(undone1);
+        assert_eq!(fs::read_to_string(&meeting_file).unwrap(), original);
+
+        // Second promote -> third promote -> undo restores second promote's block.
+        let outcome2 = store
+            .promote_into_meeting_file(Some("sess-undo"), &meeting_file, false)
+            .unwrap();
+        assert!(outcome2.wrote);
+        store
+            .append_user_note(Some("sess-undo"), "Second note", None)
+            .unwrap();
+        let outcome3 = store
+            .promote_into_meeting_file(Some("sess-undo"), &meeting_file, false)
+            .unwrap();
+        assert!(outcome3.previous_approved_block.is_some());
+        assert!(fs::read_to_string(&meeting_file)
+            .unwrap()
+            .contains("Second note"));
+
+        let undone2 = MeetingDocStore::undo_promote_in_meeting_file(
+            &meeting_file,
+            outcome3.previous_approved_block.as_deref(),
+        )
+        .unwrap();
+        assert!(undone2);
+        let restored = fs::read_to_string(&meeting_file).unwrap();
+        assert!(restored.contains("Important note to promote"));
+        assert!(!restored.contains("Second note"));
+    }
+
+    #[test]
+    fn autopilot_lease_prevents_concurrent_writers_and_clears_on_drop() {
+        let (_dir, store) = test_store(None);
+        assert!(store.inspect_autopilot_lease().is_none());
+
+        let lease = store
+            .try_acquire_autopilot_lease("cli", Some("sess-ap"))
+            .unwrap();
+        assert_eq!(lease.info().source, "cli");
+        assert_eq!(lease.info().pid, std::process::id());
+
+        // Inspecting while held reports the active owner.
+        let active = store
+            .inspect_autopilot_lease()
+            .expect("lease should be visible while held");
+        assert_eq!(active.source, "cli");
+        assert_eq!(active.pid, std::process::id());
+
+        // A second acquire attempt fails with AutopilotAlreadyRunning.
+        let err = store
+            .try_acquire_autopilot_lease("desktop", Some("sess-ap"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MeetingDocError::AutopilotAlreadyRunning { ref owner, pid }
+                if owner == "cli" && pid == std::process::id()
+        ));
+
+        // Dropping releases the lock and removes the owner file.
+        drop(lease);
+        assert!(store.inspect_autopilot_lease().is_none());
+
+        // Re-acquiring succeeds immediately.
+        let lease2 = store
+            .try_acquire_autopilot_lease("desktop", Some("sess-ap"))
+            .unwrap();
+        assert_eq!(lease2.info().source, "desktop");
     }
 }

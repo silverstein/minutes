@@ -609,6 +609,112 @@ fn validate_agent_annotation_request(
     Ok(())
 }
 
+/// All valid capability scope names recognized in `~/.minutes/agents.allow`.
+pub const KNOWN_AGENT_CAPABILITY_SCOPES: &[&str] = &[
+    AGENT_ANNOTATION_EVENT_TYPE,
+    "live_doc.outline",
+    "live_doc.agenda",
+    "live_doc.advice",
+    "live_doc.questions",
+    "live_doc.decisions",
+];
+
+/// Validation warning emitted when `~/.minutes/agents.allow` contains an
+/// unrecognized capability name (for example `live_doc.decision` instead of
+/// `live_doc.decisions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowlistScopeWarning {
+    pub line: usize,
+    pub agent: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn suggest_known_scope(unknown: &str) -> Option<String> {
+    let lower = unknown.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for &known in KNOWN_AGENT_CAPABILITY_SCOPES {
+        let dist = edit_distance(&lower, known);
+        if dist <= 3 && best.is_none_or(|(best_d, _)| dist < best_d) {
+            best = Some((dist, known));
+        }
+    }
+    best.map(|(_, s)| s.to_string())
+}
+
+/// Validate every explicit capability token in `agents.allow` content against
+/// [`KNOWN_AGENT_CAPABILITY_SCOPES`], returning structured warnings with
+/// nearest-match suggestions for typos.
+pub fn validate_agents_allowlist_str(input: &str) -> Vec<AllowlistScopeWarning> {
+    let mut warnings = Vec::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((agent, scopes)) = parse_agents_allowlist_line(line) else {
+            continue;
+        };
+        for scope in scopes {
+            if !KNOWN_AGENT_CAPABILITY_SCOPES.contains(&scope) {
+                warnings.push(AllowlistScopeWarning {
+                    line: idx + 1,
+                    agent: agent.to_string(),
+                    scope: scope.to_string(),
+                    suggestion: suggest_known_scope(scope),
+                });
+            }
+        }
+    }
+    warnings
+}
+
+/// Validate `allowlist_path` against [`KNOWN_AGENT_CAPABILITY_SCOPES`].
+/// Returns an empty list if the file does not exist.
+pub fn validate_agents_allowlist(
+    allowlist_path: &Path,
+) -> std::io::Result<Vec<AllowlistScopeWarning>> {
+    if !allowlist_path.exists() {
+        return Ok(Vec::new());
+    }
+    let input = fs::read_to_string(allowlist_path)?;
+    Ok(validate_agents_allowlist_str(&input))
+}
+
+fn log_unknown_allowlist_scopes(input: &str, allowlist_path: &Path) {
+    for warning in validate_agents_allowlist_str(input) {
+        tracing::warn!(
+            path = %allowlist_path.display(),
+            line = warning.line,
+            agent = %warning.agent,
+            scope = %warning.scope,
+            suggestion = warning.suggestion.as_deref().unwrap_or(""),
+            "unknown capability scope in agents.allow (grant ignored)"
+        );
+    }
+}
+
 /// Check whether `agent_id` is explicitly granted `scope` in `allowlist_path`.
 ///
 /// Unlike [`is_agent_event_allowlisted`] (which preserves legacy bare-agent
@@ -625,6 +731,7 @@ pub fn is_agent_scope_explicitly_allowlisted(
     }
 
     let allowlist = fs::read_to_string(allowlist_path)?;
+    log_unknown_allowlist_scopes(&allowlist, allowlist_path);
     Ok(parse_agents_allowlist_explicit_scope(
         &allowlist, agent_id, scope,
     ))
@@ -654,6 +761,7 @@ fn is_agent_event_allowlisted(
     }
 
     let allowlist = fs::read_to_string(allowlist_path)?;
+    log_unknown_allowlist_scopes(&allowlist, allowlist_path);
     Ok(parse_agents_allowlist_allows(
         &allowlist, agent_id, event_type,
     ))
@@ -2748,5 +2856,32 @@ mod tests {
         assert!(
             !is_agent_scope_explicitly_allowlisted("claude", "live_doc.outline", &missing).unwrap()
         );
+    }
+
+    #[test]
+    fn validate_agents_allowlist_flags_typos_and_suggests_nearest_scope() {
+        let raw = "\
+# valid entries
+claude: live_doc.outline, live_doc.agenda, live_doc.advice, live_doc.questions, live_doc.decisions
+codex: agent.annotation
+# typo: missing plural 's'
+claude-sidekick: live_doc.decision, live_doc.adivce, totally_bogus
+";
+        let warnings = validate_agents_allowlist_str(raw);
+        assert_eq!(warnings.len(), 3, "expected 3 warnings: {warnings:?}");
+
+        assert_eq!(warnings[0].line, 5);
+        assert_eq!(warnings[0].agent, "claude-sidekick");
+        assert_eq!(warnings[0].scope, "live_doc.decision");
+        assert_eq!(
+            warnings[0].suggestion.as_deref(),
+            Some("live_doc.decisions")
+        );
+
+        assert_eq!(warnings[1].scope, "live_doc.adivce");
+        assert_eq!(warnings[1].suggestion.as_deref(), Some("live_doc.advice"));
+
+        assert_eq!(warnings[2].scope, "totally_bogus");
+        assert_eq!(warnings[2].suggestion, None);
     }
 }

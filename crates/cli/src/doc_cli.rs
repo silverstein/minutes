@@ -128,12 +128,12 @@ pub enum DocAction {
         #[arg(long)]
         session: Option<String>,
     },
-    /// Dismiss a proposed question or decision
+    /// Dismiss a proposed question, proposed decision, or advice card
     Dismiss {
-        /// Section: questions or decisions
+        /// Section: questions, decisions, or advice
         #[arg(long)]
         section: String,
-        /// Item ID
+        /// Item or card ID
         #[arg(long)]
         item: String,
         /// Require the doc to belong to this capture session
@@ -305,6 +305,32 @@ fn active_capture_session() -> Option<String> {
     live_transcript_owner().session_id
 }
 
+fn warn_allowlist_issues(store: &MeetingDocStore) {
+    let default_store = MeetingDocStore::default_store();
+    if store.store_path() != default_store.store_path() {
+        return;
+    }
+    let path = minutes_core::events::agents_allowlist_path();
+    let Ok(warnings) = minutes_core::events::validate_agents_allowlist(&path) else {
+        return;
+    };
+    for w in warnings {
+        let hint = w
+            .suggestion
+            .as_deref()
+            .map(|s| format!(" — did you mean '{s}'?"))
+            .unwrap_or_default();
+        eprintln!(
+            "[minutes] Warning: {} line {}: unknown capability '{}' for agent '{}'{}",
+            path.display(),
+            w.line,
+            w.scope,
+            w.agent,
+            hint
+        );
+    }
+}
+
 fn report(outcome: &WriteOutcome, what: &str, out: &mut impl std::io::Write) -> Result<()> {
     writeln!(out, "{what} (doc revision {}).", outcome.doc.revision)?;
     if outcome.projection_tamper_detected {
@@ -349,6 +375,7 @@ fn run_with_config(
                 ),
             };
             let doc = store.init_with_transcript_policy(session, title, &agenda, policy)?;
+            warn_allowlist_issues(store);
             writeln!(
                 out,
                 "Meeting doc created for session {} with {} agenda item(s): {}",
@@ -395,6 +422,7 @@ fn run_with_config(
             ttl,
             session,
         } => {
+            warn_allowlist_issues(store);
             let content = read_content(text)?;
             let outcome = store.apply_agent_write(AgentSectionWrite {
                 session_id: session,
@@ -415,6 +443,7 @@ fn run_with_config(
             cite,
             session,
         } => {
+            warn_allowlist_issues(store);
             let outcome = store.apply_agent_agenda_status(AgentAgendaUpdate {
                 session_id: session,
                 item_id: item,
@@ -448,7 +477,24 @@ fn run_with_config(
             let cards =
                 build_memory_prep_cards(config, topic.as_deref(), person.as_deref(), limit)?;
             if cards.is_empty() {
-                writeln!(out, "No matching policy-authorized memory items found.")?;
+                match (
+                    person.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    topic.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    (Some(p), Some(t)) => writeln!(
+                        out,
+                        "No prior history found for {p} on '{t}'; nothing seeded."
+                    )?,
+                    (Some(p), None) => {
+                        writeln!(out, "No prior history found for {p}; nothing seeded.")?
+                    }
+                    (None, Some(t)) => {
+                        writeln!(out, "No prior history found for '{t}'; nothing seeded.")?
+                    }
+                    (None, None) => {
+                        writeln!(out, "No matching policy-authorized memory items found.")?
+                    }
+                }
             } else {
                 let res = store.apply_memory_prep(session.as_deref(), &cards)?;
                 report(
@@ -982,13 +1028,18 @@ fn decide(
     action: &str,
     out: &mut impl std::io::Write,
 ) -> Result<()> {
-    let outcome = store.decide_proposal(
-        session.as_deref(),
-        SectionKind::parse(section)?,
-        item,
-        UserDecisionAction::parse(action)?,
-    )?;
-    let what = if action == "accept" {
+    let parsed_section = SectionKind::parse(section)?;
+    let parsed_action = UserDecisionAction::parse(action)?;
+    let outcome = match (parsed_section, parsed_action) {
+        (SectionKind::Advice, UserDecisionAction::Dismiss) => {
+            store.dismiss_advice(session.as_deref(), item)?
+        }
+        (SectionKind::Advice, UserDecisionAction::Accept) => {
+            bail!("advice cards can be dismissed, not accepted; use `minutes doc dismiss --section advice --item {item}`");
+        }
+        _ => store.decide_proposal(session.as_deref(), parsed_section, item, parsed_action)?,
+    };
+    let what = if parsed_action == UserDecisionAction::Accept {
         "Accepted"
     } else {
         "Dismissed"
@@ -1090,6 +1141,8 @@ fn cmd_doc_autopilot(
     config: &Config,
 ) -> Result<()> {
     let backend = resolve_strategist_backend(config)?;
+    let _autopilot_lease = store.try_acquire_autopilot_lease("cli", session)?;
+    warn_allowlist_issues(store);
     let info = backend.info();
     let poll = Duration::from_secs(interval_secs.clamp(5, 300));
     let min_new_lines = min_lines.max(1);

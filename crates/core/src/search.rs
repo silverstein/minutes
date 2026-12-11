@@ -2567,15 +2567,24 @@ fn consistency_report_at_once(
     let mut decision_conflicts = Vec::new();
     for (topic, mut entries) in decision_groups {
         entries.sort_by(|a, b| a.0.date.cmp(&b.0.date));
-        let mut unique_values = std::collections::HashSet::new();
-        for (entry, _) in &entries {
-            unique_values.insert(normalize_decision_value(&entry.what));
-        }
+        let Some((latest_entry, latest_supersedes)) = entries.pop() else {
+            continue;
+        };
+        let latest_norm = normalize_decision_value(&latest_entry.what);
+        let previous_entries: Vec<ReportEntry> = entries
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .filter(|prev| {
+                // Suppress false conflicts from the same meeting, identical
+                // timestamps, or near-identical rewordings of the same decision.
+                prev.path != latest_entry.path
+                    && prev.date != latest_entry.date
+                    && normalize_decision_value(&prev.what) != latest_norm
+                    && !crate::meeting_doc::is_near_duplicate_text(&latest_entry.what, &prev.what)
+            })
+            .collect();
 
-        if unique_values.len() > 1 {
-            let (latest_entry, latest_supersedes) = entries.pop().expect("entries not empty");
-            let previous_entries: Vec<ReportEntry> =
-                entries.into_iter().map(|(entry, _)| entry).collect();
+        if !previous_entries.is_empty() {
             let resolution =
                 explicit_supersedes_resolution(latest_supersedes.as_deref(), &previous_entries);
             decision_conflicts.push(DecisionConflict {
@@ -5870,5 +5879,86 @@ mod tests {
             .stale_commitments
             .iter()
             .all(|stale| stale.entry.what != "Draft board pricing memo"));
+    }
+
+    #[test]
+    fn consistency_report_suppresses_same_meeting_and_near_duplicate_decision_conflicts() {
+        let _guard = crate::test_support::home_env_lock();
+        let dir = TempDir::new().unwrap();
+        // Same meeting with two decisions sharing a topic — must NOT self-conflict.
+        let m1 = dir.path().join("2026-12-01-launch.md");
+        std::fs::write(
+            &m1,
+            r#"---
+title: Launch Sync
+type: meeting
+date: 2026-12-01T10:00:00Z
+duration: 20m
+attendees:
+  - Mat
+decisions:
+  - text: "Pricing: keep free tier at 300 minutes per month"
+    topic: pricing
+  - text: "Pricing: keep free tier at 300 mins per month"
+    topic: pricing
+---
+# Launch Sync
+"#,
+        )
+        .unwrap();
+
+        // Next day with a near-duplicate rewording — must NOT conflict.
+        let m2 = dir.path().join("2026-12-02-launch-followup.md");
+        std::fs::write(
+            &m2,
+            r#"---
+title: Launch Followup
+type: meeting
+date: 2026-12-02T10:00:00Z
+duration: 15m
+attendees:
+  - Mat
+decisions:
+  - text: "Pricing: keep free tier at 300 minutes per month."
+    topic: pricing
+---
+# Launch Followup
+"#,
+        )
+        .unwrap();
+
+        let config = Config {
+            output_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let overlay_db = TempDir::new().unwrap().path().join("overlays.db");
+        let report = consistency_report_at(&config, None, 14, &overlay_db).unwrap();
+        assert!(
+            report.decision_conflicts.is_empty(),
+            "same-meeting / near-duplicate decisions should not conflict: {:?}",
+            report.decision_conflicts
+        );
+
+        // A genuinely contradictory decision on a later date DOES conflict.
+        let m3 = dir.path().join("2026-12-05-pricing-change.md");
+        std::fs::write(
+            &m3,
+            r#"---
+title: Pricing Change
+type: meeting
+date: 2026-12-05T10:00:00Z
+duration: 15m
+attendees:
+  - Mat
+decisions:
+  - text: "Pricing: remove the free tier and charge $19 monthly"
+    topic: pricing
+---
+# Pricing Change
+"#,
+        )
+        .unwrap();
+        let report2 = consistency_report_at(&config, None, 14, &overlay_db).unwrap();
+        assert_eq!(report2.decision_conflicts.len(), 1);
     }
 }

@@ -79,6 +79,19 @@ reads when you ask a question, but it must not create a shell polling loop or
 claim that merely leaving the terminal open provides continuous monitoring.
 Use Coach when you need continuous low-latency nudges on such a host.
 
+## Terminal views of the Live Meeting Doc
+
+Desktop users do not need any of these. The Live Doc side panel in Minutes
+Desktop (`⌘⇧D`, or `Ctrl+Shift+D` on Windows and Linux) covers prep, live
+notes, proposals, and wrap-up without a terminal. The three terminal views read
+the same local meeting doc and suit different ways of working:
+
+| Command | What it opens | Use it when |
+| --- | --- | --- |
+| `minutes doc review` | A temporary loopback-only browser review page. **Send to Agent & Close Review** shuts it down and prints a review summary to stdout | A coding agent needs you to accept or dismiss proposals, then read your decisions back |
+| `minutes room --doc` | A Rex or herdr split with a read-only live transcript pane, a live Meeting Doc pane, and your agent pane | You run the call from a terminal workspace and want to watch the doc beside your agent |
+| `minutes-tui` (Labs) | A standalone terminal cockpit (`tooling/minutes-tui/`) with transcript, audio waveform, rendered doc, one-key accept and dismiss, and a meetings archive | You want one full-screen terminal app instead of a pane layout |
+
 ## Native Recall roadmap
 
 The planned native experience attaches a Minutes-owned assistance session to

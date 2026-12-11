@@ -5892,7 +5892,7 @@ describe("agent trust readiness bridge", () => {
 
   it.each([
     ["/PRIVATE-PATH/minutes: error while loading shared libraries: libpipewire-0.3.so.0: cannot open shared object file: No such file or directory", "audio runtime library"],
-    ["/PRIVATE-PATH/minutes: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by /PRIVATE-PATH/minutes)", "glibc 2.39"],
+    ["/PRIVATE-PATH/minutes: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.36' not found (required by /PRIVATE-PATH/minutes)", "glibc 2.36"],
   ])("explains Linux loader failures without exposing stderr: %s", async (stderr, expected) => {
     const failure = Object.assign(new Error("PRIVATE-CONFIG-CANARY"), { stderr });
     const runner = async () => { throw failure; };

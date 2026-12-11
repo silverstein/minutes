@@ -42,6 +42,10 @@ STEP_ID = "sherpa-archive"
 MAC_STEP_ID = "sherpa-macos-archive"
 LOADER = "scripts/verify_sherpa_plugin_loads.py"
 PLUGIN = "libminutes_sherpa.so"
+LINUX_PLUGIN_BUILD = (
+    "( cd crates/sherpa-plugin && "
+    "../../.github/scripts/run-in-linux-release-debian12.sh cargo build --release --locked )"
+)
 # Every library the archive must contain. The plugin resolves the sherpa pair
 # through its own $ORIGIN, so an archive missing them ships a plugin that
 # cannot load on a machine that lacks a system copy.
@@ -285,21 +289,21 @@ MUTATIONS: list[tuple[str, object]] = [
     ("drops the legacy plugin build", lambda s: s.replace("--features legacy-static --target-dir target/legacy-static", "")),
     ("drops the shared archive", lambda s: s.replace('COPYFILE_DISABLE=1 tar czf "$out-shared.tar.gz" "$out"', "")),
     ("drops the plugin build", lambda s: s.replace(
-        "( cd crates/sherpa-plugin && cargo build --release --locked )", "")),
+        LINUX_PLUGIN_BUILD, "")),
     ("comments out the plugin build", lambda s: s.replace(
-        "( cd crates/sherpa-plugin && cargo build --release --locked )",
-        "# ( cd crates/sherpa-plugin && cargo build --release --locked )")),
+        LINUX_PLUGIN_BUILD,
+        "# " + LINUX_PLUGIN_BUILD)),
     ("deletes the plugin copy", lambda s: s.replace(
         '          cp "$plugin_dir/libminutes_sherpa.so" "$out/"\n', "")),
     ("comments out the load verification", lambda s: s.replace(
-        f'              "$GITHUB_WORKSPACE/{LOADER}" \\',
-        f'              # "$GITHUB_WORKSPACE/{LOADER}" \\')),
+        f'              /workspace/{LOADER} \\',
+        f'              # /workspace/{LOADER} \\')),
     ("repoints plugin_dir at the CLI target dir", lambda s: s.replace(
         'plugin_dir="crates/sherpa-plugin/target/release"',
         'plugin_dir="target/${{ matrix.target }}/release"')),
     ("verifies the build-tree plugin instead of the packaged one", lambda s: s.replace(
-        '"$GITHUB_WORKSPACE/$out/libminutes_sherpa.so" )',
-        '"$GITHUB_WORKSPACE/$plugin_dir/libminutes_sherpa.so" )')),
+        '"/workspace/$out/libminutes_sherpa.so"',
+        '"/workspace/$plugin_dir/libminutes_sherpa.so"')),
     ("guts the presence loop", lambda s: s.replace(
         '            test -f "$out/$lib" \\\n'
         '              || { echo "::error::$lib missing from the sherpa archive"; exit 1; }\n',
@@ -329,8 +333,8 @@ ACCEPTABLE: list[tuple[str, object]] = [
         "- name: Build sherpa-enabled Linux archive",
         "- name: Package the sherpa engine for Linux")),
     ("builds the plugin with --manifest-path", lambda s: s.replace(
-        "( cd crates/sherpa-plugin && cargo build --release --locked )",
-        "cargo build --release --locked --manifest-path crates/sherpa-plugin/Cargo.toml")),
+        LINUX_PLUGIN_BUILD,
+        ".github/scripts/run-in-linux-release-debian12.sh cargo build --release --locked --manifest-path crates/sherpa-plugin/Cargo.toml")),
 ]
 
 

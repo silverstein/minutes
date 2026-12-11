@@ -3764,13 +3764,13 @@ function linuxLoaderGuidance(error: unknown, platform: NodeJS.Platform): string 
   // Never echo stderr or paths; recognize only known runtime prerequisites.
   if (/error while loading shared libraries: (?:libpipewire-0\.3|libasound)\.so\.[0-9]+: cannot open shared object file/.test(stderr)) {
     return "The Minutes Linux engine cannot start because an audio runtime library is missing. " +
-      "On Ubuntu 24.04, install libasound2t64 and libpipewire-0.3-0t64, then restart the MCP host. " +
+      "On Ubuntu 24.04 or newer, install libasound2t64 and libpipewire-0.3-0t64; on Debian 12, install libasound2 and libpipewire-0.3-0. Then restart the MCP host. " +
       "These libraries are required even for read-only tools. " +
       "See https://github.com/silverstein/minutes/blob/main/docs/install.md#linux";
   }
   if (/version [`']GLIBC_2\.[0-9]{1,2}' not found/.test(stderr)) {
-    return "The downloaded Minutes Linux engine requires glibc 2.39 or newer (Ubuntu 24.04). " +
-      "On an older distribution such as Debian 12, build minutes-cli from source on that machine. " +
+    return "The downloaded Minutes Linux engine requires glibc 2.36 or newer (Debian 12). " +
+      "On an older distribution, build minutes-cli from source on that machine. " +
       "See https://github.com/silverstein/minutes/blob/main/docs/install.md#linux";
   }
   return null;

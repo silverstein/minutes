@@ -9215,6 +9215,35 @@ fn fold_unambiguous_first_names(
             if protected_user_slug.as_deref() == Some(first.as_str()) {
                 return None;
             }
+            // Never merge two distinct calendar invitees who already carry
+            // independent email addresses (e.g. `alex@example.org` and
+            // `alex.wu@example.net`) unless an email alias explicitly links them.
+            let short_emails: BTreeSet<&str> = people
+                .get(&first)
+                .map(|(_, aliases)| {
+                    aliases
+                        .iter()
+                        .filter(|a| a.contains('@'))
+                        .map(String::as_str)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target_emails: BTreeSet<&str> = people
+                .get(&targets[0])
+                .map(|(_, aliases)| {
+                    aliases
+                        .iter()
+                        .filter(|a| a.contains('@'))
+                        .map(String::as_str)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !short_emails.is_empty()
+                && !target_emails.is_empty()
+                && short_emails.is_disjoint(&target_emails)
+            {
+                return None;
+            }
             Some((first, targets[0].clone()))
         })
         .collect();
@@ -15621,5 +15650,49 @@ mod prepare_transcription_input_tests {
         drop(handle);
         drop(target_dir);
         drop(link_dir);
+    }
+
+    #[test]
+    fn fold_unambiguous_first_names_preserves_distinct_email_invitees() {
+        let mut people: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+        people.insert(
+            "alex".to_string(),
+            (
+                "Alex".to_string(),
+                BTreeSet::from(["alex@example.org".to_string()]),
+            ),
+        );
+        people.insert(
+            "alex-wu".to_string(),
+            (
+                "Alex Wu".to_string(),
+                BTreeSet::from(["alex.wu@example.net".to_string()]),
+            ),
+        );
+
+        fold_unambiguous_first_names(&mut people, None);
+        assert!(
+            people.contains_key("alex") && people.contains_key("alex-wu"),
+            "distinct email invitees must never be merged by first name"
+        );
+        assert!(!people["alex-wu"].1.contains("alex@example.org"));
+
+        // When only one record has an email (e.g., `alex@example.org` invited and
+        // `Alex Wu` spoken/mentioned with no conflicting email), folding still works.
+        let mut single_email: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+        single_email.insert(
+            "alex".to_string(),
+            (
+                "Alex".to_string(),
+                BTreeSet::from(["alex@example.org".to_string()]),
+            ),
+        );
+        single_email.insert(
+            "alex-wu".to_string(),
+            ("Alex Wu".to_string(), BTreeSet::new()),
+        );
+        fold_unambiguous_first_names(&mut single_email, None);
+        assert!(!single_email.contains_key("alex"));
+        assert!(single_email["alex-wu"].1.contains("alex@example.org"));
     }
 }

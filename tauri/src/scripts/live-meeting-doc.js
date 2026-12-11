@@ -7,11 +7,12 @@
 
   const $ = (id) => document.getElementById(id);
   const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
-  const GUIDE_DISMISSED_KEY = 'minutes_live_doc_guide_dismissed';
 
   let currentDoc = null;
   let currentGrants = null;
   let currentAutopilot = null;
+  let activePhase = 'live';
+  let userPinnedPhase = false;
   let busy = false;
   let openPollTimer = null;
   let bgPollTimer = null;
@@ -24,6 +25,7 @@
   const overlay = () => $('live-doc-overlay');
   const openBtn = () => $('btn-live-doc-open');
   const liveOpenBtn = () => $('btn-live-doc-from-live');
+  const recordingOpenBtn = () => $('btn-live-doc-from-recording');
   const badgeEl = () => $('live-doc-badge');
 
   function setStatus(text, isError = false) {
@@ -40,27 +42,67 @@
     el.dataset.error = String(Boolean(isError));
   }
 
-  function isGuideDismissed() {
-    try {
-      return window.localStorage?.getItem(GUIDE_DISMISSED_KEY) === '1';
-    } catch {
-      return false;
+  function isCaptureActive() {
+    return Boolean(
+      $('recording-bar')?.classList?.contains('active') ||
+      $('live-bar')?.classList?.contains('active')
+    );
+  }
+
+  function setAgentsDrawerOpen(open) {
+    const drawer = $('live-doc-grants-section');
+    const btn = $('btn-live-doc-agents');
+    if (drawer) drawer.hidden = !open;
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function toggleAgentsDrawer() {
+    const drawer = $('live-doc-grants-section');
+    if (!drawer) return;
+    setAgentsDrawerOpen(Boolean(drawer.hidden));
+  }
+
+  function setActivePhase(phase, { userChosen = false } = {}) {
+    const valid = phase === 'prep' || phase === 'wrapup' ? phase : 'live';
+    activePhase = valid;
+    if (userChosen) userPinnedPhase = true;
+    for (const p of ['prep', 'live', 'wrapup']) {
+      const tab = $(`live-doc-tab-${p}`);
+      const panel = $(`live-doc-phase-${p}`);
+      const selected = p === valid;
+      if (tab) tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (panel) panel.hidden = !selected;
     }
   }
 
-  function dismissGuide() {
-    try {
-      window.localStorage?.setItem(GUIDE_DISMISSED_KEY, '1');
-    } catch {
-      // Non-fatal in restricted storage environments.
-    }
-    const el = $('live-doc-guide');
-    if (el) el.hidden = true;
+  function chooseDefaultPhase(doc) {
+    if (!doc) return 'prep';
+    if (doc.frozen) return 'wrapup';
+    if (isCaptureActive()) return 'live';
+    const hasPrep = (doc.advice?.cards?.length || 0) > 0;
+    const hasOutline = Boolean((doc.outline?.body || '').trim());
+    if (hasPrep && !hasOutline && pendingCount(doc) === 0) return 'prep';
+    return 'live';
   }
 
-  function syncGuideVisibility() {
-    const el = $('live-doc-guide');
-    if (el) el.hidden = isGuideDismissed();
+  function syncPhaseCounts(doc) {
+    const prepCount = (doc?.advice?.cards?.length || 0) + (doc?.agenda?.items?.length || 0);
+    const liveCount = pendingCount(doc);
+    const wrapCount = promotableCount(doc);
+    const setCount = (id, n) => {
+      const el = $(id);
+      if (!el) return;
+      if (n > 0) {
+        el.textContent = String(n);
+        el.hidden = false;
+      } else {
+        el.textContent = '';
+        el.hidden = true;
+      }
+    };
+    setCount('live-doc-tab-prep-count', prepCount);
+    setCount('live-doc-tab-live-count', liveCount);
+    setCount('live-doc-tab-wrapup-count', wrapCount);
   }
 
   function syncPromoteButtons() {
@@ -196,10 +238,12 @@
       const count = Number(feed?.enrolledVoiceCount) || 0;
       if (count > 0) {
         chip.dataset.active = 'true';
-        chip.textContent = `${count} enrolled voice${count === 1 ? '' : 's'} active`;
+        chip.textContent = `${count} voiceprint${count === 1 ? '' : 's'} active`;
+        chip.title = 'Manage speaker voiceprints';
       } else {
         chip.dataset.active = 'false';
-        chip.textContent = 'Enroll voices in Voice Studio for live names';
+        chip.textContent = 'Set up voiceprint →';
+        chip.title = 'Open speaker voiceprint setup for live names';
       }
     }
     if (speakersEl) {
@@ -227,6 +271,7 @@
             const personEl = $('live-doc-prep-person');
             if (topicEl) topicEl.value = '';
             if (personEl) personEl.value = name;
+            setActivePhase('prep', { userChosen: true });
             handlePrep(false);
           });
           speakersEl.appendChild(pill);
@@ -276,7 +321,7 @@
     if (!body) {
       const empty = document.createElement('div');
       empty.className = 'live-doc-empty-line';
-      empty.textContent = 'No live outline yet. Turn on Live Autopilot or click Synthesize now during a call to maintain a cited running outline here.';
+      empty.textContent = 'No live outline yet. Turn on Auto-notes or click Update now during a call to keep a running outline here.';
       box.appendChild(empty);
       return;
     }
@@ -321,9 +366,9 @@
     if (!status) {
       toggle.setAttribute('aria-pressed', 'false');
       toggle.dataset.running = 'false';
-      if (toggleLabel) toggleLabel.textContent = 'Autopilot Off';
+      if (toggleLabel) toggleLabel.textContent = 'Auto-notes Off';
       meta.dataset.error = 'false';
-      meta.textContent = 'Live Autopilot status unavailable.';
+      meta.textContent = 'Auto-notes status unavailable.';
       return;
     }
 
@@ -349,7 +394,7 @@
       }
       meta.dataset.error = 'false';
       const pidNote = status.externalPid ? ` (PID ${status.externalPid})` : '';
-      meta.textContent = `Autopilot is already running via ${ownerTag}${pidNote} — stop that instance before toggling here.`;
+      meta.textContent = `Auto-notes is already running via ${ownerTag}${pidNote} — stop that instance before toggling here.`;
       return;
     }
 
@@ -359,10 +404,10 @@
     toggle.disabled = busy || docFrozen || (!enabled && !available);
     if (toggleLabel) {
       toggleLabel.textContent = running
-        ? 'Synthesizing…'
+        ? 'Updating…'
         : enabled
-          ? 'Autopilot On'
-          : 'Autopilot Off';
+          ? 'Auto-notes On'
+          : 'Auto-notes Off';
     }
     if (synthBtn) {
       synthBtn.disabled = busy || running || docFrozen || !available;
@@ -376,7 +421,7 @@
 
     meta.dataset.error = 'false';
     if (!available) {
-      meta.textContent = status.backendDetail || 'Start Ollama or enable Apple Intelligence to run Live Autopilot locally.';
+      meta.textContent = status.backendDetail || 'Start Ollama or enable Apple Intelligence to run Auto-notes locally.';
       return;
     }
 
@@ -629,17 +674,18 @@
     const activePane = $('live-doc-active-pane');
 
     if (!doc) {
-      if (titleEl) titleEl.textContent = 'Live Meeting Doc';
-      if (subEl) subEl.textContent = 'No active live doc. Start one or click Prep from Memory to seed cited context before a call.';
+      if (titleEl) titleEl.textContent = 'Live Doc';
+      if (subEl) subEl.textContent = 'Start a doc or pull local memory before your call.';
       if (emptyPane) emptyPane.hidden = false;
       if (activePane) activePane.hidden = true;
+      syncPhaseCounts(null);
       return;
     }
 
-    if (titleEl) titleEl.textContent = doc.title || 'Live Meeting Doc';
+    if (titleEl) titleEl.textContent = doc.title || 'Live Doc';
     if (subEl) {
-      const state = doc.frozen ? 'Frozen (ready to promote)' : `Active · rev ${doc.revision ?? 0}`;
-      subEl.textContent = `Session ${doc.session_id} · ${state} · Restricted meetings stay excluded from memory prep.`;
+      const state = doc.frozen ? 'Ready to save in Wrap-up' : 'Active';
+      subEl.textContent = `${state} · Restricted meetings stay excluded from memory prep.`;
     }
     if (emptyPane) emptyPane.hidden = true;
     if (activePane) activePane.hidden = false;
@@ -648,6 +694,10 @@
     renderAdvice(doc);
     renderProposals(doc);
     renderNotesAndAgenda(doc);
+    syncPhaseCounts(doc);
+    if (!userPinnedPhase) {
+      setActivePhase(chooseDefaultPhase(doc));
+    }
     if (currentAutopilot) renderAutopilotStatus(currentAutopilot);
   }
 
@@ -690,9 +740,11 @@
     currentGrants = grants || null;
     const container = $('live-doc-agent-grants');
     const warnEl = $('live-doc-grants-warnings');
+    const warnDot = $('live-doc-agents-warn-dot');
+    const warnings = Array.isArray(grants?.warnings) ? grants.warnings : [];
+    if (warnDot) warnDot.hidden = warnings.length === 0;
     if (warnEl) {
       clearChildren(warnEl);
-      const warnings = Array.isArray(grants?.warnings) ? grants.warnings : [];
       if (warnings.length === 0) {
         warnEl.hidden = true;
       } else {
@@ -795,8 +847,8 @@
       } else {
         setStatus(
           status?.enabled
-            ? 'Live Autopilot enabled — quietly updating outline, agenda & cited proposals as speech arrives.'
-            : 'Live Autopilot paused.'
+            ? 'Auto-notes enabled — quietly updating outline, agenda & proposals as speech arrives.'
+            : 'Auto-notes paused.'
         );
       }
     } catch (err) {
@@ -1103,17 +1155,32 @@
     }
   }
 
-  async function openModal() {
+  async function openModal(preferredPhase = null) {
     const ov = overlay();
     if (!ov) return;
     ov.classList.add('active');
     document.body?.classList?.add('live-doc-open');
     openBtn()?.setAttribute('aria-pressed', 'true');
-    syncGuideVisibility();
+    userPinnedPhase = Boolean(preferredPhase);
+    setAgentsDrawerOpen(false);
     clearPromoteConfirm();
     const previewEl = $('live-doc-promote-preview');
     if (previewEl) previewEl.hidden = true;
     await refreshDoc(false);
+    // Auto-start a live doc when opening mid-call so users never hit a manual setup gate.
+    if (!currentDoc && isCaptureActive()) {
+      try {
+        const doc = await invoke('cmd_meeting_doc_init', { title: null, sessionId: null });
+        if (doc) renderDoc(doc);
+      } catch {
+        // Non-fatal: empty pane remains available for manual start.
+      }
+    }
+    if (preferredPhase) {
+      setActivePhase(preferredPhase, { userChosen: true });
+    } else if (currentDoc) {
+      setActivePhase(chooseDefaultPhase(currentDoc));
+    }
     await Promise.all([
       refreshAgentGrants(),
       refreshAutopilotStatus(true),
@@ -1136,6 +1203,8 @@
     ov.classList.remove('active');
     document.body?.classList?.remove('live-doc-open');
     openBtn()?.setAttribute('aria-pressed', 'false');
+    userPinnedPhase = false;
+    setAgentsDrawerOpen(false);
     clearPromoteConfirm();
     if (openPollTimer) {
       clearInterval(openPollTimer);
@@ -1156,7 +1225,7 @@
     const attendees = Array.isArray(event?.attendees)
       ? event.attendees.map((a) => String(a || '').trim()).filter(Boolean)
       : [];
-    await openModal();
+    await openModal('prep');
     if (busy) return;
     const topicEl = $('live-doc-prep-topic');
     const personEl = $('live-doc-prep-person');
@@ -1209,7 +1278,7 @@
 
   async function reviewAndPromote(targetPath) {
     const chosen = targetPath || pendingPromoteTarget?.path || '';
-    await openModal();
+    await openModal('wrapup');
     const select = $('live-doc-promote-target');
     if (select && chosen) {
       if (!Array.from(select.options).some((o) => o.value === chosen)) {
@@ -1232,9 +1301,19 @@
   function wire() {
     openBtn()?.addEventListener('click', togglePanel);
     liveOpenBtn()?.addEventListener('click', togglePanel);
+    recordingOpenBtn()?.addEventListener('click', togglePanel);
+    $('btn-live-doc-agents')?.addEventListener('click', toggleAgentsDrawer);
     $('btn-live-doc-close')?.addEventListener('click', closeModal);
     $('btn-live-doc-refresh')?.addEventListener('click', () => refreshDoc(false));
-    $('btn-live-doc-guide-dismiss')?.addEventListener('click', dismissGuide);
+    $('live-doc-tab-prep')?.addEventListener('click', () => setActivePhase('prep', { userChosen: true }));
+    $('live-doc-tab-live')?.addEventListener('click', () => setActivePhase('live', { userChosen: true }));
+    $('live-doc-tab-wrapup')?.addEventListener('click', () => setActivePhase('wrapup', { userChosen: true }));
+    $('live-doc-voice-chip')?.addEventListener('click', (e) => {
+      if (typeof e?.preventDefault === 'function') e.preventDefault();
+      if (typeof e?.stopPropagation === 'function') e.stopPropagation();
+      const hasEnrolled = $('live-doc-voice-chip')?.dataset?.active === 'true';
+      window.minutesVoiceStudio?.open?.(hasEnrolled ? 'test' : 'enroll', e?.currentTarget);
+    });
     $('btn-live-doc-promote-review')?.addEventListener('click', () => reviewAndPromote());
     $('btn-live-doc-promote-dismiss')?.addEventListener('click', hidePromoteNudge);
     document.addEventListener('keydown', (e) => {

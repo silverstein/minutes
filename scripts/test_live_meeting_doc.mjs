@@ -581,12 +581,12 @@ test("Live Autopilot toggle, Synthesize now, Live Outline, and agenda citation b
   assert.match(get("live-doc-autopilot-meta").textContent, /ollama \(qwen3\.5:4b\)/);
   assert.match(get("live-doc-outline-box").children[0].textContent, /No live outline yet/);
 
-  // Toggle Autopilot On.
+  // Toggle Auto-notes On.
   await get("live-doc-autopilot-toggle").emit("click");
   await flush();
   assert.ok(calls.some((c) => c.cmd === "cmd_meeting_doc_autopilot_set" && c.args.enabled === true));
   assert.equal(get("live-doc-autopilot-toggle").getAttribute("aria-pressed"), "true");
-  assert.equal(get("live-doc-autopilot-toggle-label").textContent, "Autopilot On");
+  assert.equal(get("live-doc-autopilot-toggle-label").textContent, "Auto-notes On");
 
   // Click Synthesize now -> Live Outline bullets & agenda covered citation badge render safely.
   await get("live-doc-synthesize-btn").emit("click");
@@ -648,7 +648,7 @@ test("Live Transcript feed renders enrolled voice badge, XSS-safe named speaker 
   await flush();
 
   assert.equal(get("live-doc-voice-chip").dataset.active, "true");
-  assert.equal(get("live-doc-voice-chip").textContent, "2 enrolled voices active");
+  assert.equal(get("live-doc-voice-chip").textContent, "2 voiceprints active");
 
   // Detected active speakers bar renders label + XSS-safe speaker pills.
   const speakersBar = get("live-doc-active-speakers");
@@ -800,7 +800,12 @@ test("Dogfooding safeguards: advice dismiss, date-mismatch confirm, external CLI
   await get("btn-live-doc-open").emit("click");
   await flush();
 
-  // #1538: Allowlist typo warning renders with nearest-match suggestion.
+  // #1538: Allowlist typo warning lights header dot and renders inside Agents popover.
+  assert.equal(get("live-doc-grants-section").hidden, true);
+  assert.equal(get("live-doc-agents-warn-dot").hidden, false);
+  await get("btn-live-doc-agents").emit("click");
+  assert.equal(get("live-doc-grants-section").hidden, false);
+  assert.equal(get("btn-live-doc-agents").getAttribute("aria-expanded"), "true");
   assert.equal(get("live-doc-grants-warnings").hidden, false);
   assert.match(
     get("live-doc-grants-warnings").children[0].textContent,
@@ -845,8 +850,61 @@ test("Dogfooding safeguards: advice dismiss, date-mismatch confirm, external CLI
   assert.match(get("live-doc-promote-confirm-text").textContent, /2026-12-10/);
   assert.match(get("live-doc-promote-confirm-text").textContent, /still active/);
 
-  // #1537: First-run surface guide is visible until dismissed.
-  assert.equal(get("live-doc-guide").hidden, false);
-  await get("btn-live-doc-guide-dismiss").emit("click");
-  assert.equal(get("live-doc-guide").hidden, true);
+  // Phase tabs switch cleanly between Prep, Live, and Wrap-up.
+  assert.equal(get("live-doc-tab-live").getAttribute("aria-selected"), "true");
+  assert.equal(get("live-doc-phase-live").hidden, false);
+  assert.equal(get("live-doc-phase-prep").hidden, true);
+  await get("live-doc-tab-prep").emit("click");
+  assert.equal(get("live-doc-tab-prep").getAttribute("aria-selected"), "true");
+  assert.equal(get("live-doc-phase-prep").hidden, false);
+  assert.equal(get("live-doc-phase-live").hidden, true);
+  await get("live-doc-tab-wrapup").emit("click");
+  assert.equal(get("live-doc-tab-wrapup").getAttribute("aria-selected"), "true");
+  assert.equal(get("live-doc-phase-wrapup").hidden, false);
+});
+
+test("UX consolidation: auto-starts Live Doc when opened mid-recording, switches tabs by intent, and voice chip opens Voice Studio", async () => {
+  let doc = null;
+  const studioOpens = [];
+  const { get, window, calls, flush } = makeHarness({
+    cmd_meeting_doc_get: () => doc,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_init: () => {
+      doc = sampleDoc({ decisions: { rev: 0, items: [] }, outline: { rev: 0, body: "", citations: [] } });
+      return doc;
+    },
+    cmd_meeting_doc_live_feed: () => ({
+      docSessionId: doc?.session_id || null,
+      enrolledVoiceCount: 0,
+      totalLines: 0,
+      activeSpeakers: [],
+      lines: [],
+    }),
+  });
+  window.minutesVoiceStudio = {
+    open: (mode) => studioOpens.push(mode),
+  };
+
+  await flush();
+  // Simulate active recording on the left panel.
+  get("recording-bar").classList.add("active");
+  await get("btn-live-doc-from-recording").emit("click");
+  await flush();
+
+  // Auto-initialized without showing empty Start Live Doc gate, and landed on Live tab.
+  assert.ok(calls.some((c) => c.cmd === "cmd_meeting_doc_init"));
+  assert.equal(get("live-doc-active-pane").hidden, false);
+  assert.equal(get("live-doc-tab-live").getAttribute("aria-selected"), "true");
+
+  // Voice chip shows setup CTA and opens Voice Studio in enroll mode on click.
+  assert.equal(get("live-doc-voice-chip").textContent, "Set up voiceprint →");
+  let stopped = false;
+  await get("live-doc-voice-chip").emit("click", {
+    preventDefault: () => {},
+    stopPropagation: () => {
+      stopped = true;
+    },
+  });
+  assert.equal(stopped, true);
+  assert.deepEqual(studioOpens, ["enroll"]);
 });

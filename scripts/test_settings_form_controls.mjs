@@ -62,3 +62,14 @@ test('dark settings select options keep readable token colors', () => {
   );
   assert.ok(disabledBlock.includes('color: var(--text-tertiary);'));
 });
+
+test('dark forced-colors restores native select dropdown indicator', () => {
+  const forcedColorsBlock = extractBlock(darkBlock, '@media (forced-colors: active)');
+  const selectReset = extractBlock(
+    forcedColorsBlock,
+    'html:not([data-platform="macos"]) select.settings-field'
+  );
+  assert.ok(selectReset.includes('appearance: auto;'));
+  assert.ok(selectReset.includes('-webkit-appearance: auto;'));
+  assert.ok(selectReset.includes('background-image: none;'));
+});

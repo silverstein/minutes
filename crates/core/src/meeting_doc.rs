@@ -417,6 +417,15 @@ pub struct MeetingDoc {
     /// SHA-256 hex digest of the last projected `meeting-doc.md` file for tamper detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_projection_sha256: Option<String>,
+    /// Live-transcript file generation this doc is bound to once live synthesis
+    /// runs against it. Prevents a later meeting's transcript from feeding this doc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_transcript_generation: Option<u64>,
+    /// Optional stale transcript generation observed on disk when this doc was
+    /// initialized while no live session was active (prevents leftover lines
+    /// from an earlier finished meeting from bleeding into a brand-new doc).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_transcript_generation: Option<u64>,
 }
 
 impl MeetingDoc {
@@ -449,6 +458,8 @@ impl MeetingDoc {
             questions: ProposalSection::default(),
             decisions: ProposalSection::default(),
             last_projection_sha256: None,
+            bound_transcript_generation: None,
+            excluded_transcript_generation: None,
         })
     }
 
@@ -1179,16 +1190,22 @@ pub fn build_memory_prep_cards(
             if conflict.resolution.is_some() {
                 continue;
             }
-            if let Some(person) = person_clean {
-                let latest_matches = meeting_involves_person(&conflict.latest.path, person);
-                let prev_matches = conflict
-                    .previous
-                    .iter()
-                    .any(|p| meeting_involves_person(&p.path, person));
-                if !latest_matches && !prev_matches {
+            let matching_previous: Vec<_> = if let Some(person) = person_clean {
+                if !meeting_involves_person(&conflict.latest.path, person) {
                     continue;
                 }
-            }
+                let prevs: Vec<_> = conflict
+                    .previous
+                    .iter()
+                    .filter(|p| meeting_involves_person(&p.path, person))
+                    .collect();
+                if prevs.is_empty() {
+                    continue;
+                }
+                prevs
+            } else {
+                conflict.previous.iter().collect()
+            };
             if let Some(ref needle) = topic_lower {
                 let hay = format!(
                     "{} {} {}",
@@ -1200,14 +1217,13 @@ pub fn build_memory_prep_cards(
                 }
             }
             let mut citations = vec![artifact_citation(&conflict.latest.path)];
-            if let Some(prev) = conflict.previous.first() {
+            if let Some(prev) = matching_previous.first() {
                 let prev_cite = artifact_citation(&prev.path);
                 if prev_cite != citations[0] {
                     citations.push(prev_cite);
                 }
             }
-            let prev_note = conflict
-                .previous
+            let prev_note = matching_previous
                 .first()
                 .map(|p| format!(" vs earlier ({}): {}", p.date, p.what))
                 .unwrap_or_default();
@@ -1638,16 +1654,49 @@ impl MeetingDocStore {
         self.save_and_project(doc, false)
     }
 
+    /// Record a leftover transcript generation to exclude when a new doc is
+    /// initialized while an earlier meeting's JSONL is still on disk.
+    pub fn set_excluded_transcript_generation(
+        &self,
+        session_id: Option<&str>,
+        generation: u64,
+    ) -> Result<MeetingDoc, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
+        let mut doc = self.load(session_id)?;
+        if doc.bound_transcript_generation == Some(generation)
+            || doc.excluded_transcript_generation == Some(generation)
+        {
+            return Ok(doc);
+        }
+        doc.excluded_transcript_generation = Some(generation);
+        let outcome = self.save_and_project(doc, false)?;
+        Ok(outcome.doc)
+    }
+
     /// Freeze agent sections when capture stops. The user can still edit
     /// `notes` and accept or dismiss proposed questions and decisions.
+    ///
+    /// Retrying freeze on an already-frozen doc repairs a missing or stale
+    /// markdown projection without incrementing `doc.revision`.
     pub fn freeze(&self, session_id: Option<&str>) -> Result<WriteOutcome, MeetingDocError> {
         let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
         if doc.frozen {
-            return Ok(WriteOutcome {
-                doc,
-                projection_tamper_detected: false,
-            });
+            let projection_path = self.projection_path();
+            let needs_repair = match (
+                doc.last_projection_sha256.as_deref(),
+                fs::read(&projection_path).ok(),
+            ) {
+                (Some(expected), Some(bytes)) => sha256_hex(&bytes) != expected,
+                _ => true,
+            };
+            if !needs_repair {
+                return Ok(WriteOutcome {
+                    doc,
+                    projection_tamper_detected: false,
+                });
+            }
+            return self.save_and_project(doc, false);
         }
         doc.frozen = true;
         doc.revision += 1;
@@ -1773,12 +1822,50 @@ impl MeetingDocStore {
         session_id: Option<&str>,
         patch: &StrategistPassInput,
     ) -> Result<StrategistApplyOutcome, MeetingDocError> {
+        self.apply_strategist_pass_guarded(session_id, None, patch, || Ok(()))
+    }
+
+    /// Atomically apply one strategist pass while executing `pre_commit_guard`
+    /// and checking/binding `transcript_generation` **inside** the exclusive
+    /// store lock so a superseded pass or rolled-over transcript can never race
+    /// past the lock and publish stale output.
+    pub fn apply_strategist_pass_guarded<F>(
+        &self,
+        session_id: Option<&str>,
+        transcript_generation: Option<u64>,
+        patch: &StrategistPassInput,
+        pre_commit_guard: F,
+    ) -> Result<StrategistApplyOutcome, MeetingDocError>
+    where
+        F: FnOnce() -> Result<(), MeetingDocError>,
+    {
         let _lock = self.lock_exclusive()?;
+        pre_commit_guard()?;
         let mut doc = self.load(session_id)?;
         if doc.frozen {
             return Err(MeetingDocError::Frozen {
                 section: SectionKind::Outline.as_str().into(),
             });
+        }
+        let mut binding_updated = false;
+        if let Some(gen) = transcript_generation {
+            if doc.excluded_transcript_generation == Some(gen) {
+                return Err(MeetingDocError::SessionMismatch {
+                    expected: format!("new-transcript-not-{gen}"),
+                    got: gen.to_string(),
+                });
+            }
+            if let Some(bound) = doc.bound_transcript_generation {
+                if bound != gen {
+                    return Err(MeetingDocError::SessionMismatch {
+                        expected: bound.to_string(),
+                        got: gen.to_string(),
+                    });
+                }
+            } else {
+                doc.bound_transcript_generation = Some(gen);
+                binding_updated = true;
+            }
         }
         let now = Utc::now();
         let mut outline_updated = false;
@@ -1921,9 +2008,11 @@ impl MeetingDocStore {
             || decisions_proposed > 0
             || questions_proposed > 0
             || advice_added > 0;
-        let outcome = if changed {
-            doc.revision += 1;
-            doc.updated_at = now;
+        let outcome = if changed || binding_updated {
+            if changed {
+                doc.revision += 1;
+                doc.updated_at = now;
+            }
             self.save_and_project(doc, false)?
         } else {
             WriteOutcome {
@@ -1944,12 +2033,21 @@ impl MeetingDocStore {
 
     /// Promote ONLY human-authored `notes`, `agenda`, and explicitly accepted
     /// `decisions` and `questions` into a saved meeting markdown file.
+    ///
+    /// Acquires the store's exclusive lock across doc snapshot, target read,
+    /// merge, and atomic replacement so concurrent promotions never clobber a
+    /// newer approved record.
     pub fn promote_into_meeting_file(
         &self,
         session_id: Option<&str>,
         meeting_path: &Path,
         dry_run: bool,
     ) -> Result<PromoteOutcome, MeetingDocError> {
+        let _lock = if dry_run {
+            None
+        } else {
+            Some(self.lock_exclusive()?)
+        };
         let doc = self.load(session_id)?;
         let promoted_notes = doc.notes.entries.len();
         let promoted_agenda = doc.agenda.items.len();
@@ -1985,9 +2083,20 @@ impl MeetingDocStore {
                 meeting_path.display()
             )));
         }
+        // Also serialize against any external promoter targeting the same meeting file.
+        let target_lock_path = meeting_path.with_extension("minutes-promote.lock");
+        let target_lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&target_lock_path)?;
+        target_lock.lock_exclusive()?;
         let existing = fs::read_to_string(meeting_path)?;
         let merged = merge_approved_doc_into_markdown(&existing, block);
         write_atomic_preserve_mode(meeting_path, merged.as_bytes())?;
+        drop(target_lock);
+        let _ = fs::remove_file(&target_lock_path);
 
         Ok(PromoteOutcome {
             promoted_notes,

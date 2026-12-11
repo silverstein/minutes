@@ -8,10 +8,11 @@
 use chrono::Utc;
 use minutes_core::events;
 use minutes_core::live_strategist::{
-    probe_strategist_backend, read_transcript_lines_from_path, resolve_strategist_backend,
-    run_strategist_pass, transcript_file_generation, IncrementalTranscriptCache,
-    LiveSpeakerSummary, LiveTranscriptSnapshot, StrategistBackendInfo, StrategistError,
-    StrategistRunOptions, StrategistRunReport,
+    exclude_stale_live_transcript_if_idle, probe_strategist_backend,
+    read_transcript_lines_from_path, resolve_strategist_backend, run_strategist_pass_with_guard,
+    transcript_file_generation, IncrementalTranscriptCache, LiveSpeakerSummary,
+    LiveTranscriptSnapshot, StrategistBackendInfo, StrategistError, StrategistRunOptions,
+    StrategistRunReport,
 };
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
@@ -316,7 +317,10 @@ pub fn cmd_meeting_doc_init(
     title: Option<String>,
     session_id: Option<String>,
 ) -> Result<MeetingDoc, String> {
-    init_in_store(&MeetingDocStore::default_store(), title, session_id)
+    let store = MeetingDocStore::default_store();
+    let doc = init_in_store(&store, title, session_id)?;
+    exclude_stale_live_transcript_if_idle(&store, Some(&doc.session_id));
+    store.load(Some(&doc.session_id)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -763,17 +767,32 @@ impl LiveAutopilotState {
             let doc = store.load(None)?;
             let session_id = doc.session_id.clone();
             pinned_session_id = Some(session_id.clone());
-            let gen_before = transcript_file_generation(&transcript_path);
-            pinned_transcript_gen = gen_before;
+            let gen_before = transcript_file_generation(&transcript_path)
+                .ok_or(StrategistError::NoTranscriptLines)?;
+            pinned_transcript_gen = Some(gen_before);
             let lines = read_transcript_lines_from_path(&transcript_path, 0).map_err(|e| {
                 StrategistError::BackendFailed(format!("could not read live transcript: {e}"))
             })?;
             let options = StrategistRunOptions {
                 session_id: Some(session_id),
-                expected_transcript_generation: gen_before.map(|g| (transcript_path.clone(), g)),
+                expected_transcript_generation: Some((transcript_path.clone(), gen_before)),
                 ..Default::default()
             };
-            run_strategist_pass(&store, &config, backend.as_ref(), &lines, &options, &cancel)
+            let inner_ref = Arc::clone(&self.inner);
+            run_strategist_pass_with_guard(
+                &store,
+                &config,
+                backend.as_ref(),
+                &lines,
+                &options,
+                &cancel,
+                move || {
+                    inner_ref
+                        .lock()
+                        .map(|g| g.is_current_pass(my_gen))
+                        .unwrap_or(false)
+                },
+            )
         })();
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

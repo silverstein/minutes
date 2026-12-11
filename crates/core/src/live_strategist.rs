@@ -566,7 +566,7 @@ pub struct OllamaStrategistBackend {
 
 impl OllamaStrategistBackend {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>, timeout: Duration) -> Self {
-        let base_url = base_url.into();
+        let base_url = normalize_ollama_url(&base_url.into());
         let model = model.into();
         let safe_url = redact_url_for_display(&base_url);
         let detail = format!("Local Ollama ({model}) at {safe_url}");
@@ -582,7 +582,8 @@ impl StrategistBackend for OllamaStrategistBackend {
         StrategistBackendInfo {
             provider: "ollama".into(),
             model: self.adapter.model().to_string(),
-            available: true,
+            available: is_local_ollama_url(self.adapter.base_url())
+                && !is_cloud_ollama_model(self.adapter.model()),
             detail: self.detail.clone(),
         }
     }
@@ -593,6 +594,18 @@ impl StrategistBackend for OllamaStrategistBackend {
         user_prompt: &str,
         cancel: &CancelToken,
     ) -> Result<String, StrategistError> {
+        if !is_local_ollama_url(self.adapter.base_url()) {
+            return Err(StrategistError::NoBackendAvailable(format!(
+                "Refusing non-local Ollama URL ({}) for Live Autopilot.",
+                redact_url_for_display(self.adapter.base_url())
+            )));
+        }
+        if is_cloud_ollama_model(self.adapter.model()) {
+            return Err(StrategistError::NoBackendAvailable(format!(
+                "Refusing cloud-backed Ollama model ({}) for local-only Live Autopilot.",
+                self.adapter.model()
+            )));
+        }
         let request = OllamaStreamRequest {
             messages: vec![
                 OllamaChatMessage::new("system", system_prompt),
@@ -659,19 +672,31 @@ fn normalize_ollama_url(raw: &str) -> String {
     }
 }
 
-/// Strip any embedded `userinfo@` credentials from a URL before placing it in
-/// user-facing status text, errors, or logs.
+/// Render ONLY `scheme://host[:port]` from a URL (stripping any userinfo,
+/// path, query tokens, and fragment) before placing it in errors or logs.
+/// Returns a constant placeholder for malformed URLs.
 pub fn redact_url_for_display(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return trimmed.to_string();
+        return "<invalid-url>".to_string();
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, suffix) = rest.split_at(authority_end);
-    match authority.rsplit_once('@') {
-        Some((_, host_port)) => format!("{scheme}://{host_port}{suffix}"),
-        None => trimmed.to_string(),
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return "<invalid-url>".to_string();
     }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+        return "<invalid-url>".to_string();
+    }
+    format!("{}://{host_port}", scheme.to_ascii_lowercase())
 }
 
 /// Strictly verify that `raw` points only to a loopback host (`localhost`,
@@ -746,6 +771,52 @@ fn preferred_ollama_models(config: &Config) -> Vec<String> {
     candidates
 }
 
+/// True when an Ollama model name/tag indicates a remote/cloud-backed model.
+pub fn is_cloud_ollama_model(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(":cloud") || lower.contains("-cloud")
+}
+
+fn ollama_tag_entry_is_local(entry: &serde_json::Value) -> bool {
+    let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if is_cloud_ollama_model(name) {
+        return false;
+    }
+    // Ollama marks remote/cloud-backed entries with `remote_host` / `remote_model`.
+    let has_remote_host = entry
+        .get("remote_host")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_remote_model = entry
+        .get("remote_model")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_remote_host || has_remote_model {
+        return false;
+    }
+    // Require local weight size > 0 when present (cloud stubs report size == 0).
+    if let Some(size) = entry.get("size").and_then(|v| v.as_u64()) {
+        if size == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_local_ollama_models_from_tags(body: &str) -> Option<Vec<String>> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let models = parsed
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|m| ollama_tag_entry_is_local(m))
+        .filter_map(|m| m.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    Some(models)
+}
+
 fn probe_ollama_installed_models(base_url: &str) -> Option<Vec<String>> {
     if !is_local_ollama_url(base_url) {
         return None;
@@ -756,6 +827,7 @@ fn probe_ollama_installed_models(base_url: &str) -> Option<Vec<String>> {
             .timeout_global(Some(Duration::from_secs(PROBE_TIMEOUT_SECS)))
             .http_status_as_error(false)
             .max_redirects(0)
+            .proxy(None)
             .build(),
     );
     let mut response = agent.get(&url).call().ok()?;
@@ -763,14 +835,7 @@ fn probe_ollama_installed_models(base_url: &str) -> Option<Vec<String>> {
         return None;
     }
     let body = response.body_mut().read_to_string().ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let models = parsed
-        .get("models")?
-        .as_array()?
-        .iter()
-        .filter_map(|m| m.get("name").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
-    Some(models)
+    parse_local_ollama_models_from_tags(&body)
 }
 
 fn is_embedding_only_model(name: &str) -> bool {
@@ -779,18 +844,25 @@ fn is_embedding_only_model(name: &str) -> bool {
 }
 
 fn choose_installed_ollama_model(installed: &[String], preferred: &[String]) -> Option<String> {
+    let local_installed: Vec<&String> = installed
+        .iter()
+        .filter(|m| !is_cloud_ollama_model(m))
+        .collect();
     for pref in preferred {
-        if let Some(found) = installed.iter().find(|m| {
+        if is_cloud_ollama_model(pref) {
+            continue;
+        }
+        if let Some(found) = local_installed.iter().find(|m| {
             m.eq_ignore_ascii_case(pref)
                 || m.split(':')
                     .next()
                     .is_some_and(|base| base.eq_ignore_ascii_case(pref))
         }) {
-            return Some(found.clone());
+            return Some((*found).clone());
         }
     }
-    installed
-        .iter()
+    local_installed
+        .into_iter()
         .find(|m| !is_embedding_only_model(m))
         .cloned()
 }
@@ -1389,6 +1461,42 @@ fn memory_card_already_covered(
     })
 }
 
+/// True when a live transcript or recording session is currently active.
+pub fn is_live_transcript_active() -> bool {
+    if pid::check_pid_file(&pid::live_transcript_pid_path())
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    let status_path = pid::live_transcript_status_path();
+    let Ok(raw) = std::fs::read_to_string(&status_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    matches!(
+        parsed.get("state").and_then(|v| v.as_str()),
+        Some("starting" | "active" | "running")
+    )
+}
+
+/// If a newly created meeting doc is initialized while no live transcript
+/// session is active, stamp any leftover `live-transcript.jsonl` generation as
+/// excluded so stale lines from an earlier finished meeting never bleed into
+/// the new doc.
+pub fn exclude_stale_live_transcript_if_idle(store: &MeetingDocStore, session_id: Option<&str>) {
+    if is_live_transcript_active() {
+        return;
+    }
+    let transcript_path = pid::live_transcript_jsonl_path();
+    if let Some(gen) = transcript_file_generation(&transcript_path) {
+        let _ = store.set_excluded_transcript_generation(session_id, gen);
+    }
+}
+
 /// Run one bounded, cancellable strategist synthesis pass against `store` and
 /// `transcript_lines` using `backend`.
 pub fn run_strategist_pass(
@@ -1399,7 +1507,33 @@ pub fn run_strategist_pass(
     options: &StrategistRunOptions,
     cancel: &CancelToken,
 ) -> Result<StrategistRunReport, StrategistError> {
-    if cancel.is_cancelled() {
+    run_strategist_pass_with_guard(
+        store,
+        config,
+        backend,
+        transcript_lines,
+        options,
+        cancel,
+        || true,
+    )
+}
+
+/// Same as [`run_strategist_pass`], additionally running `still_owner` **inside**
+/// `store`'s exclusive file lock right before committing so a cancelled or
+/// superseded pass waiting on the lock can never publish stale output.
+pub fn run_strategist_pass_with_guard<G>(
+    store: &MeetingDocStore,
+    config: &Config,
+    backend: &dyn StrategistBackend,
+    transcript_lines: &[StrategistUtterance],
+    options: &StrategistRunOptions,
+    cancel: &CancelToken,
+    still_owner: G,
+) -> Result<StrategistRunReport, StrategistError>
+where
+    G: Fn() -> bool,
+{
+    if cancel.is_cancelled() || !still_owner() {
         return Err(StrategistError::Cancelled);
     }
 
@@ -1409,6 +1543,17 @@ pub fn run_strategist_pass(
             section: crate::meeting_doc::SectionKind::Outline.as_str().into(),
         }
         .into());
+    }
+    if let Some((_, expected_gen)) = options.expected_transcript_generation {
+        if doc.excluded_transcript_generation == Some(expected_gen) {
+            return Err(StrategistError::NoTranscriptLines);
+        }
+        if doc
+            .bound_transcript_generation
+            .is_some_and(|bound| bound != expected_gen)
+        {
+            return Err(StrategistError::Cancelled);
+        }
     }
     // Pin the loaded document's exact session ID before inference so that if a
     // new meeting replaces `live-doc.json` while synthesis runs, commit refuses
@@ -1528,17 +1673,37 @@ pub fn run_strategist_pass(
         });
     }
 
-    if cancel.is_cancelled() {
-        return Err(StrategistError::Cancelled);
-    }
-
-    if let Some((ref transcript_path, expected_gen)) = options.expected_transcript_generation {
-        if transcript_file_generation(transcript_path) != Some(expected_gen) {
-            return Err(StrategistError::Cancelled);
-        }
-    }
-
-    let applied = store.apply_strategist_pass(Some(pinned_session_id.as_str()), &verified.patch)?;
+    let expected_gen_val = options
+        .expected_transcript_generation
+        .as_ref()
+        .map(|(_, g)| *g);
+    let mut cancelled_in_lock = false;
+    let applied = match store.apply_strategist_pass_guarded(
+        Some(pinned_session_id.as_str()),
+        expected_gen_val,
+        &verified.patch,
+        || {
+            if cancel.is_cancelled() || !still_owner() {
+                cancelled_in_lock = true;
+                return Err(MeetingDocError::InvalidInput("pass cancelled".into()));
+            }
+            if let Some((ref transcript_path, expected_gen)) =
+                options.expected_transcript_generation
+            {
+                if transcript_file_generation(transcript_path) != Some(expected_gen) {
+                    cancelled_in_lock = true;
+                    return Err(MeetingDocError::InvalidInput(
+                        "transcript rolled over".into(),
+                    ));
+                }
+            }
+            Ok(())
+        },
+    ) {
+        Ok(applied) => applied,
+        Err(_) if cancelled_in_lock => return Err(StrategistError::Cancelled),
+        Err(err) => return Err(err.into()),
+    };
     let advice_from_strategist = applied.advice_added.min(direct_advice_count);
     let advice_from_memory = applied.advice_added.saturating_sub(advice_from_strategist);
 
@@ -2287,13 +2452,52 @@ mod tests {
         assert!(!is_local_ollama_url("file:///etc/passwd"));
 
         assert_eq!(
-            redact_url_for_display("https://user:s3cr3t@remote.example.com:11434/v1"),
-            "https://remote.example.com:11434/v1"
+            redact_url_for_display(
+                "https://user:s3cr3t@remote.example.com:11434/v1?token=leak#frag"
+            ),
+            "https://remote.example.com:11434"
         );
         assert_eq!(
-            redact_url_for_display("http://localhost:11434"),
+            redact_url_for_display("http://localhost:11434/api/tags?key=secret"),
             "http://localhost:11434"
         );
+        assert_eq!(
+            redact_url_for_display("not-a-url?token=abc"),
+            "<invalid-url>"
+        );
+
+        // Cloud-backed Ollama tags must be filtered out even from localhost /api/tags.
+        let tags_json = serde_json::json!({
+            "models": [
+                { "name": "qwen3:cloud", "size": 0, "remote_host": "https://ollama.com" },
+                { "name": "deepseek-v3.1:671b-cloud", "size": 100 },
+                { "name": "llama3:latest", "size": 0, "remote_model": "llama3" },
+                { "name": "qwen3.5:4b", "size": 2_500_000_000u64 }
+            ]
+        })
+        .to_string();
+        let local_models = parse_local_ollama_models_from_tags(&tags_json).unwrap();
+        assert_eq!(local_models, vec!["qwen3.5:4b".to_string()]);
+
+        // Direct construction with remote URL or cloud model must refuse synthesize.
+        let remote_backend = OllamaStrategistBackend::new(
+            "https://ollama.example.com:11434",
+            "qwen3.5:4b",
+            Duration::from_secs(1),
+        );
+        assert!(matches!(
+            remote_backend.synthesize("sys", "usr", &CancelToken::new()),
+            Err(StrategistError::NoBackendAvailable(_))
+        ));
+        let cloud_backend = OllamaStrategistBackend::new(
+            "http://127.0.0.1:11434",
+            "qwen3:cloud",
+            Duration::from_secs(1),
+        );
+        assert!(matches!(
+            cloud_backend.synthesize("sys", "usr", &CancelToken::new()),
+            Err(StrategistError::NoBackendAvailable(_))
+        ));
 
         let mut cfg = Config::default();
         cfg.summarization.engine = "ollama".into();

@@ -8,21 +8,23 @@
 use chrono::Utc;
 use minutes_core::events;
 use minutes_core::live_strategist::{
-    probe_strategist_backend, read_live_transcript_lines, resolve_strategist_backend,
-    run_strategist_pass, summarize_named_speakers, LiveSpeakerSummary, StrategistBackendInfo,
-    StrategistError, StrategistRunOptions, StrategistRunReport, StrategistUtterance,
+    probe_strategist_backend, read_transcript_lines_from_path, resolve_strategist_backend,
+    run_strategist_pass, transcript_file_generation, IncrementalTranscriptCache,
+    LiveSpeakerSummary, LiveTranscriptSnapshot, StrategistBackendInfo, StrategistError,
+    StrategistRunOptions, StrategistRunReport,
 };
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, MeetingDoc, MeetingDocError, MeetingDocStore, MemoryPrepCard,
     SectionKind, UserDecisionAction,
 };
 use minutes_core::ollama::CancelToken;
+use minutes_core::pid;
 use minutes_core::Config;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const LIVE_DOC_GRANT_SCOPES: [&str; 4] = [
@@ -569,10 +571,27 @@ const AUTOPILOT_POLL_SECS: u64 = 5;
 const AUTOPILOT_MAX_QUIET_WAIT_SECS: u64 = 45;
 const AUTOPILOT_PROBE_CACHE_SECS: u64 = 15;
 
+fn live_transcript_cache() -> &'static Mutex<IncrementalTranscriptCache> {
+    static CACHE: OnceLock<Mutex<IncrementalTranscriptCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(IncrementalTranscriptCache::new(24)))
+}
+
+fn read_live_transcript_snapshot(limit: usize) -> LiveTranscriptSnapshot {
+    let path = pid::live_transcript_jsonl_path();
+    let mut cache = live_transcript_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.refresh(&path, limit)
+}
+
 #[derive(Debug, Default)]
 struct AutopilotInner {
     running: bool,
     worker_alive: bool,
+    pass_generation: u64,
+    active_pass_gen: Option<u64>,
+    transcript_generation: Option<u64>,
+    doc_session_id: Option<String>,
     last_processed_line: usize,
     total_runs: u64,
     last_run_at: Option<chrono::DateTime<Utc>>,
@@ -581,6 +600,70 @@ struct AutopilotInner {
     last_error: Option<String>,
     cached_probe: Option<(Instant, StrategistBackendInfo)>,
     active_cancel: Option<CancelToken>,
+}
+
+impl AutopilotInner {
+    /// Reset the line cursor & quiet timer when the live transcript or meeting
+    /// doc rolls over to a new meeting, preventing a long previous meeting from
+    /// silencing Autopilot on the next shorter meeting.
+    fn sync_rollover(
+        &mut self,
+        doc_session_id: Option<&str>,
+        transcript_generation: Option<u64>,
+        max_line: usize,
+    ) {
+        let session_changed =
+            doc_session_id.is_some() && self.doc_session_id.as_deref() != doc_session_id;
+        let generation_changed =
+            transcript_generation.is_some() && self.transcript_generation != transcript_generation;
+        let line_rewound = max_line < self.last_processed_line;
+
+        if session_changed || generation_changed || line_rewound {
+            self.last_processed_line = 0;
+            self.last_run_instant = None;
+            if let Some(sid) = doc_session_id {
+                self.doc_session_id = Some(sid.to_string());
+            }
+            if transcript_generation.is_some() {
+                self.transcript_generation = transcript_generation;
+            }
+        } else {
+            if self.doc_session_id.is_none() {
+                if let Some(sid) = doc_session_id {
+                    self.doc_session_id = Some(sid.to_string());
+                }
+            }
+            if self.transcript_generation.is_none() && transcript_generation.is_some() {
+                self.transcript_generation = transcript_generation;
+            }
+        }
+    }
+
+    fn begin_pass(&mut self, cancel: CancelToken) -> u64 {
+        if let Some(prev) = self.active_cancel.replace(cancel) {
+            prev.cancel();
+        }
+        self.pass_generation = self.pass_generation.wrapping_add(1).max(1);
+        let my_gen = self.pass_generation;
+        self.active_pass_gen = Some(my_gen);
+        self.running = true;
+        self.last_error = None;
+        my_gen
+    }
+
+    fn is_current_pass(&self, pass_gen: u64) -> bool {
+        self.active_pass_gen == Some(pass_gen)
+    }
+
+    fn finish_pass_if_current(&mut self, pass_gen: u64) -> bool {
+        if !self.is_current_pass(pass_gen) {
+            return false;
+        }
+        self.running = false;
+        self.active_cancel = None;
+        self.active_pass_gen = None;
+        true
+    }
 }
 
 /// Failure-isolated desktop state for the Live Autopilot Strategist (RFC 0008 Phase 4).
@@ -643,9 +726,9 @@ impl LiveAutopilotState {
 
     fn snapshot(&self, force_probe: bool) -> AutopilotStatusResponse {
         let info = self.probe_cached(force_probe);
-        let transcript_lines_available =
-            read_live_transcript_lines(0).map(|l| l.len()).unwrap_or(0);
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let transcript = read_live_transcript_snapshot(1);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sync_rollover(None, transcript.generation, transcript.max_line);
         AutopilotStatusResponse {
             enabled: self.enabled.load(Ordering::Acquire),
             running: guard.running,
@@ -654,7 +737,7 @@ impl LiveAutopilotState {
             backend_available: info.available,
             backend_detail: info.detail,
             last_processed_line: guard.last_processed_line,
-            transcript_lines_available,
+            transcript_lines_available: transcript.total_lines,
             total_runs: guard.total_runs,
             last_run_at: guard.last_run_at.map(|t| t.to_rfc3339()),
             last_summary: guard.last_summary.clone(),
@@ -664,55 +747,72 @@ impl LiveAutopilotState {
 
     fn execute_pass(&self) -> Result<StrategistRunReport, String> {
         let cancel = CancelToken::new();
-        {
+        let my_gen = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = guard.active_cancel.replace(cancel.clone()) {
-                prev.cancel();
-            }
-            guard.running = true;
-            guard.last_error = None;
-        }
+            guard.begin_pass(cancel.clone())
+        };
 
         let config = Config::load();
         let store = MeetingDocStore::default_store();
+        let transcript_path = pid::live_transcript_jsonl_path();
+        let mut pinned_session_id: Option<String> = None;
+        let mut pinned_transcript_gen: Option<u64> = None;
+
         let outcome = (|| -> Result<StrategistRunReport, StrategistError> {
             let backend = resolve_strategist_backend(&config)?;
-            let lines = read_live_transcript_lines(0).map_err(|e| {
+            let doc = store.load(None)?;
+            let session_id = doc.session_id.clone();
+            pinned_session_id = Some(session_id.clone());
+            let gen_before = transcript_file_generation(&transcript_path);
+            pinned_transcript_gen = gen_before;
+            let lines = read_transcript_lines_from_path(&transcript_path, 0).map_err(|e| {
                 StrategistError::BackendFailed(format!("could not read live transcript: {e}"))
             })?;
-            let options = StrategistRunOptions::default();
+            let options = StrategistRunOptions {
+                session_id: Some(session_id),
+                expected_transcript_generation: gen_before.map(|g| (transcript_path.clone(), g)),
+                ..Default::default()
+            };
             run_strategist_pass(&store, &config, backend.as_ref(), &lines, &options, &cancel)
         })();
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.running = false;
-        guard.active_cancel = None;
+        let is_owner = guard.finish_pass_if_current(my_gen);
         match outcome {
             Ok(report) => {
-                guard.last_processed_line = report.max_line_seen;
-                guard.total_runs += 1;
-                guard.last_run_at = Some(Utc::now());
-                guard.last_run_instant = Some(Instant::now());
-                guard.last_summary = Some(report.concise_summary());
-                guard.last_error = None;
-                guard.cached_probe = Some((
-                    Instant::now(),
-                    StrategistBackendInfo {
-                        provider: report.backend_provider.clone(),
-                        model: report.backend_model.clone(),
-                        available: true,
-                        detail: format!(
-                            "Local {} ({})",
-                            report.backend_provider, report.backend_model
-                        ),
-                    },
-                ));
+                if is_owner {
+                    guard.sync_rollover(
+                        pinned_session_id.as_deref(),
+                        pinned_transcript_gen,
+                        report.max_line_seen,
+                    );
+                    guard.last_processed_line = report.max_line_seen;
+                    guard.total_runs += 1;
+                    guard.last_run_at = Some(Utc::now());
+                    guard.last_run_instant = Some(Instant::now());
+                    guard.last_summary = Some(report.concise_summary());
+                    guard.last_error = None;
+                    guard.cached_probe = Some((
+                        Instant::now(),
+                        StrategistBackendInfo {
+                            provider: report.backend_provider.clone(),
+                            model: report.backend_model.clone(),
+                            available: true,
+                            detail: format!(
+                                "Local {} ({})",
+                                report.backend_provider, report.backend_model
+                            ),
+                        },
+                    ));
+                }
                 Ok(report)
             }
             Err(StrategistError::Cancelled) => Err("Live Autopilot pass cancelled.".to_string()),
             Err(err) => {
                 let msg = err.to_string();
-                guard.last_error = Some(msg.clone());
+                if is_owner {
+                    guard.last_error = Some(msg.clone());
+                }
                 Err(msg)
             }
         }
@@ -758,16 +858,20 @@ impl LiveAutopilotState {
                     }
                     break;
                 }
-                Ok(_) => {
-                    let lines = read_live_transcript_lines(0).unwrap_or_default();
-                    let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(doc) => {
+                    let transcript = read_live_transcript_snapshot(1);
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.sync_rollover(
+                        Some(doc.session_id.as_str()),
+                        transcript.generation,
+                        transcript.max_line,
+                    );
                     if guard.running {
                         false
                     } else {
-                        let new_lines = lines
-                            .iter()
-                            .filter(|l| l.line > guard.last_processed_line)
-                            .count();
+                        let new_lines = transcript
+                            .max_line
+                            .saturating_sub(guard.last_processed_line);
                         let quiet_elapsed = guard
                             .last_run_instant
                             .map(|t| {
@@ -795,8 +899,6 @@ impl LiveAutopilotState {
 
         if let Ok(mut guard) = self.inner.lock() {
             guard.worker_alive = false;
-            guard.running = false;
-            guard.active_cancel = None;
         }
     }
 }
@@ -861,13 +963,14 @@ pub struct LiveFeedResponse {
     pub active_speakers: Vec<LiveSpeakerSummary>,
 }
 
+#[cfg(test)]
 fn build_live_feed_response(
-    all: Vec<StrategistUtterance>,
+    all: Vec<minutes_core::live_strategist::StrategistUtterance>,
     cap: usize,
     enrolled_voice_count: usize,
 ) -> LiveFeedResponse {
     let total_lines = all.len();
-    let active_speakers = summarize_named_speakers(&all);
+    let active_speakers = minutes_core::live_strategist::summarize_named_speakers(&all);
     let start = total_lines.saturating_sub(cap);
     let lines = all
         .into_iter()
@@ -893,8 +996,23 @@ pub async fn cmd_meeting_doc_live_feed(limit: Option<usize>) -> Result<LiveFeedR
     tauri::async_runtime::spawn_blocking(move || {
         let config = Config::load();
         let enrolled_voice_count = minutes_core::voice::count_active_profiles_for_config(&config);
-        let all = read_live_transcript_lines(0).unwrap_or_default();
-        Ok(build_live_feed_response(all, cap, enrolled_voice_count))
+        let snap = read_live_transcript_snapshot(cap);
+        let lines = snap
+            .tail_lines
+            .into_iter()
+            .map(|u| LiveFeedLine {
+                line: u.line,
+                offset_ms: u.offset_ms,
+                speaker: u.speaker,
+                text: u.text,
+            })
+            .collect();
+        Ok(LiveFeedResponse {
+            lines,
+            total_lines: snap.total_lines,
+            enrolled_voice_count,
+            active_speakers: snap.active_speakers,
+        })
     })
     .await
     .map_err(|e| format!("Live feed task failed: {e}"))?
@@ -1175,6 +1293,7 @@ mod tests {
 
     #[test]
     fn live_feed_response_summarizes_active_speakers_across_full_transcript() {
+        use minutes_core::live_strategist::StrategistUtterance;
         let utterances = vec![
             StrategistUtterance {
                 line: 1,
@@ -1212,5 +1331,37 @@ mod tests {
         assert_eq!(feed.active_speakers[0].line_count, 2);
         assert_eq!(feed.active_speakers[1].name, "Alex Rivera");
         assert_eq!(feed.active_speakers[1].line_count, 1);
+    }
+
+    #[test]
+    fn autopilot_cursor_resets_on_transcript_rollover_and_pass_gen_protects_replacement() {
+        let mut inner = AutopilotInner::default();
+        inner.sync_rollover(Some("meeting-a"), Some(1001), 200);
+        inner.last_processed_line = 200;
+        inner.last_run_instant = Some(Instant::now());
+
+        // Meeting B starts at line 5 with a new transcript generation -> cursor must reset!
+        inner.sync_rollover(Some("meeting-b"), Some(2002), 5);
+        assert_eq!(inner.last_processed_line, 0);
+        assert!(inner.last_run_instant.is_none());
+        assert_eq!(inner.transcript_generation, Some(2002));
+
+        // Pass A starts, then Pass B replaces and cancels Pass A.
+        let cancel_a = CancelToken::new();
+        let gen_a = inner.begin_pass(cancel_a.clone());
+        let cancel_b = CancelToken::new();
+        let gen_b = inner.begin_pass(cancel_b.clone());
+        assert!(cancel_a.is_cancelled());
+        assert!(!cancel_b.is_cancelled());
+
+        // Pass A finishing late must NOT clear Pass B's running flag or cancel token!
+        assert!(!inner.finish_pass_if_current(gen_a));
+        assert!(inner.running);
+        assert!(inner.active_cancel.is_some());
+
+        // Pass B finishing cleanly clears state.
+        assert!(inner.finish_pass_if_current(gen_b));
+        assert!(!inner.running);
+        assert!(inner.active_cancel.is_none());
     }
 }

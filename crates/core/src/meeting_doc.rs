@@ -21,13 +21,16 @@
 
 use crate::config::Config;
 use crate::events;
+use crate::markdown::{Frontmatter, Sensitivity};
 use crate::notes;
 use chrono::{DateTime, Duration, Utc};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 /// Canonical JSON store filename inside the meeting-doc directory.
@@ -1072,6 +1075,67 @@ pub fn merge_approved_doc_into_markdown(existing: &str, approved_block: &str) ->
     }
 }
 
+fn normalize_person_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .replace('_', "-")
+}
+
+fn candidate_matches_person(candidate: &str, person_lower: &str, person_slug: &str) -> bool {
+    let cand_lower = candidate.trim().to_ascii_lowercase();
+    if cand_lower.is_empty() {
+        return false;
+    }
+    cand_lower == person_lower || normalize_person_token(&cand_lower) == person_slug
+}
+
+/// True iff the saved meeting at `path` is non-restricted and explicitly
+/// involves `person` (attendee, person slug, speaker map, action assignee, or
+/// intent owner). Returns `false` on restricted or unparseable frontmatter.
+fn meeting_involves_person(path: &Path, person: &str) -> bool {
+    let person_lower = person.trim().to_ascii_lowercase();
+    let person_slug = normalize_person_token(person);
+    if person_lower.is_empty() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    let (frontmatter_str, _) = crate::markdown::split_frontmatter(&content);
+    if frontmatter_str.is_empty() {
+        return false;
+    }
+    let Ok(fm) = serde_yaml::from_str::<Frontmatter>(frontmatter_str) else {
+        return false;
+    };
+    if matches!(fm.sensitivity, Some(Sensitivity::Restricted)) {
+        return false;
+    }
+    fm.attendees
+        .iter()
+        .any(|a| candidate_matches_person(a, &person_lower, &person_slug))
+        || fm
+            .people
+            .iter()
+            .any(|p| candidate_matches_person(p, &person_lower, &person_slug))
+        || fm
+            .speaker_map
+            .iter()
+            .any(|s| candidate_matches_person(&s.name, &person_lower, &person_slug))
+        || fm
+            .action_items
+            .iter()
+            .any(|a| candidate_matches_person(&a.assignee, &person_lower, &person_slug))
+        || fm.intents.iter().any(|i| {
+            i.who
+                .as_deref()
+                .is_some_and(|w| candidate_matches_person(w, &person_lower, &person_slug))
+        })
+}
+
 /// Build cited pre-call memory cards from policy-authorized meetings in
 /// `config.output_dir`.
 ///
@@ -1114,6 +1178,16 @@ pub fn build_memory_prep_cards(
             }
             if conflict.resolution.is_some() {
                 continue;
+            }
+            if let Some(person) = person_clean {
+                let latest_matches = meeting_involves_person(&conflict.latest.path, person);
+                let prev_matches = conflict
+                    .previous
+                    .iter()
+                    .any(|p| meeting_involves_person(&p.path, person));
+                if !latest_matches && !prev_matches {
+                    continue;
+                }
             }
             if let Some(ref needle) = topic_lower {
                 let hay = format!(
@@ -1254,6 +1328,21 @@ impl MeetingDocStore {
         self.root.join(PROJECTION_FILENAME)
     }
 
+    fn lock_exclusive(&self) -> Result<fs::File, MeetingDocError> {
+        fs::create_dir_all(&self.root)?;
+        set_dir_permissions_0700(&self.root);
+        let lock_path = self.root.join(".meeting-doc.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        set_file_permissions_0600(&lock_path);
+        file.lock_exclusive()?;
+        Ok(file)
+    }
+
     /// Initialize a new meeting doc bound to `session_id` with optional seeded
     /// agenda items, writing both the canonical store and the initial projection.
     pub fn init(
@@ -1262,6 +1351,7 @@ impl MeetingDocStore {
         title: Option<String>,
         agenda_items: &[String],
     ) -> Result<MeetingDoc, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
         let mut doc = MeetingDoc::new(session_id, title)?;
         for item in agenda_items {
             let trimmed = item.trim();
@@ -1314,6 +1404,7 @@ impl MeetingDocStore {
                 "note text cannot be empty".into(),
             ));
         }
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
         let id = format!("n{}", doc.notes.entries.len() + 1);
         let now = Utc::now();
@@ -1341,6 +1432,7 @@ impl MeetingDocStore {
                 "agenda item text cannot be empty".into(),
             ));
         }
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
         let id = format!("a{}", doc.agenda.items.len() + 1);
         doc.agenda.items.push(AgendaItem {
@@ -1382,6 +1474,7 @@ impl MeetingDocStore {
             ));
         }
 
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(req.session_id.as_deref())?;
         if doc.frozen {
             return Err(MeetingDocError::Frozen {
@@ -1469,6 +1562,7 @@ impl MeetingDocStore {
         self.check_allowlist(&req.agent_id, SectionKind::Agenda)?;
         validate_citations(&req.citations)?;
 
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(req.session_id.as_deref())?;
         if doc.frozen {
             return Err(MeetingDocError::Frozen {
@@ -1511,6 +1605,7 @@ impl MeetingDocStore {
         item_id: &str,
         action: UserDecisionAction,
     ) -> Result<WriteOutcome, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
         let proposal_section = match section {
             SectionKind::Questions => &mut doc.questions,
@@ -1546,12 +1641,17 @@ impl MeetingDocStore {
     /// Freeze agent sections when capture stops. The user can still edit
     /// `notes` and accept or dismiss proposed questions and decisions.
     pub fn freeze(&self, session_id: Option<&str>) -> Result<WriteOutcome, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
-        if !doc.frozen {
-            doc.frozen = true;
-            doc.revision += 1;
-            doc.updated_at = Utc::now();
+        if doc.frozen {
+            return Ok(WriteOutcome {
+                doc,
+                projection_tamper_detected: false,
+            });
         }
+        doc.frozen = true;
+        doc.revision += 1;
+        doc.updated_at = Utc::now();
         self.save_and_project(doc, false)
     }
 
@@ -1583,6 +1683,7 @@ impl MeetingDocStore {
         session_id: Option<&str>,
         cards: &[MemoryPrepCard],
     ) -> Result<MemoryPrepOutcome, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
         if doc.frozen {
             return Err(MeetingDocError::Frozen {
@@ -1639,11 +1740,16 @@ impl MeetingDocStore {
             }
         }
 
-        if advice_added > 0 || questions_proposed > 0 {
+        let outcome = if advice_added > 0 || questions_proposed > 0 {
             doc.revision += 1;
             doc.updated_at = now;
-        }
-        let outcome = self.save_and_project(doc, false)?;
+            self.save_and_project(doc, false)?
+        } else {
+            WriteOutcome {
+                doc,
+                projection_tamper_detected: false,
+            }
+        };
         Ok(MemoryPrepOutcome {
             outcome,
             advice_added,
@@ -1667,6 +1773,7 @@ impl MeetingDocStore {
         session_id: Option<&str>,
         patch: &StrategistPassInput,
     ) -> Result<StrategistApplyOutcome, MeetingDocError> {
+        let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
         if doc.frozen {
             return Err(MeetingDocError::Frozen {
@@ -1814,11 +1921,16 @@ impl MeetingDocStore {
             || decisions_proposed > 0
             || questions_proposed > 0
             || advice_added > 0;
-        if changed {
+        let outcome = if changed {
             doc.revision += 1;
             doc.updated_at = now;
-        }
-        let outcome = self.save_and_project(doc, false)?;
+            self.save_and_project(doc, false)?
+        } else {
+            WriteOutcome {
+                doc,
+                projection_tamper_detected: false,
+            }
+        };
         Ok(StrategistApplyOutcome {
             outcome,
             outline_updated,
@@ -1989,9 +2101,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp_path = unique_tmp_path(path);
     let mut file = fs::File::create(&tmp_path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -2004,8 +2123,7 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn write_atomic_preserve_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let tmp_path = unique_tmp_path(path);
     let mut file = fs::File::create(&tmp_path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -2470,5 +2588,108 @@ mod tests {
         let second = store.apply_memory_prep(Some("sess-prep"), &cards).unwrap();
         assert_eq!(second.advice_added, 0);
         assert_eq!(second.skipped_duplicates, cards.len());
+    }
+
+    #[test]
+    fn build_memory_prep_cards_excludes_unrelated_decision_conflicts_for_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        fs::create_dir_all(&meetings_dir).unwrap();
+
+        // Two unrelated meetings with Bob & Carol that produce a decision conflict.
+        fs::write(
+            meetings_dir.join("2026-12-01-infra-a.md"),
+            "---\ntitle: Infra A\ntype: meeting\ndate: 2026-12-01T10:00:00Z\nattendees:\n  - Bob\n  - Carol\ndecisions:\n  - text: Use Postgres for billing\n    topic: billing-db\n---\n\nBob and Carol discussed billing.\n",
+        )
+        .unwrap();
+        fs::write(
+            meetings_dir.join("2026-12-02-infra-b.md"),
+            "---\ntitle: Infra B\ntype: meeting\ndate: 2026-12-02T10:00:00Z\nattendees:\n  - Bob\n  - Carol\ndecisions:\n  - text: Switch billing to SQLite\n    topic: billing-db\n---\n\nBob and Carol switched.\n",
+        )
+        .unwrap();
+
+        // Separate meeting where Alice actually has an open commitment.
+        fs::write(
+            meetings_dir.join("2026-12-03-alice.md"),
+            "---\ntitle: Alice Sync\ntype: meeting\ndate: 2026-12-03T10:00:00Z\nattendees:\n  - Alice\naction_items:\n  - assignee: Alice\n    task: Finalize onboarding checklist\n    status: open\n---\n\nAlice action item.\n",
+        )
+        .unwrap();
+
+        let config = Config {
+            output_dir: meetings_dir,
+            ..Config::default()
+        };
+
+        // Person-scoped lookup for Alice must NOT attribute Bob & Carol's conflict to Alice.
+        let alice_cards = build_memory_prep_cards(&config, None, Some("Alice"), 5).unwrap();
+        assert!(
+            alice_cards
+                .iter()
+                .all(|c| !c.text.contains("billing-db") && !c.text.contains("SQLite")),
+            "unrelated decision conflict leaked into Alice's person cards: {alice_cards:?}"
+        );
+        assert!(alice_cards
+            .iter()
+            .any(|c| c.text.contains("Finalize onboarding checklist")));
+
+        // Person-scoped lookup for Bob DOES include the conflict because Bob attended.
+        let bob_cards = build_memory_prep_cards(&config, None, Some("Bob"), 5).unwrap();
+        assert!(bob_cards.iter().any(|c| c.text.contains("billing-db")));
+    }
+
+    #[test]
+    fn concurrent_notes_and_empty_strategist_patches_never_clobber_store() {
+        let (_dir, store) = test_store(None);
+        store
+            .init("sess-lock", Some("Lock Test".into()), &[])
+            .unwrap();
+
+        // Empty strategist patch must not bump revision or rewrite store.
+        let before_rev = store.load(Some("sess-lock")).unwrap().revision;
+        let empty_out = store
+            .apply_strategist_pass(Some("sess-lock"), &StrategistPassInput::default())
+            .unwrap();
+        assert_eq!(empty_out.outcome.doc.revision, before_rev);
+
+        // Concurrent writers (human notes + strategist updates) must serialize cleanly
+        // with zero lost updates and zero temp-file collisions.
+        std::thread::scope(|scope| {
+            let store_a = store.clone();
+            let store_b = store.clone();
+            let t1 = scope.spawn(move || {
+                for i in 0..8 {
+                    store_a
+                        .append_user_note(Some("sess-lock"), &format!("Human note {i}"), None)
+                        .unwrap();
+                }
+            });
+            let t2 = scope.spawn(move || {
+                for i in 0..8 {
+                    let patch = StrategistPassInput {
+                        outline: Some(StrategistOutlinePatch {
+                            body: format!("- Outline pass {i}"),
+                            citations: vec![Citation {
+                                source_kind: CitationSourceKind::TranscriptFinal,
+                                event_id: format!("line-{}", i + 1),
+                            }],
+                        }),
+                        ..Default::default()
+                    };
+                    store_b
+                        .apply_strategist_pass(Some("sess-lock"), &patch)
+                        .unwrap();
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        let final_doc = store.load(Some("sess-lock")).unwrap();
+        assert_eq!(
+            final_doc.notes.entries.len(),
+            8,
+            "all 8 concurrent human notes must survive"
+        );
+        assert!(final_doc.outline.body.contains("Outline pass"));
     }
 }

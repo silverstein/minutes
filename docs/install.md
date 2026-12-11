@@ -72,7 +72,7 @@ cargo install --path crates/cli --no-default-features --features whisper
 
 ### Linux
 
-#### Prebuilt CLI on Ubuntu 24.04 x86-64
+#### Prebuilt CLI on Debian/Ubuntu x86-64
 
 Download **`minutes-linux-x64`** from the
 [latest release](https://github.com/silverstein/minutes/releases/latest). Run
@@ -80,7 +80,10 @@ these commands from the directory where you saved it:
 
 ```bash
 sudo apt-get update
+# Ubuntu 24.04 or newer:
 sudo apt-get install -y libasound2t64 libpipewire-0.3-0t64
+# Debian 12 uses the non-t64 package names instead:
+# sudo apt-get install -y libasound2 libpipewire-0.3-0
 install -Dm755 minutes-linux-x64 "$HOME/.local/bin/minutes"
 export PATH="$HOME/.local/bin:$PATH"
 minutes --version
@@ -91,18 +94,19 @@ If a new terminal cannot find `minutes`, add the `export PATH` line to your
 shell's startup file. To try Minutes without a microphone or model download,
 run `minutes demo --full`. Remove the sample meetings with `minutes demo --clean`.
 
-The prebuilt `minutes-linux-x64` release requires **glibc 2.39 or newer**
-and the ALSA and PipeWire runtime libraries. Those libraries are needed to start
+The prebuilt `minutes-linux-x64` release requires **glibc 2.36 or newer**
+(Debian 12) and the ALSA and PipeWire runtime libraries. PipeWire 0.3.53 or
+newer is required for capture; Debian 12's 0.3.65 package satisfies that floor.
+Those libraries are needed to start
 the executable even for read-only commands and the MCP server's auto-installed
 engine. A headless server can use those commands without an audio device or a
 running PipeWire service.
 
 #### Build from source
 
-Debian 12 ships glibc 2.36 and cannot run that prebuilt binary. Build from
-source on Debian 12 (or another older distribution) using the dependencies
-below. Do not replace your system glibc to run Minutes. A dedicated headless
-binary and a lower minimum glibc for release assets remain separate work.
+Build from source on distributions older than the prebuilt baseline using the
+dependencies below. Do not replace your system glibc to run Minutes. A
+dedicated headless binary remains separate work.
 
 ```bash
 # Debian/Ubuntu — full dep list:

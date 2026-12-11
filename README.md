@@ -23,8 +23,8 @@ Choose the desktop app or one standalone CLI installation. The desktop app
 includes a CLI: use **About Minutes → Set up CLI** to add it to your PATH.
 
 **On Linux x86-64**, follow the [prebuilt CLI quickstart](docs/install.md#linux)
-for Ubuntu 24.04 or a compatible distribution. The same guide covers building
-from source on older distributions.
+for Debian 12, Ubuntu 24.04, or a compatible distribution. The same guide
+covers building from source on older distributions.
 
 ```bash
 brew install --cask silverstein/tap/minutes  # Desktop app, with bundled CLI

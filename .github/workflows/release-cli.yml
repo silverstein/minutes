@@ -56,8 +56,8 @@ jobs:
             asset: minutes-windows-x64.exe
             features: parakeet
           - target: x86_64-unknown-linux-gnu
-            # Match the documented glibc 2.39 baseline. A moving runner image
-            # can silently produce binaries that older supported hosts cannot start.
+            # Compile inside Debian 12 so the published binary starts on that
+            # baseline. The host stays Ubuntu only because GitHub has no Debian runner.
             os: ubuntu-24.04
             binary: minutes
             asset: minutes-linux-x64
@@ -70,11 +70,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install Linux audio dev headers
-        if: runner.os == 'Linux'
-        timeout-minutes: 20
-        run: .github/scripts/apt-install.sh libasound2-dev libpipewire-0.3-dev libspa-0.2-dev
 
       - name: Set CXXFLAGS for whisper.cpp (macOS)
         if: runner.os == 'macOS'
@@ -100,8 +95,8 @@ jobs:
           # Scope by runner image so a runner-image rotation does not restore a stale
           # target/ cache with toolchain paths the new image no longer ships
           # (e.g. macOS 15 -> macOS 26 Xcode change). See ci.yml.
-          # A changed native CPU contract must rebuild whisper-rs-sys.
-          key: ${{ runner.os }}-${{ steps.runner-image.outputs.scope }}-cargo-release-${{ hashFiles('**/Cargo.lock', '.github/scripts/export-x64-cpu-baseline.sh') }}
+          # A changed native CPU contract or Linux build image must rebuild native artifacts.
+          key: ${{ runner.os }}-${{ steps.runner-image.outputs.scope }}-cargo-release-${{ hashFiles('**/Cargo.lock', '.github/scripts/export-x64-cpu-baseline.sh', '.github/docker/linux-release-debian12/Dockerfile', '.github/scripts/run-in-linux-release-debian12.sh') }}
 
       - name: Clean stale Windows native build cache
         if: runner.os == 'Windows'
@@ -114,7 +109,15 @@ jobs:
             target/release/build/knf-rs-sys-*
 
       - name: Build release binary
+        if: runner.os != 'Linux'
         run: cargo build --release -p minutes-cli --features ${{ matrix.features }} --target ${{ matrix.target }}
+
+      - name: Build Linux release binary in Debian 12
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          .github/scripts/run-in-linux-release-debian12.sh cargo build --release -p minutes-cli \
+            --features ${{ matrix.features }} --target ${{ matrix.target }} --locked
 
       - name: Rename binary
         shell: bash
@@ -125,8 +128,8 @@ jobs:
         shell: bash
         run: |
           python3 scripts/check_linux_glibc.py "${{ matrix.asset }}"
-          binary="$GITHUB_WORKSPACE/${{ matrix.asset }}"
-          ( cd /tmp && env -u LD_LIBRARY_PATH "$binary" --version )
+          .github/scripts/run-in-linux-release-debian12.sh \
+            env -u LD_LIBRARY_PATH "/workspace/${{ matrix.asset }}" --version
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
@@ -252,11 +255,10 @@ jobs:
         # invalidate the shared build cache for every other step.
         run: |
           set -euo pipefail
-          cargo build --release -p minutes-cli \
-            --features ${{ matrix.features }},engine-sherpa \
-            --target ${{ matrix.target }}
+          .github/scripts/run-in-linux-release-debian12.sh cargo build --release -p minutes-cli \
+            --features ${{ matrix.features }},engine-sherpa --target ${{ matrix.target }} --locked
           # Excluded from the workspace, so it needs its own build invocation.
-          ( cd crates/sherpa-plugin && cargo build --release --locked )
+          ( cd crates/sherpa-plugin && ../../.github/scripts/run-in-linux-release-debian12.sh cargo build --release --locked )
           plugin_dir="crates/sherpa-plugin/target/release"
           out="minutes-linux-x64-sherpa"
           # Separate statements: a failure on the left of `&&` does not trip

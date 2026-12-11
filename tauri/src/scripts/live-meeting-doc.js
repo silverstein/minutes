@@ -133,6 +133,7 @@
   function renderLiveFeed(feed) {
     const list = $('live-doc-feed-list');
     const chip = $('live-doc-voice-chip');
+    const speakersEl = $('live-doc-active-speakers');
     if (chip) {
       const count = Number(feed?.enrolledVoiceCount) || 0;
       if (count > 0) {
@@ -141,6 +142,37 @@
       } else {
         chip.dataset.active = 'false';
         chip.textContent = 'Enroll voices in Voice Studio for live names';
+      }
+    }
+    if (speakersEl) {
+      clearChildren(speakersEl);
+      const speakers = Array.isArray(feed?.activeSpeakers) ? feed.activeSpeakers : [];
+      if (speakers.length === 0) {
+        speakersEl.hidden = true;
+      } else {
+        speakersEl.hidden = false;
+        const label = document.createElement('span');
+        label.className = 'live-doc-active-speakers-label';
+        label.textContent = 'Detected:';
+        speakersEl.appendChild(label);
+        for (const speaker of speakers) {
+          const name = String(speaker?.name || '').trim();
+          if (!name) continue;
+          const count = Number(speaker?.lineCount) || 0;
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          pill.className = 'live-doc-speaker-pill';
+          pill.title = `Pull local memory for ${name}`;
+          pill.textContent = count > 0 ? `${name} · ${count}` : name;
+          pill.addEventListener('click', () => {
+            const topicEl = $('live-doc-prep-topic');
+            const personEl = $('live-doc-prep-person');
+            if (topicEl) topicEl.value = '';
+            if (personEl) personEl.value = name;
+            handlePrep(false);
+          });
+          speakersEl.appendChild(pill);
+        }
       }
     }
     if (!list) return;
@@ -298,6 +330,18 @@
       const row = document.createElement('div');
       row.className = 'live-doc-card';
 
+      const authorId = card.author_agent || 'memory';
+      if (authorId === 'minutes-speaker-memory') {
+        const head = document.createElement('div');
+        head.className = 'live-doc-card-head';
+        const pill = document.createElement('span');
+        pill.className = 'live-doc-pill';
+        pill.dataset.kind = 'speaker-memory';
+        pill.textContent = 'Speaker Memory';
+        head.appendChild(pill);
+        row.appendChild(head);
+      }
+
       const body = document.createElement('div');
       body.className = 'live-doc-card-text';
       body.textContent = card.text || '';
@@ -306,9 +350,16 @@
       const meta = document.createElement('div');
       meta.className = 'live-doc-card-meta';
       const citeText = formatCitations(card.citations);
+      const authorLabel = authorId === 'minutes-speaker-memory'
+        ? 'speaker memory'
+        : authorId === 'minutes-memory'
+          ? 'memory callback'
+          : authorId === 'minutes-memory-prep'
+            ? 'memory prep'
+            : authorId;
       meta.textContent = citeText
-        ? `${card.author_agent || 'memory'} · ${citeText}`
-        : (card.author_agent || 'memory');
+        ? `${authorLabel} · ${citeText}`
+        : authorLabel;
       row.appendChild(meta);
 
       list.appendChild(row);

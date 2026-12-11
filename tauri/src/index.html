@@ -4893,6 +4893,46 @@
       color: var(--green);
     }
 
+    .live-doc-active-speakers {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .live-doc-active-speakers-label {
+      font-size: var(--text-2xs);
+      color: var(--text-secondary);
+      margin-right: 2px;
+    }
+
+    .live-doc-speaker-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-fill-strong);
+      color: var(--text);
+      font-size: var(--text-2xs);
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      transition: border-color 140ms ease, color 140ms ease;
+    }
+
+    .live-doc-speaker-pill:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .live-doc-pill[data-kind="speaker-memory"] {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
     .live-doc-feed-list {
       display: flex;
       flex-direction: column;
@@ -7679,6 +7719,7 @@
               <div class="live-doc-section-title">Live Transcript · Named Speakers</div>
               <span class="live-doc-voice-chip" id="live-doc-voice-chip" data-active="false">Checking enrolled voices…</span>
             </div>
+            <div class="live-doc-active-speakers" id="live-doc-active-speakers" hidden></div>
             <div class="live-doc-feed-list" id="live-doc-feed-list"></div>
           </div>
 

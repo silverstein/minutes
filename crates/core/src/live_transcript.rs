@@ -3644,6 +3644,87 @@ fn run_sidecar_receiver(
     }
 }
 
+/// Maximum wall-clock budget spent waiting for optional live speaker
+/// identification on a finalized recording-sidecar utterance. If ONNX model
+/// loading or inference takes longer (or if recording stop is triggered), the
+/// utterance is written anonymously immediately so capture stop is NEVER held.
+#[cfg(feature = "whisper")]
+const SIDECAR_SPEAKER_ID_BUDGET: Duration = Duration::from_millis(250);
+#[cfg(feature = "whisper")]
+const SIDECAR_SPEAKER_ID_POLL_SLICE: Duration = Duration::from_millis(25);
+
+#[cfg(feature = "whisper")]
+struct SidecarSpeakerIdRequest {
+    samples: Vec<f32>,
+    reply: std::sync::mpsc::SyncSender<Option<String>>,
+}
+
+/// Detached, bounded helper that isolates optional ONNX voice matching from the
+/// recording sidecar's stop/join critical path (RFC 0004 failure-isolation).
+#[cfg(feature = "whisper")]
+struct SidecarSpeakerIdWorker {
+    tx: Option<std::sync::mpsc::SyncSender<SidecarSpeakerIdRequest>>,
+}
+
+#[cfg(feature = "whisper")]
+impl SidecarSpeakerIdWorker {
+    fn spawn(config: Config) -> Self {
+        if !config.voice.enabled {
+            return Self { tx: None };
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SidecarSpeakerIdRequest>(1);
+        let spawned = std::thread::Builder::new()
+            .name("minutes-sidecar-speaker-id".into())
+            .spawn(move || {
+                let mut identifier = crate::voice::LiveSpeakerIdentifier::try_from_config(&config);
+                while let Ok(req) = rx.recv() {
+                    let speaker = identifier.as_mut().and_then(|id| id.identify(&req.samples));
+                    let _ = req.reply.send(speaker);
+                }
+            });
+        match spawned {
+            Ok(_) => Self { tx: Some(tx) },
+            Err(error) => {
+                tracing::debug!(%error, "failed to spawn sidecar speaker-id helper; staying anonymous");
+                Self { tx: None }
+            }
+        }
+    }
+
+    fn identify_bounded(&self, samples: &[f32], stop_flag: &AtomicBool) -> Option<String> {
+        if stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let tx = self.tx.as_ref()?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx
+            .try_send(SidecarSpeakerIdRequest {
+                samples: samples.to_vec(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let deadline = Instant::now() + SIDECAR_SPEAKER_ID_BUDGET;
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let wait = remaining.min(SIDECAR_SPEAKER_ID_POLL_SLICE);
+            match reply_rx.recv_timeout(wait) {
+                Ok(speaker) => return speaker,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
 /// mpsc sidecar implementation.
 /// Used by record_to_wav which doesn't depend on the streaming feature.
 #[cfg(feature = "whisper")]
@@ -3742,8 +3823,7 @@ fn run_sidecar_inner_mpsc(
                 // the consumer thread, as before) dropped the first ~13s of
                 // every meeting. Parakeet sessions never pay it at all.
                 let mut whisper_ctx: Option<whisper_rs::WhisperContext> = None;
-                let mut speaker_id_loaded = false;
-                let mut speaker_id: Option<crate::voice::LiveSpeakerIdentifier> = None;
+                let mut speaker_worker: Option<SidecarSpeakerIdWorker> = None;
                 if drafts_enabled {
                     match timings
                         .whisper_model_load
@@ -3787,13 +3867,15 @@ fn run_sidecar_inner_mpsc(
                         );
                         counters.pending.fetch_sub(1, Ordering::Relaxed);
                         if let Some((text, duration_secs)) = result {
-                            if !speaker_id_loaded {
-                                speaker_id =
-                                    crate::voice::LiveSpeakerIdentifier::try_from_config(&config);
-                                speaker_id_loaded = true;
-                            }
-                            let speaker =
-                                speaker_id.as_mut().and_then(|id| id.identify(&job.samples));
+                            let speaker = if stop_flag.load(Ordering::Acquire) {
+                                None
+                            } else {
+                                speaker_worker
+                                    .get_or_insert_with(|| {
+                                        SidecarSpeakerIdWorker::spawn(config.clone())
+                                    })
+                                    .identify_bounded(&job.samples, &stop_flag)
+                            };
                             write_timed_sidecar_utterance(
                                 &writer,
                                 &text,
@@ -3883,15 +3965,15 @@ fn run_sidecar_inner_mpsc(
                             );
                             counters.pending.fetch_sub(1, Ordering::Relaxed);
                             if let Some((text, duration_secs)) = result {
-                                if !speaker_id_loaded {
-                                    speaker_id =
-                                        crate::voice::LiveSpeakerIdentifier::try_from_config(
-                                            &config,
-                                        );
-                                    speaker_id_loaded = true;
-                                }
-                                let speaker =
-                                    speaker_id.as_mut().and_then(|id| id.identify(&job.samples));
+                                let speaker = if stop_flag.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    speaker_worker
+                                        .get_or_insert_with(|| {
+                                            SidecarSpeakerIdWorker::spawn(config.clone())
+                                        })
+                                        .identify_bounded(&job.samples, &stop_flag)
+                                };
                                 write_timed_sidecar_utterance(
                                     &writer,
                                     &text,

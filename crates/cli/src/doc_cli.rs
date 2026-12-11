@@ -10,8 +10,9 @@ use crate::transcript_follow::should_use_color;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use minutes_core::live_strategist::{
-    read_live_transcript_lines, read_transcript_lines_from_path, resolve_strategist_backend,
-    run_strategist_pass, StrategistBackend, StrategistError, StrategistRunOptions,
+    exclude_stale_live_transcript_if_idle, read_transcript_lines_from_path,
+    resolve_strategist_backend, run_strategist_pass, transcript_file_generation,
+    IncrementalTranscriptCache, StrategistBackend, StrategistError, StrategistRunOptions,
 };
 use minutes_core::meeting_doc::{
     build_memory_prep_cards, AgendaStatus, AgentAgendaUpdate, AgentSectionWrite, Citation,
@@ -345,6 +346,9 @@ fn run_with_config(
                 ),
             };
             let doc = store.init(session, title, &agenda)?;
+            if store.store_path() == MeetingDocStore::default_store().store_path() {
+                exclude_stale_live_transcript_if_idle(store, Some(&doc.session_id));
+            }
             writeln!(
                 out,
                 "Meeting doc created for session {} with {} agenda item(s): {}",
@@ -1004,15 +1008,25 @@ fn run_synthesize_with_backend(
     json: bool,
     out: &mut impl std::io::Write,
 ) -> Result<()> {
-    let lines = match transcript_file {
-        Some(path) => read_transcript_lines_from_path(path, 0)
-            .with_context(|| format!("reading transcript JSONL at {}", path.display()))?,
-        None => read_live_transcript_lines(0).context("reading live transcript JSONL")?,
+    let (resolved_path, is_live_default) = match transcript_file {
+        Some(path) => (path.to_path_buf(), false),
+        None => (minutes_core::pid::live_transcript_jsonl_path(), true),
     };
+    let doc_before = store.load(session.as_deref())?;
+    let pinned_session = session.unwrap_or_else(|| doc_before.session_id.clone());
+    let gen_before = transcript_file_generation(&resolved_path);
+    let lines = read_transcript_lines_from_path(&resolved_path, 0).with_context(|| {
+        if is_live_default {
+            "reading live transcript JSONL".to_string()
+        } else {
+            format!("reading transcript JSONL at {}", resolved_path.display())
+        }
+    })?;
     let options = StrategistRunOptions {
-        session_id: session,
+        session_id: Some(pinned_session),
         include_memory_callbacks,
         dry_run,
+        expected_transcript_generation: gen_before.map(|g| (resolved_path.clone(), g)),
         ..Default::default()
     };
     let report = run_strategist_pass(
@@ -1086,13 +1100,12 @@ fn cmd_doc_autopilot(
     );
     status.report(program_status::State::Working, None, "Autopilot watching");
 
+    let transcript_path = minutes_core::pid::live_transcript_jsonl_path();
+    let mut cache =
+        IncrementalTranscriptCache::new(minutes_core::live_strategist::DEFAULT_MAX_WINDOW_LINES);
     let mut last_line_seen = 0usize;
-    let options = StrategistRunOptions {
-        session_id: session.map(str::to_string),
-        include_memory_callbacks,
-        dry_run: false,
-        ..Default::default()
-    };
+    let mut last_generation: Option<u64> = None;
+    let mut last_session_id: Option<String> = None;
 
     while !stop.load(Ordering::Acquire) {
         match store.load(session) {
@@ -1105,11 +1118,33 @@ fn cmd_doc_autopilot(
                 status.report(program_status::State::Done, None, "Meeting doc frozen");
                 break;
             }
-            Ok(_) => {
-                let all_lines = read_live_transcript_lines(0).unwrap_or_default();
-                let new_count = all_lines.iter().filter(|l| l.line > last_line_seen).count();
-                let should_run = new_count >= min_new_lines || (once && !all_lines.is_empty());
+            Ok(doc) => {
+                let snap = cache.refresh(
+                    &transcript_path,
+                    minutes_core::live_strategist::DEFAULT_MAX_WINDOW_LINES,
+                );
+                let session_changed = last_session_id.as_deref() != Some(doc.session_id.as_str());
+                let gen_changed = snap.generation.is_some() && last_generation != snap.generation;
+                let rewound = snap.max_line < last_line_seen;
+                if session_changed || gen_changed || rewound {
+                    last_line_seen = 0;
+                    last_session_id = Some(doc.session_id.clone());
+                    last_generation = snap.generation;
+                }
+                let new_count = snap.max_line.saturating_sub(last_line_seen);
+                let should_run = snap.generation.is_some()
+                    && (new_count >= min_new_lines || (once && snap.total_lines > 0));
                 if should_run {
+                    let Some(gen_before) = snap.generation else {
+                        continue;
+                    };
+                    let options = StrategistRunOptions {
+                        session_id: Some(doc.session_id.clone()),
+                        include_memory_callbacks,
+                        dry_run: false,
+                        expected_transcript_generation: Some((transcript_path.clone(), gen_before)),
+                        ..Default::default()
+                    };
                     status.report(
                         program_status::State::Working,
                         None,
@@ -1119,7 +1154,7 @@ fn cmd_doc_autopilot(
                         store,
                         config,
                         backend.as_ref(),
-                        &all_lines,
+                        &snap.tail_lines,
                         &options,
                         &cancel,
                     ) {

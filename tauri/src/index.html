@@ -6597,6 +6597,15 @@
       html:not([data-platform="macos"]) select.settings-field option:disabled {
         color: var(--text-tertiary);
       }
+
+      @media (forced-colors: active) {
+        html:not([data-platform="macos"]) select.settings-field {
+          appearance: auto;
+          -webkit-appearance: auto;
+          padding-right: 8px;
+          background-image: none;
+        }
+      }
     }
 
     .voice-consent-dialog[open] {

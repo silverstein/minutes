@@ -135,7 +135,7 @@ impl OllamaAdapter {
             .timeout_global(Some(self.timeout))
             .http_status_as_error(false);
         if self.no_redirects {
-            builder = builder.max_redirects(0);
+            builder = builder.max_redirects(0).proxy(None);
         }
         ureq::Agent::new_with_config(builder.build())
     }

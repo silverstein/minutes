@@ -765,15 +765,18 @@ fn place_segment(speech: &[Stretch], runs: &[Run], segment: &TimedText) -> (f64,
             (speech[index].start as f64 - early, Some(index))
         }
         // No speech at all: the segment is in a pause or after the audio. It
-        // keeps the exact source time of its start.
+        // keeps the exact source time of its start using the same rounded,
+        // right-biased integer sample tick lookup as word starts so fractional
+        // centiseconds like `4.02 * 16000` never fall before an omitted pause.
         None => {
+            let sample = (segment.start * RATE as f64).round().max(0.0) as usize;
             let run = runs
                 .iter()
                 .rev()
-                .find(|run| run.joined as f64 <= start)
+                .find(|run| run.joined <= sample)
                 .unwrap_or(&runs[0]);
-            let at = run.source as f64 + (start - run.joined as f64).clamp(0.0, run.len as f64);
-            (at, None)
+            let offset_in_run = sample.saturating_sub(run.joined).min(run.len);
+            ((run.source + offset_in_run) as f64, None)
         }
     }
 }
@@ -1812,5 +1815,30 @@ mod tests {
         ];
         assert!((joined_end_secs_to_planned_secs(&frac_runs, 4.03) - 4.03).abs() < 1e-6);
         assert_eq!(joined_start_secs_to_planned_secs(&frac_runs, 4.03), 70.0);
+
+        // `place_segment` fallback (no overlapping speech stretch) at 4.02s
+        // where `4.02 * 16000.0 = 64319.99999999999`: must round to sample 64320
+        // and select Run 1 (70.0s) instead of falling before the omitted pause.
+        let fallback_runs = vec![
+            Run {
+                source: 0,
+                joined: 0,
+                len: 64_320,
+            },
+            Run {
+                source: 70 * S,
+                joined: 64_320,
+                len: 5 * S,
+            },
+        ];
+        let seg = TimedText {
+            start: 4.02,
+            end: 4.50,
+            text: "Hello".into(),
+            words: Vec::new(),
+        };
+        let (at, stretch) = place_segment(&[], &fallback_runs, &seg);
+        assert!(stretch.is_none());
+        assert_eq!(at, (70 * S) as f64);
     }
 }

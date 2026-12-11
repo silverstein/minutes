@@ -38,65 +38,15 @@ struct ActiveVoiceCapture {
 static ACTIVE_CAPTURE: Mutex<Option<ActiveVoiceCapture>> = Mutex::new(None);
 static DOWNLOADING_MODELS: AtomicBool = AtomicBool::new(false);
 
-/// Best-effort cleanup of abandoned legacy `minutes-voice-studio-<pid>-<nonce>`
-/// temp directories left behind by dead processes from earlier versions.
-/// Never touches directories belonging to a live PID or containing unexpected files.
+/// Best-effort, handle-anchored cleanup of abandoned legacy
+/// `minutes-voice-studio-<pid>-<nonce>` temp directories left behind by dead
+/// processes from earlier versions (v0.41.0). Never touches live PIDs, foreign
+/// UIDs, symlinks, or directories containing unexpected files.
 fn sweep_legacy_voice_studio_temp_dirs() {
-    let temp_dir = std::env::temp_dir();
-    let Ok(entries) = std::fs::read_dir(&temp_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() || file_type.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Some(rest) = name_str.strip_prefix("minutes-voice-studio-") else {
-            continue;
-        };
-        let Some((pid_str, nonce_str)) = rest.split_once('-') else {
-            continue;
-        };
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        if nonce_str.is_empty() || !nonce_str.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        if minutes_core::pid::is_process_alive(pid) {
-            continue;
-        }
-        // Only remove confirmed legacy directories containing at most a regular `voice-sample.wav`.
-        let dir_path = entry.path();
-        let Ok(children) = std::fs::read_dir(&dir_path) else {
-            continue;
-        };
-        let mut safe_to_remove = true;
-        let mut wav_path = None;
-        for child in children {
-            let Ok(child) = child else {
-                safe_to_remove = false;
-                break;
-            };
-            let is_regular_sample = child.file_name() == "voice-sample.wav"
-                && child.file_type().map(|ft| ft.is_file()).unwrap_or(false);
-            if !is_regular_sample {
-                safe_to_remove = false;
-                break;
-            }
-            wav_path = Some(child.path());
-        }
-        if safe_to_remove {
-            if let Some(wav) = wav_path {
-                let _ = std::fs::remove_file(&wav);
-            }
-            let _ = std::fs::remove_dir(&dir_path);
-        }
-    }
+    minutes_core::pid::sweep_legacy_temp_single_file_dirs(
+        "minutes-voice-studio-",
+        "voice-sample.wav",
+    );
 }
 
 #[derive(Debug, Clone, Serialize)]

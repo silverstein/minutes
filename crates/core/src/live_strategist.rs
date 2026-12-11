@@ -25,7 +25,7 @@ use crate::meeting_doc::{
     build_memory_prep_cards, AdviceCard, AgendaItem, AgendaStatus, Citation, CitationSourceKind,
     MeetingDoc, MeetingDocError, MeetingDocStore, ProposalStatus, StrategistAdvicePatch,
     StrategistAgendaPatch, StrategistOutlinePatch, StrategistPassInput, StrategistProposalPatch,
-    STRATEGIST_AGENT_ID,
+    TranscriptInitPolicy, STRATEGIST_AGENT_ID,
 };
 use crate::ollama::{
     CancelToken, OllamaAdapter, OllamaChatMessage, OllamaError, OllamaStreamRequest,
@@ -362,6 +362,8 @@ const PROBE_TIMEOUT_SECS: u64 = 2;
 pub enum StrategistError {
     #[error("live strategist pass cancelled")]
     Cancelled,
+    #[error("live transcript rolled over to a different meeting during synthesis")]
+    TranscriptRolledOver,
     #[error("no local strategist backend is available: {0}")]
     NoBackendAvailable(String),
     #[error("strategist backend failed: {0}")]
@@ -392,10 +394,20 @@ pub struct StrategistRunOptions {
     pub max_window_chars: usize,
     pub include_memory_callbacks: bool,
     pub dry_run: bool,
-    /// Optional `(live_transcript_path, expected_generation)` guard checked
+    /// Optional `(transcript_path, expected_generation)` guard checked
     /// immediately before committing writes so a transcript rollover during
     /// inference never publishes stale synthesis into the next meeting.
     pub expected_transcript_generation: Option<(PathBuf, u64)>,
+    /// Whether `expected_transcript_generation` represents the live transcript
+    /// stream and should enforce/establish persistent binding on the doc.
+    /// Set to `false` for one-shot `--transcript-file` imports.
+    pub bind_transcript_generation: bool,
+    /// Verified active live-transcript writer session ID (when synthesizing
+    /// from the live stream).
+    pub live_source_session_id: Option<String>,
+    /// Whether an active live-transcript writer owns the live stream right now.
+    /// `Some(false)` refuses to establish a new binding from an idle leftover file.
+    pub live_source_active: Option<bool>,
 }
 
 impl Default for StrategistRunOptions {
@@ -407,6 +419,9 @@ impl Default for StrategistRunOptions {
             include_memory_callbacks: true,
             dry_run: false,
             expected_transcript_generation: None,
+            bind_transcript_generation: true,
+            live_source_session_id: None,
+            live_source_active: None,
         }
     }
 }
@@ -606,6 +621,7 @@ impl StrategistBackend for OllamaStrategistBackend {
                 self.adapter.model()
             )));
         }
+        verify_ollama_model_is_local(self.adapter.base_url(), self.adapter.model())?;
         let request = OllamaStreamRequest {
             messages: vec![
                 OllamaChatMessage::new("system", system_prompt),
@@ -674,29 +690,38 @@ fn normalize_ollama_url(raw: &str) -> String {
 
 /// Render ONLY `scheme://host[:port]` from a URL (stripping any userinfo,
 /// path, query tokens, and fragment) before placing it in errors or logs.
-/// Returns a constant placeholder for malformed URLs.
+/// Validates the authority using the HTTP client's URI grammar and returns a
+/// constant placeholder for malformed URLs or non-numeric ports.
 pub fn redact_url_for_display(raw: &str) -> String {
     let trimmed = raw.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    let Ok(uri) = trimmed.parse::<ureq::http::Uri>() else {
         return "<invalid-url>".to_string();
     };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
+    let Some(scheme) = uri.scheme_str() else {
+        return "<invalid-url>".to_string();
+    };
+    let Some(authority) = uri.authority() else {
+        return "<invalid-url>".to_string();
+    };
+    let host = authority.host();
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
         return "<invalid-url>".to_string();
     }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
-        return "<invalid-url>".to_string();
+    match authority.port_u16() {
+        Some(port) => format!("{}://{host}:{port}", scheme.to_ascii_lowercase()),
+        None => {
+            // Reject empty trailing ':' or non-standard authority tails.
+            let host_port = authority
+                .as_str()
+                .rsplit_once('@')
+                .map(|(_, hp)| hp)
+                .unwrap_or(authority.as_str());
+            if host_port != host {
+                return "<invalid-url>".to_string();
+            }
+            format!("{}://{host}", scheme.to_ascii_lowercase())
+        }
     }
-    format!("{}://{host_port}", scheme.to_ascii_lowercase())
 }
 
 /// Strictly verify that `raw` points only to a loopback host (`localhost`,
@@ -704,32 +729,31 @@ pub fn redact_url_for_display(raw: &str) -> String {
 /// sends meeting speech off-device, even if a remote `OLLAMA_HOST` is configured.
 pub fn is_local_ollama_url(raw: &str) -> bool {
     let normalized = normalize_ollama_url(raw);
-    let Some((scheme, rest)) = normalized.split_once("://") else {
+    let Ok(uri) = normalized.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(scheme) = uri.scheme_str() else {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        // Also reject embedded credentials on local strategist URLs.
-        // Wait: if someone has userinfo@127.0.0.1, extract host after '@' only
-        // for redaction; refusing userinfo on local URLs prevents URL-authority
-        // confusion attacks like `http://localhost@evil.com`.
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    // Refuse embedded userinfo to prevent URL-authority confusion attacks
+    // like `http://localhost@evil.com`.
+    if authority.as_str().contains('@') {
         return false;
     }
-    let host = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6, trailing)) = after_open.split_once(']') else {
-            return false;
-        };
-        if !trailing.is_empty() && !trailing.starts_with(':') {
-            return false;
-        }
-        ipv6
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
+    let raw_host = authority.host();
+    if authority.port_u16().is_none() && authority.as_str() != raw_host {
+        return false;
+    }
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -777,32 +801,72 @@ pub fn is_cloud_ollama_model(name: &str) -> bool {
     lower.ends_with(":cloud") || lower.contains("-cloud")
 }
 
+/// Fail-closed check that an Ollama `/api/tags` entry has positive local-weight
+/// evidence: non-cloud name, no `remote_host`/`remote_model` metadata of any
+/// non-null type, positive integer `size`, and a non-empty weight `digest`.
 fn ollama_tag_entry_is_local(entry: &serde_json::Value) -> bool {
-    let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+    let Some(obj) = entry.as_object() else {
         return false;
     };
-    if is_cloud_ollama_model(name) {
+    let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+        return false;
+    };
+    if name.is_empty() || is_cloud_ollama_model(name) {
         return false;
     }
-    // Ollama marks remote/cloud-backed entries with `remote_host` / `remote_model`.
-    let has_remote_host = entry
-        .get("remote_host")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_remote_model = entry
-        .get("remote_model")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_remote_host || has_remote_model {
+    // Fail closed if `remote_host` or `remote_model` is present and non-null
+    // (regardless of JSON type).
+    if obj.get("remote_host").is_some_and(|v| !v.is_null())
+        || obj.get("remote_model").is_some_and(|v| !v.is_null())
+    {
         return false;
     }
-    // Require local weight size > 0 when present (cloud stubs report size == 0).
-    if let Some(size) = entry.get("size").and_then(|v| v.as_u64()) {
-        if size == 0 {
-            return false;
-        }
+    // Positive evidence of local weights: integer byte size > 0 and a digest.
+    let Some(size) = obj.get("size").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    if size == 0 {
+        return false;
     }
-    true
+    let has_digest = obj
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .is_some_and(|d| !d.trim().is_empty());
+    has_digest
+}
+
+fn ollama_model_matches(installed_name: &str, requested: &str) -> bool {
+    let installed = installed_name.trim();
+    let req = requested.trim();
+    if installed == req {
+        return true;
+    }
+    if !req.contains(':') && installed == format!("{req}:latest") {
+        return true;
+    }
+    false
+}
+
+/// Re-verify against the loopback daemon's `/api/tags` right before dispatch
+/// that `model` has positive local-weight metadata (preventing aliased or
+/// repointed cloud-backed tags from ever receiving meeting prompts).
+fn verify_ollama_model_is_local(base_url: &str, model: &str) -> Result<(), StrategistError> {
+    let Some(local_models) = probe_ollama_installed_models(base_url) else {
+        return Err(StrategistError::NoBackendAvailable(format!(
+            "Could not verify local Ollama model metadata for ({model}) at {}.",
+            redact_url_for_display(base_url)
+        )));
+    };
+    if local_models
+        .iter()
+        .any(|installed| ollama_model_matches(installed, model))
+    {
+        Ok(())
+    } else {
+        Err(StrategistError::NoBackendAvailable(format!(
+            "Refusing unverified or cloud-backed Ollama model ({model}) for local-only Live Autopilot."
+        )))
+    }
 }
 
 fn parse_local_ollama_models_from_tags(body: &str) -> Option<Vec<String>> {
@@ -1461,26 +1525,120 @@ fn memory_card_already_covered(
     })
 }
 
-/// True when a live transcript or recording session is currently active.
-pub fn is_live_transcript_active() -> bool {
-    if pid::check_pid_file(&pid::live_transcript_pid_path())
-        .ok()
-        .flatten()
-        .is_some()
+/// Live transcript ownership state derived from the typed, lock-aware
+/// standalone and recording-sidecar liveness checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveTranscriptOwner {
+    pub active: bool,
+    /// Active live writer's session ID — ALWAYS `None` when `!active` so stale
+    /// status files from finished meetings can never be adopted.
+    pub session_id: Option<String>,
+}
+
+/// Inspect the current live-transcript writer (standalone `minutes live` or
+/// active recording sidecar) using lock-aware PID inspection.
+pub fn live_transcript_owner() -> LiveTranscriptOwner {
+    #[cfg(all(feature = "streaming", feature = "whisper"))]
     {
-        return true;
+        let status = crate::live_transcript::session_status();
+        let session_id = if status.active {
+            status
+                .session_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        LiveTranscriptOwner {
+            active: status.active,
+            session_id,
+        }
     }
-    let status_path = pid::live_transcript_status_path();
-    let Ok(raw) = std::fs::read_to_string(&status_path) else {
+    #[cfg(not(all(feature = "streaming", feature = "whisper")))]
+    {
+        let standalone_active = pid::inspect_pid_file(&pid::live_transcript_pid_path()).is_active();
+        let recording_active = pid::check_recording().ok().flatten().is_some();
+        let parsed = std::fs::read_to_string(pid::live_transcript_status_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let sidecar_active = recording_active
+            && parsed
+                .as_ref()
+                .and_then(|v| v.get("state"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|state| matches!(state, "starting" | "healthy" | "degraded"));
+        let active = standalone_active || sidecar_active;
+        let session_id = if active {
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        LiveTranscriptOwner { active, session_id }
+    }
+}
+
+/// True when a live transcript or recording sidecar session is currently active.
+pub fn is_live_transcript_active() -> bool {
+    live_transcript_owner().active
+}
+
+/// Build the initial live-transcript binding/exclusion policy to stamp
+/// atomically when creating a new meeting doc:
+/// - If a live transcript session is active, bind to its verified `session_id`
+///   and (if line 1 already exists) its current file generation immediately.
+/// - If idle, exclude any leftover `live-transcript.jsonl` generation on disk.
+pub fn current_live_transcript_init_policy() -> TranscriptInitPolicy {
+    let owner = live_transcript_owner();
+    let current_gen = transcript_file_generation(&pid::live_transcript_jsonl_path());
+    if owner.active {
+        TranscriptInitPolicy {
+            bound_transcript_generation: current_gen,
+            excluded_transcript_generation: None,
+            bound_live_session_id: owner.session_id,
+        }
+    } else {
+        TranscriptInitPolicy {
+            bound_transcript_generation: None,
+            excluded_transcript_generation: current_gen,
+            bound_live_session_id: None,
+        }
+    }
+}
+
+/// True when a live transcript snapshot with `generation` is permitted to be
+/// displayed in the modal feed or synthesized for `doc`.
+pub fn is_live_transcript_allowed_for_doc(
+    doc: &MeetingDoc,
+    generation: u64,
+    owner: &LiveTranscriptOwner,
+) -> bool {
+    if doc.excluded_transcript_generation == Some(generation) {
         return false;
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    }
+    if let Some(bound_sid) = doc.bound_live_session_id.as_deref() {
+        if let Some(active_sid) = owner.session_id.as_deref() {
+            if active_sid != bound_sid {
+                return false;
+            }
+        }
+    }
+    if let Some(bound_gen) = doc.bound_transcript_generation {
+        return bound_gen == generation;
+    }
+    // Doc has no bound transcript generation yet: only accept a live transcript
+    // owned by an active writer (matching `bound_live_session_id` if set).
+    if !owner.active {
         return false;
-    };
-    matches!(
-        parsed.get("state").and_then(|v| v.as_str()),
-        Some("starting" | "active" | "running")
-    )
+    }
+    if let Some(bound_sid) = doc.bound_live_session_id.as_deref() {
+        return owner.session_id.as_deref() == Some(bound_sid);
+    }
+    true
 }
 
 /// If a newly created meeting doc is initialized while no live transcript
@@ -1533,7 +1691,37 @@ pub fn run_strategist_pass_with_guard<G>(
 where
     G: Fn() -> bool,
 {
-    if cancel.is_cancelled() || !still_owner() {
+    if !still_owner() {
+        return Err(StrategistError::Cancelled);
+    }
+    run_strategist_pass_with_commit_guard(
+        store,
+        config,
+        backend,
+        transcript_lines,
+        options,
+        cancel,
+        move || still_owner().then_some(()),
+    )
+}
+
+/// Same as [`run_strategist_pass_with_guard`], but `acquire_commit_guard`
+/// returns a RAII permit held across both document load and canonical write
+/// inside `store`'s exclusive lock so concurrent cancellation or pass
+/// replacement cannot interleave between admission and commit.
+pub fn run_strategist_pass_with_commit_guard<F, Permit>(
+    store: &MeetingDocStore,
+    config: &Config,
+    backend: &dyn StrategistBackend,
+    transcript_lines: &[StrategistUtterance],
+    options: &StrategistRunOptions,
+    cancel: &CancelToken,
+    acquire_commit_guard: F,
+) -> Result<StrategistRunReport, StrategistError>
+where
+    F: FnOnce() -> Option<Permit>,
+{
+    if cancel.is_cancelled() {
         return Err(StrategistError::Cancelled);
     }
 
@@ -1544,15 +1732,32 @@ where
         }
         .into());
     }
-    if let Some((_, expected_gen)) = options.expected_transcript_generation {
-        if doc.excluded_transcript_generation == Some(expected_gen) {
-            return Err(StrategistError::NoTranscriptLines);
-        }
-        if doc
-            .bound_transcript_generation
-            .is_some_and(|bound| bound != expected_gen)
-        {
-            return Err(StrategistError::Cancelled);
+    if options.bind_transcript_generation {
+        if let Some((_, expected_gen)) = options.expected_transcript_generation {
+            if doc.excluded_transcript_generation == Some(expected_gen) {
+                return Err(StrategistError::NoTranscriptLines);
+            }
+            if doc
+                .bound_transcript_generation
+                .is_some_and(|bound| bound != expected_gen)
+            {
+                return Err(StrategistError::TranscriptRolledOver);
+            }
+            if doc.bound_transcript_generation.is_none() {
+                if options.live_source_active == Some(false) {
+                    return Err(StrategistError::NoTranscriptLines);
+                }
+                if let Some(bound_sid) = doc.bound_live_session_id.as_deref() {
+                    let live_sid = options
+                        .live_source_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if live_sid != Some(bound_sid) {
+                        return Err(StrategistError::TranscriptRolledOver);
+                    }
+                }
+            }
         }
     }
     // Pin the loaded document's exact session ID before inference so that if a
@@ -1678,12 +1883,20 @@ where
         .as_ref()
         .map(|(_, g)| *g);
     let mut cancelled_in_lock = false;
+    let mut rolled_over_in_lock = false;
     let applied = match store.apply_strategist_pass_guarded(
         Some(pinned_session_id.as_str()),
         expected_gen_val,
+        options.bind_transcript_generation,
+        options.live_source_session_id.as_deref(),
+        options.live_source_active,
         &verified.patch,
         || {
-            if cancel.is_cancelled() || !still_owner() {
+            let permit = acquire_commit_guard().ok_or_else(|| {
+                cancelled_in_lock = true;
+                MeetingDocError::InvalidInput("pass superseded".into())
+            })?;
+            if cancel.is_cancelled() {
                 cancelled_in_lock = true;
                 return Err(MeetingDocError::InvalidInput("pass cancelled".into()));
             }
@@ -1691,16 +1904,17 @@ where
                 options.expected_transcript_generation
             {
                 if transcript_file_generation(transcript_path) != Some(expected_gen) {
-                    cancelled_in_lock = true;
+                    rolled_over_in_lock = true;
                     return Err(MeetingDocError::InvalidInput(
                         "transcript rolled over".into(),
                     ));
                 }
             }
-            Ok(())
+            Ok(permit)
         },
     ) {
         Ok(applied) => applied,
+        Err(_) if rolled_over_in_lock => return Err(StrategistError::TranscriptRolledOver),
         Err(_) if cancelled_in_lock => return Err(StrategistError::Cancelled),
         Err(err) => return Err(err.into()),
     };
@@ -2462,17 +2676,34 @@ mod tests {
             "http://localhost:11434"
         );
         assert_eq!(
+            redact_url_for_display("http://[::1]:11434/api/tags"),
+            "http://[::1]:11434"
+        );
+        assert_eq!(
+            redact_url_for_display("http://localhost:private-token/path"),
+            "<invalid-url>"
+        );
+        assert_eq!(
+            redact_url_for_display("http://127.0.0.1:/path"),
+            "<invalid-url>"
+        );
+        assert_eq!(
             redact_url_for_display("not-a-url?token=abc"),
             "<invalid-url>"
         );
 
-        // Cloud-backed Ollama tags must be filtered out even from localhost /api/tags.
+        // Cloud-backed Ollama tags and entries missing positive local-weight
+        // metadata must be filtered out even from localhost /api/tags.
         let tags_json = serde_json::json!({
             "models": [
-                { "name": "qwen3:cloud", "size": 0, "remote_host": "https://ollama.com" },
-                { "name": "deepseek-v3.1:671b-cloud", "size": 100 },
-                { "name": "llama3:latest", "size": 0, "remote_model": "llama3" },
-                { "name": "qwen3.5:4b", "size": 2_500_000_000u64 }
+                { "name": "qwen3:cloud", "size": 0, "digest": "sha256:aaa", "remote_host": "https://ollama.com" },
+                { "name": "deepseek-v3.1:671b-cloud", "size": 100, "digest": "sha256:bbb" },
+                { "name": "llama3:latest", "size": 0, "digest": "sha256:ccc", "remote_model": "llama3" },
+                { "name": "missing-size:latest", "digest": "sha256:ddd" },
+                { "name": "bad-size-type:latest", "size": "2500000000", "digest": "sha256:eee" },
+                { "name": "missing-digest:latest", "size": 2_500_000_000u64 },
+                { "name": "non-null-remote:latest", "size": 2_500_000_000u64, "digest": "sha256:fff", "remote_host": true },
+                { "name": "qwen3.5:4b", "size": 2_500_000_000u64, "digest": "sha256:1234567890" }
             ]
         })
         .to_string();
@@ -2630,5 +2861,271 @@ mod tests {
         assert_eq!(snap3.max_line, 1);
         assert_eq!(snap3.active_speakers.len(), 1);
         assert_eq!(snap3.active_speakers[0].name, "Carol");
+    }
+
+    #[test]
+    fn ollama_synthesize_verifies_local_model_metadata_before_chat() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        fn spawn_mock_ollama(tags_body: String) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let chat_hits = Arc::new(AtomicUsize::new(0));
+            let chat_hits_bg = Arc::clone(&chat_hits);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(2) {
+                    let Ok(mut stream) = stream else { break };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /api/tags") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            tags_body.len(),
+                            tags_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req.starts_with("POST /api/chat") {
+                        chat_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let body = "{\"message\":{\"content\":\"{}\"},\"done\":true}\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            (format!("http://127.0.0.1:{}", addr.port()), chat_hits)
+        }
+
+        // Plain-named model aliased to a cloud remote_host must be refused BEFORE /api/chat.
+        let cloud_alias_tags = serde_json::json!({
+            "models": [
+                { "name": "qwen3:8b", "size": 0, "digest": "sha256:aaa", "remote_host": "https://ollama.com" }
+            ]
+        })
+        .to_string();
+        let (base_url, chat_hits) = spawn_mock_ollama(cloud_alias_tags);
+        let backend = OllamaStrategistBackend::new(base_url, "qwen3:8b", Duration::from_secs(2));
+        let err = backend
+            .synthesize("sys", "private meeting prompt", &CancelToken::new())
+            .unwrap_err();
+        assert!(matches!(err, StrategistError::NoBackendAvailable(_)));
+        assert_eq!(chat_hits.load(Ordering::SeqCst), 0);
+
+        // Positive local-weight metadata (size > 0, digest present, no remote_host) succeeds.
+        let local_tags = serde_json::json!({
+            "models": [
+                { "name": "qwen3:8b", "size": 5_000_000_000u64, "digest": "sha256:deadbeef" }
+            ]
+        })
+        .to_string();
+        let (base_url2, chat_hits2) = spawn_mock_ollama(local_tags);
+        let backend2 = OllamaStrategistBackend::new(base_url2, "qwen3:8b", Duration::from_secs(2));
+        let ok = backend2
+            .synthesize("sys", "private meeting prompt", &CancelToken::new())
+            .unwrap();
+        assert_eq!(ok, "{}");
+        assert_eq!(chat_hits2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn live_transcript_scoping_blocks_excluded_idle_and_other_sessions_and_distinguishes_rollover()
+    {
+        let dir = TempDir::new().unwrap();
+        let store = make_store(&dir);
+        let config = Config::default();
+
+        // 1. Doc initialized while idle excludes leftover gen 111 and refuses unowned idle files.
+        let idle_doc = store
+            .init_with_transcript_policy(
+                "meeting-b",
+                Some("Meeting B".into()),
+                &[],
+                TranscriptInitPolicy {
+                    bound_transcript_generation: None,
+                    excluded_transcript_generation: Some(111),
+                    bound_live_session_id: None,
+                },
+            )
+            .unwrap();
+        let idle_owner = LiveTranscriptOwner {
+            active: false,
+            session_id: None,
+        };
+        assert!(!is_live_transcript_allowed_for_doc(
+            &idle_doc,
+            111,
+            &idle_owner
+        ));
+        assert!(!is_live_transcript_allowed_for_doc(
+            &idle_doc,
+            222,
+            &idle_owner
+        ));
+        let active_owner_b = LiveTranscriptOwner {
+            active: true,
+            session_id: Some("rec-b".into()),
+        };
+        assert!(!is_live_transcript_allowed_for_doc(
+            &idle_doc,
+            111,
+            &active_owner_b
+        ));
+        assert!(is_live_transcript_allowed_for_doc(
+            &idle_doc,
+            222,
+            &active_owner_b
+        ));
+
+        // 2. Doc created during session A before line 1 cannot bind session B.
+        let doc_a = store
+            .init_with_transcript_policy(
+                "rec-a",
+                Some("Meeting A".into()),
+                &[],
+                TranscriptInitPolicy {
+                    bound_transcript_generation: None,
+                    excluded_transcript_generation: None,
+                    bound_live_session_id: Some("rec-a".into()),
+                },
+            )
+            .unwrap();
+        assert!(!is_live_transcript_allowed_for_doc(
+            &doc_a,
+            222,
+            &active_owner_b
+        ));
+
+        // 3. One-shot `--transcript-file` import (`bind_transcript_generation: false`)
+        //    must NOT overwrite `bound_transcript_generation`.
+        let import_path = dir.path().join("import.jsonl");
+        std::fs::write(
+            &import_path,
+            "{\"line\":1,\"offset_ms\":1000,\"text\":\"Imported line\",\"speaker\":\"Alice\"}\n",
+        )
+        .unwrap();
+        let import_gen = transcript_file_generation(&import_path).unwrap();
+        let live_doc = store
+            .init_with_transcript_policy(
+                "live-sess",
+                Some("Live".into()),
+                &[],
+                TranscriptInitPolicy {
+                    bound_transcript_generation: Some(9999),
+                    excluded_transcript_generation: None,
+                    bound_live_session_id: Some("live-sess".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(live_doc.bound_transcript_generation, Some(9999));
+
+        struct StaticBackend;
+        impl StrategistBackend for StaticBackend {
+            fn info(&self) -> StrategistBackendInfo {
+                StrategistBackendInfo {
+                    provider: "mock".into(),
+                    model: "mock-1".into(),
+                    available: true,
+                    detail: "Mock".into(),
+                }
+            }
+            fn synthesize(
+                &self,
+                _sys: &str,
+                _user: &str,
+                _cancel: &CancelToken,
+            ) -> Result<String, StrategistError> {
+                Ok(serde_json::json!({
+                    "outline": { "bullets": ["Imported summary"], "cite_lines": [1] },
+                    "agenda_updates": [],
+                    "decisions": [],
+                    "questions": [],
+                    "advice": [],
+                    "callback_topics": []
+                })
+                .to_string())
+            }
+        }
+
+        let lines = vec![make_line(1, 1_000, Some("Alice"), "Imported line")];
+        let rep = run_strategist_pass(
+            &store,
+            &config,
+            &StaticBackend,
+            &lines,
+            &StrategistRunOptions {
+                session_id: Some("live-sess".into()),
+                include_memory_callbacks: false,
+                expected_transcript_generation: Some((import_path.clone(), import_gen)),
+                bind_transcript_generation: false,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(rep.doc.bound_transcript_generation, Some(9999));
+
+        // 4. Transcript rollover mid-pass returns `TranscriptRolledOver`, distinct from `Cancelled`.
+        struct MutateTranscriptBackend {
+            path: PathBuf,
+        }
+        impl StrategistBackend for MutateTranscriptBackend {
+            fn info(&self) -> StrategistBackendInfo {
+                StrategistBackendInfo {
+                    provider: "mock".into(),
+                    model: "mock-1".into(),
+                    available: true,
+                    detail: "Mock".into(),
+                }
+            }
+            fn synthesize(
+                &self,
+                _sys: &str,
+                _user: &str,
+                _cancel: &CancelToken,
+            ) -> Result<String, StrategistError> {
+                std::fs::write(
+                    &self.path,
+                    "{\"line\":1,\"offset_ms\":100,\"text\":\"Brand new meeting\"}\n",
+                )
+                .unwrap();
+                Ok(serde_json::json!({
+                    "outline": { "bullets": ["Old summary"], "cite_lines": [1] },
+                    "agenda_updates": [],
+                    "decisions": [],
+                    "questions": [],
+                    "advice": [],
+                    "callback_topics": []
+                })
+                .to_string())
+            }
+        }
+        let rollover_err = run_strategist_pass(
+            &store,
+            &config,
+            &MutateTranscriptBackend {
+                path: import_path.clone(),
+            },
+            &lines,
+            &StrategistRunOptions {
+                session_id: Some("live-sess".into()),
+                include_memory_callbacks: false,
+                expected_transcript_generation: Some((import_path, import_gen)),
+                bind_transcript_generation: false,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            rollover_err,
+            StrategistError::TranscriptRolledOver
+        ));
     }
 }

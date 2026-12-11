@@ -895,25 +895,161 @@ pub fn remove() -> Result<(), PidError> {
 }
 
 /// Check if a process with the given PID is alive.
+///
+/// Fails safe (returns `true`) when the OS denies signal/handle access
+/// (`EPERM` on Unix, `ERROR_ACCESS_DENIED` on Windows), because access denial
+/// indicates a live process owned by another user or privilege level.
 pub fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) checks if the process exists without sending a signal
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // kill(pid, 0) checks if the process exists without sending a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        if pid == 0 {
+            return false;
+        }
         unsafe {
             let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() {
-                false
+                GetLastError() == ERROR_ACCESS_DENIED
             } else {
                 CloseHandle(handle);
                 true
             }
         }
+    }
+}
+
+/// Parse a canonical positive base-10 PID string (no leading `+`, whitespace,
+/// or leading zeros — matches what `std::process::id()` emits).
+fn parse_canonical_pid(raw: &str) -> Option<u32> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || !(b'1'..=b'9').contains(&bytes[0]) {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+/// Best-effort, handle-anchored cleanup of abandoned legacy temp directories
+/// shaped `<prefix><pid>-<digits>` containing at most one regular `expected_file`
+/// owned by the current user and belonging to a confirmed-dead PID.
+///
+/// Uses `cap_std::fs::Dir` handle-relative operations throughout so inspection
+/// and deletion are bound to the opened directory descriptor rather than
+/// re-resolving pathnames across the shared temp directory.
+pub fn sweep_legacy_temp_single_file_dirs(prefix: &str, expected_file: &str) {
+    sweep_legacy_temp_single_file_dirs_in(&std::env::temp_dir(), prefix, expected_file);
+}
+
+pub(crate) fn sweep_legacy_temp_single_file_dirs_in(
+    root: &Path,
+    prefix: &str,
+    expected_file: &str,
+) {
+    let Ok(parent_dir) = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+    else {
+        return;
+    };
+    let Ok(entries) = parent_dir.entries() else {
+        return;
+    };
+    #[cfg(unix)]
+    let my_uid = unsafe { libc::geteuid() };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some((pid_str, nonce_str)) = rest.split_once('-') else {
+            continue;
+        };
+        let Some(pid) = parse_canonical_pid(pid_str) else {
+            continue;
+        };
+        if nonce_str.is_empty() || !nonce_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if is_process_alive(pid) {
+            continue;
+        }
+        let Ok(top_meta) = parent_dir.symlink_metadata(name_str) else {
+            continue;
+        };
+        if !top_meta.is_dir() || top_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(child_dir) = parent_dir.open_dir(name_str) else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as CapMetadataExt;
+            let Ok(child_dir_meta) = child_dir.dir_metadata() else {
+                continue;
+            };
+            if CapMetadataExt::uid(&child_dir_meta) != my_uid {
+                continue;
+            }
+        }
+        let Ok(children) = child_dir.entries() else {
+            continue;
+        };
+        let mut safe_to_remove = true;
+        let mut saw_expected_file = false;
+        for child in children {
+            let Ok(child) = child else {
+                safe_to_remove = false;
+                break;
+            };
+            if child.file_name() != expected_file {
+                safe_to_remove = false;
+                break;
+            }
+            let Ok(child_meta) = child_dir.symlink_metadata(expected_file) else {
+                safe_to_remove = false;
+                break;
+            };
+            if !child_meta.is_file() || child_meta.file_type().is_symlink() {
+                safe_to_remove = false;
+                break;
+            }
+            #[cfg(unix)]
+            {
+                use cap_std::fs::MetadataExt as CapMetadataExt;
+                if CapMetadataExt::uid(&child_meta) != my_uid {
+                    safe_to_remove = false;
+                    break;
+                }
+            }
+            saw_expected_file = true;
+        }
+        if !safe_to_remove {
+            continue;
+        }
+        if saw_expected_file && child_dir.remove_file(expected_file).is_err() {
+            continue;
+        }
+        drop(child_dir);
+        let _ = parent_dir.remove_dir(name_str);
     }
 }
 
@@ -1193,6 +1329,53 @@ mod tests {
         let _guard = crate::test_support::home_env_lock();
         // PID 99999999 almost certainly doesn't exist
         assert!(!is_process_alive(99_999_999));
+        assert!(!is_process_alive(0));
+    }
+
+    #[test]
+    fn canonical_pid_parser_and_handle_anchored_temp_sweep_enforce_safety() {
+        assert_eq!(parse_canonical_pid("12345"), Some(12345));
+        assert_eq!(parse_canonical_pid(""), None);
+        assert_eq!(parse_canonical_pid("0"), None);
+        assert_eq!(parse_canonical_pid("0123"), None);
+        assert_eq!(parse_canonical_pid("+123"), None);
+        assert_eq!(parse_canonical_pid("-1"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dead_ok = dir.path().join("minutes-voice-studio-99999999-1234");
+        fs::create_dir(&dead_ok).unwrap();
+        fs::write(dead_ok.join("voice-sample.wav"), b"wav").unwrap();
+
+        let live_dir = dir
+            .path()
+            .join(format!("minutes-voice-studio-{}-1234", std::process::id()));
+        fs::create_dir(&live_dir).unwrap();
+        fs::write(live_dir.join("voice-sample.wav"), b"wav").unwrap();
+
+        let non_canonical = dir.path().join("minutes-voice-studio-099999999-1234");
+        fs::create_dir(&non_canonical).unwrap();
+
+        let extra_file = dir.path().join("minutes-voice-studio-99999998-5678");
+        fs::create_dir(&extra_file).unwrap();
+        fs::write(extra_file.join("voice-sample.wav"), b"wav").unwrap();
+        fs::write(extra_file.join("keep.txt"), b"user").unwrap();
+
+        sweep_legacy_temp_single_file_dirs_in(
+            dir.path(),
+            "minutes-voice-studio-",
+            "voice-sample.wav",
+        );
+
+        assert!(!dead_ok.exists(), "confirmed dead legacy dir must be swept");
+        assert!(live_dir.exists(), "live PID dir must never be swept");
+        assert!(
+            non_canonical.exists(),
+            "non-canonical PID spelling must be ignored"
+        );
+        assert!(
+            extra_file.exists(),
+            "dir with unexpected extra files must be preserved"
+        );
     }
 
     #[test]

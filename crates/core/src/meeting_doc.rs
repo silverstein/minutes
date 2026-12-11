@@ -1308,7 +1308,10 @@ pub fn build_memory_prep_cards(
                         meeting_involves_person(&p.path, person)
                             && p.path != conflict.latest.path
                             && p.date != conflict.latest.date
-                            && !is_near_duplicate_text(&conflict.latest.what, &p.what)
+                            && !crate::search::decisions_effectively_same(
+                                &conflict.latest.what,
+                                &p.what,
+                            )
                     })
                     .collect();
                 if prevs.is_empty() {
@@ -1322,7 +1325,10 @@ pub fn build_memory_prep_cards(
                     .filter(|p| {
                         p.path != conflict.latest.path
                             && p.date != conflict.latest.date
-                            && !is_near_duplicate_text(&conflict.latest.what, &p.what)
+                            && !crate::search::decisions_effectively_same(
+                                &conflict.latest.what,
+                                &p.what,
+                            )
                     })
                     .collect();
                 if prevs.is_empty() {

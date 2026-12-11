@@ -2570,17 +2570,17 @@ fn consistency_report_at_once(
         let Some((latest_entry, latest_supersedes)) = entries.pop() else {
             continue;
         };
-        let latest_norm = normalize_decision_value(&latest_entry.what);
         let previous_entries: Vec<ReportEntry> = entries
             .into_iter()
             .map(|(entry, _)| entry)
             .filter(|prev| {
                 // Suppress false conflicts from the same meeting, identical
-                // timestamps, or near-identical rewordings of the same decision.
+                // timestamps, or trivial punctuation/filler rewordings of the
+                // same decision (while preserving single-word factual changes
+                // like "annual" vs "monthly" or different numbers).
                 prev.path != latest_entry.path
                     && prev.date != latest_entry.date
-                    && normalize_decision_value(&prev.what) != latest_norm
-                    && !crate::meeting_doc::is_near_duplicate_text(&latest_entry.what, &prev.what)
+                    && !decisions_effectively_same(&latest_entry.what, &prev.what)
             })
             .collect();
 
@@ -3108,6 +3108,39 @@ fn normalize_decision_value(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Returns true when two decision statements are identical after stripping
+/// punctuation, casing, and trivial framing words ("we decided to...", "the"),
+/// while preserving every factual word, number, and qualifier so single-word
+/// contradictions ("annual" vs "monthly", "$29" vs "$49") still conflict.
+pub(crate) fn decisions_effectively_same(a: &str, b: &str) -> bool {
+    let norm_a = normalize_decision_value(a);
+    let norm_b = normalize_decision_value(b);
+    if norm_a == norm_b {
+        return true;
+    }
+    fn core_tokens(s: &str) -> Vec<&str> {
+        const FILLER: &[&str] = &[
+            "a",
+            "an",
+            "the",
+            "to",
+            "of",
+            "that",
+            "we",
+            "decided",
+            "agreed",
+            "decision",
+            "confirmed",
+        ];
+        s.split_whitespace()
+            .filter(|tok| !FILLER.contains(tok))
+            .collect()
+    }
+    let ta = core_tokens(&norm_a);
+    let tb = core_tokens(&norm_b);
+    !ta.is_empty() && ta == tb
 }
 
 #[cfg(test)]
@@ -5885,7 +5918,13 @@ mod tests {
     fn consistency_report_suppresses_same_meeting_and_near_duplicate_decision_conflicts() {
         let _guard = crate::test_support::home_env_lock();
         let dir = TempDir::new().unwrap();
-        // Same meeting with two decisions sharing a topic — must NOT self-conflict.
+        let config = Config {
+            output_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let overlay_db = TempDir::new().unwrap().path().join("overlays.db");
+
+        // 1. Same meeting with two different bullets sharing a topic — must NOT self-conflict.
         let m1 = dir.path().join("2026-12-01-launch.md");
         std::fs::write(
             &m1,
@@ -5899,15 +5938,38 @@ attendees:
 decisions:
   - text: "Pricing: keep free tier at 300 minutes per month"
     topic: pricing
-  - text: "Pricing: keep free tier at 300 mins per month"
+  - text: "Pricing: start Pro tier at $19 per month"
     topic: pricing
 ---
 # Launch Sync
 "#,
         )
         .unwrap();
+        let same_meeting_report = consistency_report_at(&config, None, 14, &overlay_db).unwrap();
+        assert!(
+            same_meeting_report.decision_conflicts.is_empty(),
+            "same-meeting decisions should not self-conflict: {:?}",
+            same_meeting_report.decision_conflicts
+        );
 
-        // Next day with a near-duplicate rewording — must NOT conflict.
+        // 2. Replace m1 with one decision, add next-day framing/punctuation rewording — must NOT conflict.
+        std::fs::write(
+            &m1,
+            r#"---
+title: Launch Sync
+type: meeting
+date: 2026-12-01T10:00:00Z
+duration: 20m
+attendees:
+  - Mat
+decisions:
+  - text: "Pricing: keep free tier at 300 minutes per month"
+    topic: pricing
+---
+# Launch Sync
+"#,
+        )
+        .unwrap();
         let m2 = dir.path().join("2026-12-02-launch-followup.md");
         std::fs::write(
             &m2,
@@ -5919,7 +5981,7 @@ duration: 15m
 attendees:
   - Mat
 decisions:
-  - text: "Pricing: keep free tier at 300 minutes per month."
+  - text: "Pricing: we decided to keep the free tier at 300 minutes per month."
     topic: pricing
 ---
 # Launch Followup
@@ -5927,19 +5989,14 @@ decisions:
         )
         .unwrap();
 
-        let config = Config {
-            output_dir: dir.path().to_path_buf(),
-            ..Config::default()
-        };
-        let overlay_db = TempDir::new().unwrap().path().join("overlays.db");
         let report = consistency_report_at(&config, None, 14, &overlay_db).unwrap();
         assert!(
             report.decision_conflicts.is_empty(),
-            "same-meeting / near-duplicate decisions should not conflict: {:?}",
+            "framing/punctuation rewording should not conflict: {:?}",
             report.decision_conflicts
         );
 
-        // A genuinely contradictory decision on a later date DOES conflict.
+        // 3. A genuinely contradictory decision on a later date DOES conflict.
         let m3 = dir.path().join("2026-12-05-pricing-change.md");
         std::fs::write(
             &m3,

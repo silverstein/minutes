@@ -296,14 +296,14 @@ MUTATIONS: list[tuple[str, object]] = [
     ("deletes the plugin copy", lambda s: s.replace(
         '          cp "$plugin_dir/libminutes_sherpa.so" "$out/"\n', "")),
     ("comments out the load verification", lambda s: s.replace(
-        f'              "$GITHUB_WORKSPACE/{LOADER}" \\',
-        f'              # "$GITHUB_WORKSPACE/{LOADER}" \\')),
+        f'              /workspace/{LOADER} \\',
+        f'              # /workspace/{LOADER} \\')),
     ("repoints plugin_dir at the CLI target dir", lambda s: s.replace(
         'plugin_dir="crates/sherpa-plugin/target/release"',
         'plugin_dir="target/${{ matrix.target }}/release"')),
     ("verifies the build-tree plugin instead of the packaged one", lambda s: s.replace(
-        '"$GITHUB_WORKSPACE/$out/libminutes_sherpa.so" )',
-        '"$GITHUB_WORKSPACE/$plugin_dir/libminutes_sherpa.so" )')),
+        '"/workspace/$out/libminutes_sherpa.so"',
+        '"/workspace/$plugin_dir/libminutes_sherpa.so"')),
     ("guts the presence loop", lambda s: s.replace(
         '            test -f "$out/$lib" \\\n'
         '              || { echo "::error::$lib missing from the sherpa archive"; exit 1; }\n',

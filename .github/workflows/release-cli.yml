@@ -96,7 +96,7 @@ jobs:
           # target/ cache with toolchain paths the new image no longer ships
           # (e.g. macOS 15 -> macOS 26 Xcode change). See ci.yml.
           # A changed native CPU contract or Linux build image must rebuild native artifacts.
-          key: ${{ runner.os }}-${{ steps.runner-image.outputs.scope }}-cargo-release-${{ hashFiles('**/Cargo.lock', '.github/scripts/export-x64-cpu-baseline.sh', '.github/docker/linux-release-debian12/Dockerfile', '.github/scripts/run-in-linux-release-debian12.sh') }}
+          key: ${{ runner.os }}-${{ steps.runner-image.outputs.scope }}-cargo-release-${{ hashFiles('**/Cargo.lock', '.github/scripts/export-x64-cpu-baseline.sh', '.github/docker/linux-release-debian12/Dockerfile', '.github/scripts/run-in-linux-release-debian12.sh', 'rust-toolchain.toml') }}
 
       - name: Clean stale Windows native build cache
         if: runner.os == 'Windows'
@@ -287,10 +287,12 @@ jobs:
           # check cannot catch: the failure mode is loader search paths. The
           # binary running proves nothing about the plugin, because the plugin
           # is dlopened lazily and only when sherpa is actually selected.
-          ( cd /tmp && env -u LD_LIBRARY_PATH "$GITHUB_WORKSPACE/$out/minutes" --version )
-          ( cd /tmp && env -u LD_LIBRARY_PATH python3 \
-              "$GITHUB_WORKSPACE/scripts/verify_sherpa_plugin_loads.py" \
-              "$GITHUB_WORKSPACE/$out/libminutes_sherpa.so" )
+          .github/scripts/run-in-linux-release-debian12.sh \
+            env -C /tmp -u LD_LIBRARY_PATH "/workspace/$out/minutes" --version
+          .github/scripts/run-in-linux-release-debian12.sh \
+            env -C /tmp -u LD_LIBRARY_PATH python3 \
+              /workspace/scripts/verify_sherpa_plugin_loads.py \
+              "/workspace/$out/libminutes_sherpa.so"
           python3 scripts/check_linux_glibc.py "$out/minutes" "$out/"*.so
           tar czf "$out.tar.gz" "$out"
 

@@ -65,6 +65,7 @@ for (const [workflow, exportCommand, buildNeedles] of [
     standaloneExporter,
     [
       "name: Build release binary",
+      "name: Build Linux release binary in Debian 12",
       "name: Build sherpa-enabled Linux archive",
     ],
   ],
@@ -96,7 +97,7 @@ test("the standalone release applies the baseline to shipped Linux and Windows x
 test("the exporter is included in the standalone release cache key", () => {
   assert.match(
     readWorkflow(cliWorkflow),
-    /key: [^\n]*hashFiles\('\*\*\/Cargo\.lock', '\.github\/scripts\/export-x64-cpu-baseline\.sh'\)/
+    /key: [^\n]*hashFiles\('\*\*\/Cargo\.lock', '\.github\/scripts\/export-x64-cpu-baseline\.sh'(?:, '[^']+')*\)/
   );
 });
 

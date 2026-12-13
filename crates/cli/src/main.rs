@@ -347,81 +347,7 @@ enum Commands {
         chunk_secs: u64,
     },
     /// Start recording audio (foreground process, Ctrl-C or `minutes stop` to finish)
-    Record {
-        /// Optional title for this recording
-        #[arg(short, long)]
-        title: Option<String>,
-
-        /// Pre-meeting context (what this meeting is about)
-        #[arg(short, long)]
-        context: Option<String>,
-
-        /// Live capture mode: meeting or quick-thought
-        #[arg(long, default_value = "meeting", value_parser = ["meeting", "quick-thought"])]
-        mode: String,
-
-        /// Recording intent: auto, memo, room, or call.
-        #[arg(long, default_value = "auto", value_parser = ["auto", "memo", "room", "call"])]
-        intent: String,
-
-        /// Allow Minutes to continue with a mic-only capture even if a call
-        /// is detected and no system-audio route is configured.
-        #[arg(long)]
-        allow_degraded: bool,
-
-        /// Skip the system-audio readiness probe for this run. Requires a
-        /// reason, which is written into recording_health.
-        #[arg(long, value_name = "REASON")]
-        skip_audio_probe: Option<String>,
-
-        /// Consent basis to stamp into meeting frontmatter.
-        /// Values: verbal_all_parties, notice_in_invite, recorded_disclosed, na, unattested.
-        #[arg(long, value_name = "BASIS")]
-        consent: Option<String>,
-
-        /// Exact disclosure text to stamp into meeting frontmatter.
-        #[arg(long, value_name = "TEXT")]
-        consent_notice: Option<String>,
-
-        /// Transcription language (e.g. "en", "ur", "es"). Overrides config.toml setting.
-        #[arg(short, long)]
-        language: Option<String>,
-
-        /// Audio input device name. Use `minutes devices` to list available devices.
-        /// Overrides the [recording] device setting in config.toml.
-        #[arg(short = 'D', long)]
-        device: Option<String>,
-
-        /// Capture source (repeatable). Specify two for multi-source capture.
-        /// Example: --source "Yeti Nano" --source "BlackHole 2ch"
-        #[arg(long)]
-        source: Vec<String>,
-
-        /// Shorthand for --intent call with auto-detected system audio device.
-        #[arg(long)]
-        call: bool,
-
-        /// Skip live recording — use an existing WAV file as mock recording
-        /// output and process it with full diagnostic logging.
-        #[arg(long, value_name = "WAV_FILE")]
-        diagnose: Option<PathBuf>,
-
-        /// Preserve an interrupted recording — audio, notes, and context —
-        /// under a new filename without starting capture.
-        #[arg(long, conflicts_with = "diagnose")]
-        recover: bool,
-
-        /// Start with the microphone muted. System audio still captures.
-        /// Useful for passive attendance (webinars, all-hands). Toggle
-        /// mid-recording with `minutes mic-toggle`.
-        #[arg(long)]
-        mute_mic: bool,
-
-        /// Template slug to apply to summarization (e.g. "standup", "1-on-1").
-        /// Use `minutes template list` to see available templates.
-        #[arg(long)]
-        template: Option<String>,
-    },
+    Record(Box<RecordArgs>),
 
     /// Toggle microphone mute for an active dual-source recording. System
     /// audio continues capturing; only the mic stream is silenced.
@@ -686,54 +612,7 @@ enum Commands {
     },
 
     /// Search meeting transcripts and voice memos
-    Search {
-        /// Text to search for
-        query: String,
-
-        /// Filter by type: meeting or memo
-        #[arg(short = 't', long)]
-        content_type: Option<String>,
-
-        /// Filter by date (ISO format, e.g., 2026-03-17)
-        #[arg(short, long)]
-        since: Option<String>,
-
-        /// Maximum number of results
-        #[arg(short, long, default_value = "10")]
-        limit: usize,
-
-        /// Return structured intent records instead of prose snippets
-        #[arg(long)]
-        intents_only: bool,
-
-        /// Filter structured intents by kind
-        #[arg(long, value_parser = ["action-item", "decision", "open-question", "commitment"])]
-        intent_kind: Option<String>,
-
-        /// Filter structured intents by owner / person
-        #[arg(long)]
-        owner: Option<String>,
-
-        /// Output format: text (human-readable) or json (one JSON object per line)
-        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
-        format: String,
-
-        /// Force a full re-walk + reindex before searching. Catches edge cases
-        /// where mtime alone misses a content change (e.g., editor wrote with
-        /// the same mtime). Slower; default Auto is usually enough.
-        #[arg(long, conflicts_with = "no_sync")]
-        sync: bool,
-
-        /// Avoid a forced rebuild. Minutes still scans stable live sources
-        /// into a private, non-persistent search projection for this command.
-        #[arg(long, conflicts_with = "sync")]
-        no_sync: bool,
-
-        /// Include meetings designated `sensitivity: restricted` (excluded
-        /// by default). The override is recorded on the event bus.
-        #[arg(long)]
-        include_restricted: bool,
-    },
+    Search(Box<SearchArgs>),
 
     /// Show open action items across normal meetings (or an explicit audited restricted override)
     Actions {
@@ -936,55 +815,7 @@ enum Commands {
     },
 
     /// Process an audio file through the pipeline
-    Process {
-        /// Path to audio file (.wav, .m4a, .mp3)
-        path: PathBuf,
-
-        /// Content type: meeting or memo
-        #[arg(short = 't', long, default_value = "memo")]
-        content_type: String,
-
-        /// Optional context note (e.g., "idea about onboarding while driving")
-        #[arg(short = 'n', long)]
-        note: Option<String>,
-
-        /// Optional title
-        #[arg(long)]
-        title: Option<String>,
-
-        /// Transcription language (e.g. "en", "ur", "es"). Overrides config.toml setting.
-        #[arg(short, long)]
-        language: Option<String>,
-
-        /// Template slug to apply to summarization (e.g. "standup", "1-on-1").
-        /// Use `minutes template list` to see available templates.
-        #[arg(long)]
-        template: Option<String>,
-
-        /// Inherited descriptor carrying the exact MCP-authorized source revision.
-        #[arg(
-            long,
-            hide = true,
-            requires_all = ["authorized_input_bytes", "authorized_input_format"]
-        )]
-        authorized_input_fd: Option<i32>,
-
-        /// Exact staged-byte length supplied by the trusted MCP bridge.
-        #[arg(
-            long,
-            hide = true,
-            requires_all = ["authorized_input_fd", "authorized_input_format"]
-        )]
-        authorized_input_bytes: Option<u64>,
-
-        /// Original extension used only for descriptor-backed decoder selection.
-        #[arg(
-            long,
-            hide = true,
-            requires_all = ["authorized_input_fd", "authorized_input_bytes"]
-        )]
-        authorized_input_format: Option<String>,
-    },
+    Process(Box<ProcessArgs>),
 
     /// Transcribe an audio file to text without writing meeting files or summarizing.
     /// Useful for integrations: audio in, transcript (or JSON) out.
@@ -1218,51 +1049,7 @@ enum Commands {
     },
 
     /// Append an allowlisted agent.annotation event without mutating meeting markdown
-    AgentAnnotate {
-        /// Stable agent identifier from ~/.minutes/agents.allow
-        #[arg(long)]
-        agent_id: String,
-
-        /// Tool or model names used to produce the annotation
-        #[arg(long = "tool")]
-        tools: Vec<String>,
-
-        /// Annotation subtype, e.g. coaching, correction, risk, summary
-        #[arg(long, default_value = "commentary")]
-        subkind: String,
-
-        /// Target meeting identifier, if known
-        #[arg(long)]
-        meeting_id: Option<String>,
-
-        /// Target meeting markdown path, if known
-        #[arg(long)]
-        meeting_path: Option<String>,
-
-        /// Start offset of the target span in milliseconds
-        #[arg(long)]
-        span_start_ms: Option<u64>,
-
-        /// End offset of the target span in milliseconds
-        #[arg(long)]
-        span_end_ms: Option<u64>,
-
-        /// Annotation body
-        #[arg(long)]
-        body: String,
-
-        /// Citation or source reference; may be repeated
-        #[arg(long = "citation")]
-        citations: Vec<String>,
-
-        /// Confidence label
-        #[arg(long, default_value = "medium")]
-        confidence: String,
-
-        /// JSON object describing provenance
-        #[arg(long)]
-        provenance: Option<String>,
-    },
+    AgentAnnotate(Box<AgentAnnotateArgs>),
 
     /// Query structured meeting insights (decisions, commitments, questions)
     Insights {
@@ -1436,6 +1223,231 @@ enum Commands {
         #[arg(long)]
         save_voice: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct RecordArgs {
+    /// Optional title for this recording
+    #[arg(short, long)]
+    title: Option<String>,
+
+    /// Pre-meeting context (what this meeting is about)
+    #[arg(short, long)]
+    context: Option<String>,
+
+    /// Live capture mode: meeting or quick-thought
+    #[arg(long, default_value = "meeting", value_parser = ["meeting", "quick-thought"])]
+    mode: String,
+
+    /// Recording intent: auto, memo, room, or call.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "memo", "room", "call"])]
+    intent: String,
+
+    /// Allow Minutes to continue with a mic-only capture even if a call
+    /// is detected and no system-audio route is configured.
+    #[arg(long)]
+    allow_degraded: bool,
+
+    /// Skip the system-audio readiness probe for this run. Requires a
+    /// reason, which is written into recording_health.
+    #[arg(long, value_name = "REASON")]
+    skip_audio_probe: Option<String>,
+
+    /// Consent basis to stamp into meeting frontmatter.
+    /// Values: verbal_all_parties, notice_in_invite, recorded_disclosed, na, unattested.
+    #[arg(long, value_name = "BASIS")]
+    consent: Option<String>,
+
+    /// Exact disclosure text to stamp into meeting frontmatter.
+    #[arg(long, value_name = "TEXT")]
+    consent_notice: Option<String>,
+
+    /// Transcription language (e.g. "en", "ur", "es"). Overrides config.toml setting.
+    #[arg(short, long)]
+    language: Option<String>,
+
+    /// Audio input device name. Use `minutes devices` to list available devices.
+    /// Overrides the [recording] device setting in config.toml.
+    #[arg(short = 'D', long)]
+    device: Option<String>,
+
+    /// Capture source (repeatable). Specify two for multi-source capture.
+    /// Example: --source "Yeti Nano" --source "BlackHole 2ch"
+    #[arg(long)]
+    source: Vec<String>,
+
+    /// Shorthand for --intent call with auto-detected system audio device.
+    #[arg(long)]
+    call: bool,
+
+    /// Skip live recording — use an existing WAV file as mock recording
+    /// output and process it with full diagnostic logging.
+    #[arg(long, value_name = "WAV_FILE")]
+    diagnose: Option<PathBuf>,
+
+    /// Preserve an interrupted recording — audio, notes, and context —
+    /// under a new filename without starting capture.
+    #[arg(long, conflicts_with = "diagnose")]
+    recover: bool,
+
+    /// Start with the microphone muted. System audio still captures.
+    /// Useful for passive attendance (webinars, all-hands). Toggle
+    /// mid-recording with `minutes mic-toggle`.
+    #[arg(long)]
+    mute_mic: bool,
+
+    /// Template slug to apply to summarization (e.g. "standup", "1-on-1").
+    /// Use `minutes template list` to see available templates.
+    #[arg(long)]
+    template: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct SearchArgs {
+    /// Text to search for
+    query: String,
+
+    /// Filter by type: meeting or memo
+    #[arg(short = 't', long)]
+    content_type: Option<String>,
+
+    /// Filter by date (ISO format, e.g., 2026-03-17)
+    #[arg(short, long)]
+    since: Option<String>,
+
+    /// Maximum number of results
+    #[arg(short, long, default_value = "10")]
+    limit: usize,
+
+    /// Return structured intent records instead of prose snippets
+    #[arg(long)]
+    intents_only: bool,
+
+    /// Filter structured intents by kind
+    #[arg(long, value_parser = ["action-item", "decision", "open-question", "commitment"])]
+    intent_kind: Option<String>,
+
+    /// Filter structured intents by owner / person
+    #[arg(long)]
+    owner: Option<String>,
+
+    /// Output format: text (human-readable) or json (one JSON object per line)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    format: String,
+
+    /// Force a full re-walk + reindex before searching. Catches edge cases
+    /// where mtime alone misses a content change (e.g., editor wrote with
+    /// the same mtime). Slower; default Auto is usually enough.
+    #[arg(long, conflicts_with = "no_sync")]
+    sync: bool,
+
+    /// Avoid a forced rebuild. Minutes still scans stable live sources
+    /// into a private, non-persistent search projection for this command.
+    #[arg(long, conflicts_with = "sync")]
+    no_sync: bool,
+
+    /// Include meetings designated `sensitivity: restricted` (excluded
+    /// by default). The override is recorded on the event bus.
+    #[arg(long)]
+    include_restricted: bool,
+}
+
+#[derive(clap::Args)]
+struct ProcessArgs {
+    /// Path to audio file (.wav, .m4a, .mp3)
+    path: PathBuf,
+
+    /// Content type: meeting or memo
+    #[arg(short = 't', long, default_value = "memo")]
+    content_type: String,
+
+    /// Optional context note (e.g., "idea about onboarding while driving")
+    #[arg(short = 'n', long)]
+    note: Option<String>,
+
+    /// Optional title
+    #[arg(long)]
+    title: Option<String>,
+
+    /// Transcription language (e.g. "en", "ur", "es"). Overrides config.toml setting.
+    #[arg(short, long)]
+    language: Option<String>,
+
+    /// Template slug to apply to summarization (e.g. "standup", "1-on-1").
+    /// Use `minutes template list` to see available templates.
+    #[arg(long)]
+    template: Option<String>,
+
+    /// Inherited descriptor carrying the exact MCP-authorized source revision.
+    #[arg(
+        long,
+        hide = true,
+        requires_all = ["authorized_input_bytes", "authorized_input_format"]
+    )]
+    authorized_input_fd: Option<i32>,
+
+    /// Exact staged-byte length supplied by the trusted MCP bridge.
+    #[arg(
+        long,
+        hide = true,
+        requires_all = ["authorized_input_fd", "authorized_input_format"]
+    )]
+    authorized_input_bytes: Option<u64>,
+
+    /// Original extension used only for descriptor-backed decoder selection.
+    #[arg(
+        long,
+        hide = true,
+        requires_all = ["authorized_input_fd", "authorized_input_bytes"]
+    )]
+    authorized_input_format: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct AgentAnnotateArgs {
+    /// Stable agent identifier from ~/.minutes/agents.allow
+    #[arg(long)]
+    agent_id: String,
+
+    /// Tool or model names used to produce the annotation
+    #[arg(long = "tool")]
+    tools: Vec<String>,
+
+    /// Annotation subtype, e.g. coaching, correction, risk, summary
+    #[arg(long, default_value = "commentary")]
+    subkind: String,
+
+    /// Target meeting identifier, if known
+    #[arg(long)]
+    meeting_id: Option<String>,
+
+    /// Target meeting markdown path, if known
+    #[arg(long)]
+    meeting_path: Option<String>,
+
+    /// Start offset of the target span in milliseconds
+    #[arg(long)]
+    span_start_ms: Option<u64>,
+
+    /// End offset of the target span in milliseconds
+    #[arg(long)]
+    span_end_ms: Option<u64>,
+
+    /// Annotation body
+    #[arg(long)]
+    body: String,
+
+    /// Citation or source reference; may be repeated
+    #[arg(long = "citation")]
+    citations: Vec<String>,
+
+    /// Confidence label
+    #[arg(long, default_value = "medium")]
+    confidence: String,
+
+    /// JSON object describing provenance
+    #[arg(long)]
+    provenance: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1879,10 +1891,7 @@ fn command_requires_agent_trust_readiness(command: &Commands) -> bool {
 /// then the exact `File` capability is carried to command dispatch.
 fn claim_authorized_process_input(command: &mut Commands) -> Result<Option<std::fs::File>> {
     let fd = match command {
-        Commands::Process {
-            authorized_input_fd,
-            ..
-        } => authorized_input_fd.take(),
+        Commands::Process(args) => args.authorized_input_fd.take(),
         _ => None,
     };
     let Some(fd) = fd else {
@@ -2120,24 +2129,25 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(())
         }
-        Commands::Record {
-            title,
-            context,
-            mode,
-            intent,
-            allow_degraded,
-            skip_audio_probe,
-            consent,
-            consent_notice,
-            language,
-            device,
-            source,
-            call,
-            diagnose,
-            recover,
-            mute_mic,
-            template,
-        } => {
+        Commands::Record(args) => {
+            let RecordArgs {
+                title,
+                context,
+                mode,
+                intent,
+                allow_degraded,
+                skip_audio_probe,
+                consent,
+                consent_notice,
+                language,
+                device,
+                source,
+                call,
+                diagnose,
+                recover,
+                mute_mic,
+                template,
+            } = *args;
             if recover {
                 match minutes_core::pid::archive_interrupted_recording()? {
                     Some(path) => println!("Saved interrupted recording files with prefix {}. Run minutes record again to start a new recording.", path.display()),
@@ -2337,31 +2347,34 @@ fn main() -> Result<()> {
         },
         Commands::Semantic { action } => cmd_semantic(action, &config),
         Commands::Capabilities { json } => cmd_capabilities(json),
-        Commands::Search {
-            query,
-            content_type,
-            since,
-            limit,
-            intents_only,
-            intent_kind,
-            owner,
-            format,
-            sync,
-            no_sync,
-            include_restricted,
-        } => cmd_search(
-            &query,
-            content_type,
-            since,
-            limit,
-            intents_only,
-            intent_kind,
-            owner,
-            &format,
-            resolve_sync_mode(sync, no_sync),
-            include_restricted,
-            &config,
-        ),
+        Commands::Search(args) => {
+            let SearchArgs {
+                query,
+                content_type,
+                since,
+                limit,
+                intents_only,
+                intent_kind,
+                owner,
+                format,
+                sync,
+                no_sync,
+                include_restricted,
+            } = *args;
+            cmd_search(
+                &query,
+                content_type,
+                since,
+                limit,
+                intents_only,
+                intent_kind,
+                owner,
+                &format,
+                resolve_sync_mode(sync, no_sync),
+                include_restricted,
+                &config,
+            )
+        }
         Commands::Actions {
             assignee,
             include_restricted,
@@ -2452,17 +2465,18 @@ fn main() -> Result<()> {
             ingest,
             json,
         } => cmd_resummarize(&meeting, apply, engine, template, ingest, json, &config),
-        Commands::Process {
-            path,
-            content_type,
-            note,
-            title,
-            language,
-            template,
-            authorized_input_fd,
-            authorized_input_bytes,
-            authorized_input_format,
-        } => {
+        Commands::Process(args) => {
+            let ProcessArgs {
+                path,
+                content_type,
+                note,
+                title,
+                language,
+                template,
+                authorized_input_fd,
+                authorized_input_bytes,
+                authorized_input_format,
+            } = *args;
             debug_assert!(authorized_input_fd.is_none());
             if let Some(lang) = language {
                 config.transcription.language = Some(lang);
@@ -2728,31 +2742,34 @@ fn main() -> Result<()> {
         Commands::Copilot { action } => {
             cmd_copilot(action, &mut config, agent_trust_readiness.as_ref())
         }
-        Commands::AgentAnnotate {
-            agent_id,
-            tools,
-            subkind,
-            meeting_id,
-            meeting_path,
-            span_start_ms,
-            span_end_ms,
-            body,
-            citations,
-            confidence,
-            provenance,
-        } => cmd_agent_annotate(
-            agent_id,
-            tools,
-            subkind,
-            meeting_id,
-            meeting_path,
-            span_start_ms,
-            span_end_ms,
-            body,
-            citations,
-            confidence,
-            provenance,
-        ),
+        Commands::AgentAnnotate(args) => {
+            let AgentAnnotateArgs {
+                agent_id,
+                tools,
+                subkind,
+                meeting_id,
+                meeting_path,
+                span_start_ms,
+                span_end_ms,
+                body,
+                citations,
+                confidence,
+                provenance,
+            } = *args;
+            cmd_agent_annotate(
+                agent_id,
+                tools,
+                subkind,
+                meeting_id,
+                meeting_path,
+                span_start_ms,
+                span_end_ms,
+                body,
+                citations,
+                confidence,
+                provenance,
+            )
+        }
         Commands::Insights {
             kind,
             confidence,
@@ -10487,13 +10504,13 @@ mod tests {
 
     /// Issue #884: debug clap parsing once exhausted a Windows test thread's
     /// stack. Parser tests still use the larger stack in `parse_cli`.
-    /// This 1 KiB budget catches large enum payloads. Debug parser stack use
-    /// also depends on clap's generated code and the compiler.
+    /// This 256-byte budget keeps large enum payloads boxed. Debug parser stack
+    /// use also depends on clap's generated code and the compiler.
     #[test]
     fn commands_enum_stays_within_its_size_budget() {
         let size = std::mem::size_of::<Commands>();
         assert!(
-            size <= 1024,
+            size <= 256,
             "Commands grew to {size} bytes — box the large variant payloads instead of letting the clap enum grow (see #884)"
         );
     }
@@ -13187,12 +13204,10 @@ life (qmd://life/)
             .expect("ordinary process invocation remains unchanged");
         assert!(matches!(
             minimal.command,
-            Commands::Process {
-                authorized_input_fd: None,
-                authorized_input_bytes: None,
-                authorized_input_format: None,
-                ..
-            }
+            Commands::Process(args)
+                if args.authorized_input_fd.is_none()
+                    && args.authorized_input_bytes.is_none()
+                    && args.authorized_input_format.is_none()
         ));
 
         assert!(parse_cli([
@@ -13218,12 +13233,10 @@ life (qmd://life/)
         .expect("complete hidden proof must parse");
         assert!(matches!(
             authorized.command,
-            Commands::Process {
-                authorized_input_fd: Some(3),
-                authorized_input_bytes: Some(42),
-                authorized_input_format: Some(ref format),
-                ..
-            } if format == "wav"
+            Commands::Process(args)
+                if args.authorized_input_fd == Some(3)
+                    && args.authorized_input_bytes == Some(42)
+                    && args.authorized_input_format.as_deref() == Some("wav")
         ));
     }
 

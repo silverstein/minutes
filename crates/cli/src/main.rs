@@ -1177,7 +1177,7 @@ enum Commands {
         include_current: bool,
     },
 
-    /// Open a meeting room layout (live transcript + agent) in a workspace host such as Rex or herdr
+    /// Open the harness workspace and launch your agent in it (plain terminal, Rex, or herdr)
     Room(Box<RoomCliArgs>),
 
     /// Open the Meeting Intelligence Dashboard in your browser
@@ -2888,6 +2888,7 @@ fn main() -> Result<()> {
                 prep_person: args.prep_person,
                 cwd: args.cwd,
                 print_resume_rule: args.print_resume_rule,
+                print_path: args.print_path,
                 dry_run: args.dry_run,
                 json: args.json,
             },
@@ -3815,6 +3816,24 @@ fn cmd_record(
         eprintln!("Context saved: {}", ctx);
     }
 
+    // Harness workspace session (RFC 0009): meetings only, best-effort, and
+    // never allowed to block or fail capture. Dropping the guard on an error
+    // path still archives `live/`.
+    let workspace_guard = if capture_mode == CaptureMode::Meeting {
+        minutes_core::workspace::CaptureWorkspaceGuard::begin(
+            config,
+            minutes_core::workspace::SessionStart {
+                session_id: context_session_id.clone(),
+                title: title.clone(),
+                language: config.transcription.language.clone(),
+                context: context.clone(),
+                ..minutes_core::workspace::SessionStart::new(capture_mode)
+            },
+        )
+    } else {
+        minutes_core::workspace::CaptureWorkspaceGuard::disabled()
+    };
+
     match capture_mode {
         CaptureMode::Meeting => {
             eprintln!("Recording meeting... (press Ctrl-C or run `minutes stop` to finish)");
@@ -3877,6 +3896,9 @@ fn cmd_record(
         }),
     );
     recording_ticker.stop();
+    // Snapshot `live/notes.md` against the session and retire `live/` before
+    // post-call processing reads notes.
+    let workspace_stop = workspace_guard.finish();
     if let Err(error) = capture_result {
         status.report(program_status::State::Error, None, "Recording failed");
         let preserve_for_recovery = cleanup_failed_capture_state();
@@ -3890,7 +3912,12 @@ fn cmd_record(
     }
     status.report(program_status::State::Working, None, "Saving recording");
     let recording_finished_at = Local::now();
-    let user_notes = minutes_core::notes::read_notes();
+    let user_notes = minutes_core::workspace::merge_with_current_notes(
+        minutes_core::notes::read_notes(),
+        workspace_stop
+            .as_ref()
+            .and_then(|snapshot| snapshot.notes.as_deref()),
+    );
     let pre_context = minutes_core::notes::read_context();
     let (consent, consent_notice) = if capture_mode == CaptureMode::Meeting {
         minutes_core::notes::load_consent()
@@ -10585,10 +10612,41 @@ mod tests {
                 assert!(args.prep_topic.is_none());
                 assert!(args.prep_person.is_none());
                 assert!(!args.print_resume_rule);
+                assert!(!args.print_path);
                 assert!(!args.dry_run);
             }
             _ => panic!("expected Room command"),
         }
+
+        let cli = parse_cli(["minutes", "room", "--print-path"]).unwrap();
+        match cli.command {
+            Commands::Room(args) => assert!(args.print_path),
+            _ => panic!("expected Room command"),
+        }
+        assert!(parse_cli(["minutes", "room", "--print-path", "--cwd", "/tmp"]).is_err());
+
+        let cli = parse_cli([
+            "minutes",
+            "room",
+            "--host",
+            "plain",
+            "--agent",
+            "codex",
+            "--no-agent",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Room(args) => {
+                assert_eq!(args.host, "plain");
+                assert_eq!(
+                    room::HostSelection::parse(&args.host).unwrap(),
+                    room::HostSelection::Plain
+                );
+                assert_eq!(args.agent.as_deref(), Some("codex"));
+            }
+            _ => panic!("expected Room command"),
+        }
+        assert!(parse_cli(["minutes", "room", "--host", "tmux"]).is_err());
 
         let cli = parse_cli([
             "minutes",
@@ -20853,8 +20911,8 @@ fn read_current_speech_replay() -> std::result::Result<
 
 #[derive(clap::Args)]
 struct RoomCliArgs {
-    /// Workspace host: auto, rex, or herdr
-    #[arg(long, default_value = "auto", value_parser = ["auto", "rex", "herdr"])]
+    /// Workspace host: auto (Rex/herdr when running inside one, else plain), plain (current terminal), rex, or herdr
+    #[arg(long, default_value = "auto", value_parser = ["auto", "plain", "rex", "herdr"])]
     host: String,
 
     /// Target Rex session ID or label (defaults to $REX_SESSION, or creates a new session)
@@ -20865,11 +20923,11 @@ struct RoomCliArgs {
     #[arg(long, default_value = "meeting")]
     label: String,
 
-    /// Agent command to launch beside the transcript pane (supports flags, e.g. "claude --model sonnet"; defaults to [assistant] agent in config.toml)
+    /// Agent command to launch in the workspace, e.g. "codex" or "claude --model sonnet" (defaults to [assistant] agent in config.toml)
     #[arg(long)]
     agent: Option<String>,
 
-    /// Open only the live transcript view pane without an agent pane
+    /// Prepare the workspace (and transcript pane on Rex/herdr) without launching an agent
     #[arg(long)]
     no_agent: bool,
 
@@ -20893,9 +20951,13 @@ struct RoomCliArgs {
     #[arg(long)]
     prep_person: Option<String>,
 
-    /// Working directory for the agent pane (defaults to Minutes' managed room context directory)
+    /// Working directory for the agent (defaults to the Minutes harness workspace; a custom directory is never modified)
     #[arg(long)]
     cwd: Option<PathBuf>,
+
+    /// Prepare the harness workspace, print its path, and exit (e.g. `cd "$(minutes room --print-path)"`)
+    #[arg(long, conflicts_with_all = ["cwd", "print_resume_rule"])]
+    print_path: bool,
 
     /// Print the optional Rex init.lua trust rule for OSC 7577 transcript-pane resume and exit
     #[arg(long)]

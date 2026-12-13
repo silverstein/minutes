@@ -515,6 +515,11 @@ struct LiveTranscriptWriter {
     diagnostic: Option<String>,
     last_status_write: Instant,
     last_final_at: Option<DateTime<Local>>,
+    /// Best-effort mirror of finalized lines into the harness workspace's
+    /// session-bound `live/transcript.{jsonl,md}` (RFC 0009). `None` when no
+    /// non-restricted workspace session is active in this process. Failures
+    /// disable the mirror and never touch `jsonl_failed`.
+    workspace_mirror: Option<crate::workspace::LiveTranscriptMirror>,
     /// Apple Speech shadow measurement, `None` unless the session opted in
     /// (`transcription.apple_speech_shadow`). Lives on the writer because the
     /// writer is already threaded through every finalize path, so hooking it
@@ -676,6 +681,7 @@ impl LiveTranscriptWriter {
             speech_ms_at_last_line: 0,
             diagnostic: None,
             last_final_at: None,
+            workspace_mirror: crate::workspace::LiveTranscriptMirror::attach_active(),
             last_status_write: Instant::now()
                 .checked_sub(SIDECAR_HEARTBEAT_INTERVAL)
                 .unwrap_or_else(Instant::now),
@@ -929,6 +935,15 @@ impl LiveTranscriptWriter {
         }
         // Heartbeats must not make an old final appear freshly transcribed.
         self.last_final_at = Some(line.ts);
+        if let Some(mirror) = self.workspace_mirror.as_mut() {
+            mirror.append(
+                line.ts,
+                line.offset_ms,
+                line.duration_ms,
+                line.speaker.as_deref(),
+                &line.text,
+            );
+        }
         // Update sidecar after each successful write
         self.write_status(LiveStatusState::Healthy, line.duration_ms, None);
         crate::events::append_event(crate::events::MinutesEvent::LiveUtteranceFinal {
@@ -1249,10 +1264,26 @@ fn run_with_partials_internal(
         dropped_utterances: None,
     });
 
+    // Harness workspace session (RFC 0009): best-effort, never blocks capture,
+    // and refused for restricted sessions. Finished before archival so the
+    // `live/` view is gone before the meeting pipeline runs.
+    let workspace_guard = crate::workspace::CaptureWorkspaceGuard::begin(
+        config,
+        crate::workspace::SessionStart {
+            session_id: Some(live_session_id.clone()),
+            language: config.transcription.language.clone(),
+            ..crate::workspace::SessionStart::new(pid::CaptureMode::LiveTranscript)
+        },
+    );
     let live_result = {
         let _activity = crate::live_activity::begin_live_work();
         run_inner(stop_flag, config, Some(live_session_id), partial_publisher)
     };
+    if let Some(snapshot) = workspace_guard.finish() {
+        if let Some(path) = snapshot.notes_snapshot.as_deref() {
+            tracing::info!(notes = %path.display(), "live workspace notes snapshot saved");
+        }
+    }
     // The activity ends here, before archival/batch processing, including errors.
     match live_result {
         Ok((lines, duration, path)) => {
@@ -5592,6 +5623,113 @@ mod tests {
         };
         // The writer checks text.trim().is_empty() before writing
         assert!(line.text.trim().is_empty());
+    }
+
+    #[test]
+    fn finalized_utterances_mirror_into_session_bound_workspace_transcript() {
+        with_temp_home(|| {
+            let config = Config::default();
+            let guard = crate::workspace::CaptureWorkspaceGuard::begin(
+                &config,
+                crate::workspace::SessionStart {
+                    session_id: Some("capture-42".into()),
+                    ..crate::workspace::SessionStart::new(pid::CaptureMode::Meeting)
+                },
+            );
+            assert_eq!(guard.session_id(), Some("capture-42"));
+            let workspace = crate::workspace::HarnessWorkspace::for_config(&config);
+
+            let mut writer =
+                LiveTranscriptWriter::new(&config, None, TranscriptSource::RecordingSidecar)
+                    .unwrap();
+            assert!(writer.write_utterance_with_speaker(
+                "we should retry the webhook",
+                1.5,
+                Some("Sarah".into())
+            ));
+            assert!(writer.write_utterance("[BLANK_AUDIO]", 0.5));
+            assert!(writer.write_utterance("agreed, ship it", 0.8));
+            let (lines, _, legacy_path) = writer.finalize();
+            assert_eq!(lines, 2);
+
+            // Legacy global mirror stays intact for existing readers.
+            let legacy = read_since_line(0).unwrap();
+            assert_eq!(legacy.len(), 2);
+            assert!(legacy_path.ends_with("live-transcript.jsonl"));
+
+            let jsonl =
+                std::fs::read_to_string(workspace.path(crate::workspace::TRANSCRIPT_JSONL_FILE))
+                    .unwrap();
+            let utterances: Vec<crate::workspace::TranscriptUtterance> = jsonl
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(utterances.len(), 2);
+            assert_eq!(utterances[0].session_id, "capture-42");
+            assert_eq!(utterances[0].utterance_id, "capture-42/u000001");
+            assert_eq!(utterances[0].speaker.as_deref(), Some("Sarah"));
+            assert_eq!(utterances[1].utterance_id, "capture-42/u000002");
+            assert_eq!(utterances[1].offset_ms, legacy[1].offset_ms);
+            let md = std::fs::read_to_string(workspace.path(crate::workspace::TRANSCRIPT_MD_FILE))
+                .unwrap();
+            assert!(md.contains("**Sarah**: we should retry the webhook"));
+            assert!(md.contains("agreed, ship it"));
+
+            let snapshot = guard.finish().unwrap();
+            assert_eq!(snapshot.session_id, "capture-42");
+            assert!(!workspace.live_dir().exists());
+        });
+    }
+
+    #[test]
+    fn transcript_writer_without_workspace_session_never_creates_live_dir() {
+        with_temp_home(|| {
+            let config = Config::default();
+            // A restricted capture opens no workspace session.
+            let guard = crate::workspace::CaptureWorkspaceGuard::begin(
+                &config,
+                crate::workspace::SessionStart {
+                    privacy: crate::workspace::SessionPrivacy {
+                        capture_policy: Some(crate::markdown::CapturePolicy::None),
+                        sensitivity: Some(crate::markdown::Sensitivity::Restricted),
+                    },
+                    ..crate::workspace::SessionStart::new(pid::CaptureMode::Meeting)
+                },
+            );
+            assert!(guard.session_id().is_none());
+            let mut writer =
+                LiveTranscriptWriter::new(&config, None, TranscriptSource::Standalone).unwrap();
+            assert!(writer.write_utterance("restricted words", 1.0));
+            writer.finalize();
+            let root = crate::workspace::HarnessWorkspace::default_root();
+            assert!(!root.join(crate::workspace::LIVE_DIR).exists());
+            assert!(!root.join("AGENTS.md").exists());
+        });
+    }
+
+    #[test]
+    fn broken_workspace_never_breaks_the_live_transcript() {
+        with_temp_home(|| {
+            let config = Config::default();
+            let _guard = crate::workspace::CaptureWorkspaceGuard::begin(
+                &config,
+                crate::workspace::SessionStart::new(pid::CaptureMode::Meeting),
+            );
+            // The workspace disappears mid-session (harness `rm -rf`, disk issue).
+            std::fs::remove_dir_all(crate::workspace::HarnessWorkspace::default_root()).unwrap();
+            let mut writer =
+                LiveTranscriptWriter::new(&config, None, TranscriptSource::RecordingSidecar)
+                    .unwrap();
+            assert!(writer.write_utterance("capture keeps going", 1.0));
+            assert!(writer.write_utterance("and going", 1.0));
+            assert!(!writer.jsonl_failed);
+            let (lines, _, _) = writer.finalize();
+            assert_eq!(lines, 2);
+            assert_eq!(read_since_line(0).unwrap().len(), 2);
+            assert!(!crate::workspace::HarnessWorkspace::default_root()
+                .join(crate::workspace::LIVE_DIR)
+                .exists());
+        });
     }
 
     #[test]

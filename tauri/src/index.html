@@ -4754,6 +4754,115 @@
       color: var(--red);
     }
 
+    /* RFC 0009: live/notes.md shared with terminal harnesses. */
+    .live-doc-workspace-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .live-doc-workspace-head .live-doc-section-title {
+      margin-bottom: 0;
+    }
+
+    .live-doc-workspace-pill[data-kind="synced"],
+    .live-doc-workspace-pill[data-kind="merged"] {
+      border-color: var(--accent-border-strong);
+      color: var(--accent);
+    }
+
+    .live-doc-workspace-pill[data-kind="conflict"] {
+      border-color: var(--orange-border);
+      background: var(--orange-tint-soft);
+      color: var(--orange);
+    }
+
+    .live-doc-workspace-pill[data-kind="error"] {
+      border-color: var(--red-border-strong);
+      color: var(--red);
+    }
+
+    .live-doc-workspace-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .live-doc-workspace-cmd {
+      flex: 1 1 160px;
+      min-width: 0;
+      padding: 5px 8px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .live-doc-workspace-editor {
+      display: block;
+      width: 100%;
+      min-height: 180px;
+      resize: vertical;
+      padding: 10px 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      line-height: 1.5;
+      box-sizing: border-box;
+    }
+
+    .live-doc-workspace-editor:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+      border-color: var(--accent-border-strong);
+    }
+
+    .live-doc-workspace-conflict {
+      margin-bottom: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--orange-border);
+      background: var(--orange-tint-soft);
+    }
+
+    .live-doc-workspace-conflict-text {
+      font-size: var(--text-xs);
+      color: var(--text);
+      line-height: 1.45;
+      margin-bottom: 8px;
+    }
+
+    .live-doc-workspace-conflict .live-doc-preview {
+      max-height: 120px;
+      margin: 0 0 6px;
+    }
+
+    .live-doc-workspace-conflict .live-doc-inline-actions {
+      margin-top: 8px;
+    }
+
+    .live-doc-workspace-restricted {
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: var(--text-xs);
+    }
+
     .live-doc-section {
       margin-bottom: 16px;
       padding: 14px;
@@ -8069,6 +8178,32 @@
 
           <!-- Phase 2: Live (during call) -->
           <div class="live-doc-phase-panel" id="live-doc-phase-live" role="tabpanel" aria-labelledby="live-doc-tab-live">
+            <div class="live-doc-workspace-restricted" id="live-doc-workspace-restricted" role="status" hidden>Restricted session — harness workspace disabled</div>
+
+            <div class="live-doc-section" id="live-doc-workspace-section" hidden>
+              <div class="live-doc-workspace-head">
+                <div class="live-doc-section-title">Shared Notes · live/notes.md</div>
+                <span class="live-doc-pill live-doc-workspace-pill" id="live-doc-workspace-pill" data-kind="synced" role="status" aria-live="polite">Synced with live/notes.md</span>
+              </div>
+              <div class="live-doc-workspace-bar">
+                <code class="live-doc-workspace-cmd" id="live-doc-workspace-cmd" title="Run in any terminal to attach a harness to this call's workspace">minutes room --agent codex</code>
+                <button class="btn btn-secondary btn-sm" id="live-doc-workspace-copy-cmd" type="button">Copy command</button>
+                <button class="btn btn-secondary btn-sm" id="live-doc-workspace-copy-path" type="button" title="Copy the workspace folder path">Copy path</button>
+              </div>
+              <div class="live-doc-workspace-conflict" id="live-doc-workspace-conflict" role="alert" hidden>
+                <div class="live-doc-workspace-conflict-text">You and an agent changed the same lines. Nothing was overwritten. Choose which version to keep.</div>
+                <div class="live-doc-card-meta">File version changes:</div>
+                <pre class="live-doc-preview" id="live-doc-workspace-conflict-preview"></pre>
+                <div class="live-doc-card-meta" id="live-doc-workspace-recovery" hidden></div>
+                <div class="live-doc-inline-actions">
+                  <button class="btn btn-primary btn-sm" id="live-doc-workspace-keep-mine" type="button">Keep mine</button>
+                  <button class="btn btn-secondary btn-sm" id="live-doc-workspace-use-file" type="button">Use file version</button>
+                </div>
+              </div>
+              <textarea class="live-doc-workspace-editor" id="live-doc-workspace-editor" spellcheck="true" aria-label="Shared notes, saved to live/notes.md" placeholder="Notes typed here save to live/notes.md. Agents attached with minutes room edit the same file."></textarea>
+              <div class="live-doc-empty-line">Trusted Local: agents you attach run with your permissions. Overlapping edits are kept in ~/.minutes/recovery.</div>
+            </div>
+
             <div class="live-doc-autopilot-bar" id="live-doc-autopilot-bar">
               <div class="live-doc-autopilot-info">
                 <div class="live-doc-autopilot-title-row">
@@ -8096,7 +8231,7 @@
               <div class="live-doc-stack" id="live-doc-proposals-list"></div>
             </div>
 
-            <div class="live-doc-section">
+            <div class="live-doc-section" id="live-doc-legacy-notes-section">
               <div class="live-doc-section-title">Your Notes</div>
               <div class="live-doc-form-row">
                 <input class="live-doc-input" id="live-doc-note-input" type="text" placeholder="Add a note…" />
@@ -22484,6 +22619,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
   <script src="scripts/dictation-readiness.js"></script>
   <script src="scripts/dictation-history.js"></script>
   <script src="scripts/live-meeting-doc.js"></script>
+  <script src="scripts/workspace-notes.js"></script>
   <script src="scripts/voice-enrollment.js"></script>
 </body>
 

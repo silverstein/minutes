@@ -43,6 +43,7 @@ mod text_insertion;
 mod tray_schedule;
 mod voice_enroll_commands;
 mod voice_settings;
+mod workspace_commands;
 
 const MINUTES_WEBSITE_URL: &str = "https://useminutes.app";
 const MINUTES_CHANGELOG_URL: &str = "https://github.com/silverstein/minutes/releases";
@@ -2463,6 +2464,8 @@ fn main() {
             install_macos_terminate_hook(app.handle());
 
             spawn_meetings_refresh_watcher(app.handle(), startup_config.output_dir.clone());
+            // RFC 0009: failure-isolated watcher for live/notes.md two-way sync.
+            workspace_commands::spawn_workspace_watcher(app.handle());
 
             // Clean up stale terminal workspaces from previous sessions
             context::cleanup_stale_workspaces();
@@ -3650,6 +3653,10 @@ fn main() {
             meeting_doc_commands::cmd_meeting_doc_autopilot_set,
             meeting_doc_commands::cmd_meeting_doc_synthesize_now,
             meeting_doc_commands::cmd_meeting_doc_live_feed,
+            workspace_commands::cmd_workspace_status,
+            workspace_commands::cmd_workspace_read_notes,
+            workspace_commands::cmd_workspace_save_notes,
+            workspace_commands::cmd_workspace_resolve_conflict,
             commands::cmd_start_dictation,
             commands::cmd_show_dictation_permission_help,
             commands::cmd_stop_dictation,

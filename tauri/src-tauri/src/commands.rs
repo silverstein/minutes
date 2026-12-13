@@ -3978,6 +3978,16 @@ fn start_native_call_recording(
     crate::sync_tray_state(app_handle);
     minutes_core::notes::save_recording_start().ok();
     maybe_save_and_show_recording_consent(app_handle, mode, config);
+    // Harness workspace session (RFC 0009): meetings only, best-effort, and
+    // never allowed to block or fail capture. Opened before the stem feeder
+    // starts so finalized lines are mirrored into `live/`.
+    let mut capture_workspace = crate::workspace_commands::DesktopCaptureWorkspace::begin(
+        app_handle,
+        config,
+        mode,
+        context_session_id.clone(),
+        requested_title.clone(),
+    );
     if let Some(process_name) = automatic_app {
         minutes_core::logging::log_step(
             "call_detect",
@@ -4245,7 +4255,7 @@ fn start_native_call_recording(
                 stop_flag.load(Ordering::Relaxed),
             ) {
                 let recording_finished_at = chrono::Local::now();
-                let user_notes = minutes_core::notes::read_notes();
+                let user_notes = capture_workspace.stop_user_notes();
                 let pre_context = minutes_core::notes::read_context();
                 match queue_native_call_capture_for_processing(
                     mode,
@@ -4357,10 +4367,12 @@ fn start_native_call_recording(
     }
 
     let checkpoint = checkpoint.map(|worker| worker.finish());
+    // Snapshot `live/notes.md` and retire `live/` as soon as capture stops.
+    capture_workspace.finish();
 
     if let Err(error) = session.stop() {
         let recording_finished_at = chrono::Local::now();
-        let user_notes = minutes_core::notes::read_notes();
+        let user_notes = capture_workspace.stop_user_notes();
         let pre_context = minutes_core::notes::read_context();
         let queue_result = queue_native_call_capture_for_processing(
             mode,
@@ -4510,7 +4522,7 @@ fn start_native_call_recording(
     }
 
     let recording_finished_at = chrono::Local::now();
-    let user_notes = minutes_core::notes::read_notes();
+    let user_notes = capture_workspace.stop_user_notes();
     let pre_context = minutes_core::notes::read_context();
     // Don't block the stop path with a calendar query (can take 10s if Calendar.app hangs).
     // The pipeline already falls back to events_overlapping_now() during background processing.
@@ -7077,6 +7089,16 @@ pub fn start_recording(
     minutes_core::notes::save_recording_start().ok();
     maybe_save_and_show_recording_consent(&app_handle, mode, &config);
     eprintln!("{} started...", mode.noun());
+    // Harness workspace session (RFC 0009): meetings only, best-effort, and
+    // never allowed to block or fail capture. Opened before the recording
+    // sidecar starts so finalized lines are mirrored into `live/`.
+    let mut capture_workspace = crate::workspace_commands::DesktopCaptureWorkspace::begin(
+        &app_handle,
+        &config,
+        mode,
+        context_session_id.clone(),
+        requested_title.clone(),
+    );
 
     // Inject live transcript context into the assistant workspace so the Recall
     // panel (and any connected agent) can read the live JSONL during recording.
@@ -7109,7 +7131,7 @@ pub fn start_recording(
     });
 
     let mut clear_processing_on_exit = true;
-    match minutes_core::capture::record_to_wav_with_lifecycle(
+    let capture_result = minutes_core::capture::record_to_wav_with_lifecycle(
         &wav_path,
         stop_flag,
         &config,
@@ -7118,7 +7140,10 @@ pub fn start_recording(
             source: "capture".into(),
             capabilities,
         }),
-    ) {
+    );
+    // Snapshot `live/notes.md` and retire `live/` as soon as capture stops.
+    capture_workspace.finish();
+    match capture_result {
         Ok(()) => {
             recording.store(false, Ordering::Relaxed);
             let should_discard = discard_short_hotkey_capture
@@ -7139,7 +7164,7 @@ pub fn start_recording(
                 eprintln!("Discarded short {} capture.", mode.noun());
             } else {
                 let recording_finished_at = chrono::Local::now();
-                let user_notes = minutes_core::notes::read_notes();
+                let user_notes = capture_workspace.stop_user_notes();
                 let pre_context = minutes_core::notes::read_context();
                 let (consent, consent_notice) = if mode == CaptureMode::Meeting {
                     minutes_core::notes::load_consent()

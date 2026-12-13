@@ -59,9 +59,13 @@ Already organized by type — keep as-is. Plans are forward-looking implementati
 - [Coach](coach.md) documents the existing first-party HUD.
 - [RFC 0006](rfcs/0006-live-sidekick-session-and-eval.md) defines the target
   cross-surface session and public-fixture contract.
-- [RFC 0008](rfcs/0008-live-meeting-doc-and-workspace-hosts.md) (draft)
-  proposes a sectioned live meeting doc and host adapters for Recall, herdr
-  and Rex.
+- [RFC 0008](rfcs/0008-live-meeting-doc-and-workspace-hosts.md) (superseded in
+  part by RFC 0009) proposed a sectioned JSON live meeting doc and host
+  adapters for Recall, herdr and Rex.
+- [RFC 0009](rfcs/0009-harness-first-workspace.md) defines the Harness-First
+  Workspace contract (declarative `live/` files, Tauri ↔ terminal two-way sync,
+  universal BYO-harness launch, and Trusted Local vs Scoped Room trust
+  boundaries).
 - [Live assistance implementation plan](plans/live-assistance-orchestration-2026-07-15.md)
   records the implemented/deferred boundary and required verification gates.
 - [Minutes in Rex](integration/rex.md) covers the status reports Minutes

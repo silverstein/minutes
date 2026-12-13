@@ -293,10 +293,10 @@ export async function proposeMeetingDocItem(
 
   const args = [
     "doc",
-    "propose",
+    "write",
     "--section",
     input.section,
-    "--expected-rev",
+    "--rev",
     String(input.expected_rev),
     "--agent",
     agent,

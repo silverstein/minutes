@@ -80,6 +80,7 @@ Watch live transcripts, approve agent-proposed decisions in one keystroke, and s
 </p>
 
 - **Interactive Terminal Cockpit (`tooling/minutes-tui/`, Labs):** Built on [`vercel-labs/tui`](https://github.com/vercel-labs/tui) — split live transcript + Braille audio waveform, rendered Markdown Live Meeting Doc, 1-keystroke `a`/`d` proposal accept/dismiss, fuzzy Meetings archive (`/`), Pulse & Commitments tab (`4`), and `Ctrl+K` Command Palette. Strictly failure-isolated: reads only `~/.minutes/live-doc/meeting-doc.json` and CLI/JSON output.
+- **Harness workspace (`minutes room --agent codex`):** Launches any agent (Codex, Claude Code, OpenCode, Pi, your own) in a plain terminal inside a declarative workspace: generated `AGENTS.md` / `CLAUDE.md`, a portable `skills/live/SKILL.md`, and, while a call is captured, read-only `live/transcript.md` plus shared, editable `live/notes.md` that feed the saved meeting at stop. `cd "$(minutes room --print-path)"` works with any tool. Restricted sessions never get a workspace. Trusted Local: no sandbox ([RFC 0009](docs/rfcs/0009-harness-first-workspace.md)).
 - **Meeting Room (`minutes room --doc` & `minutes doc watch`):** Opens a read-only live transcript pane, a live Meeting Doc pane (user-owned `notes` and `agenda`, citation-backed agent `outline`, `advice`, `questions`, and `decisions`), and your agent pane in [Rex](docs/integration/rex.md) or herdr.
 
 ```bash

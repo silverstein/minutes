@@ -22,15 +22,44 @@ function makeHarness(handlers = {}) {
   let nextTimer = 1;
 
   class Element {
-    constructor() {
+    constructor(tagName = "div") {
+      this.tagName = tagName.toUpperCase();
       this.hidden = false;
       this.disabled = false;
       this.value = "";
-      this.textContent = "";
+      this.className = "";
+      this.type = "";
+      this.title = "";
+      this.children = [];
+      this.attributes = {};
+      this.ownText = "";
       this.dataset = {};
       this.selectionStart = 0;
       this.selectionEnd = 0;
       this.listeners = new Map();
+    }
+    get textContent() {
+      return this.ownText + this.children.map((child) => child.textContent).join("");
+    }
+    set textContent(text) {
+      this.ownText = String(text);
+      this.children = [];
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        this.children.push(typeof node === "string" ? { textContent: node, children: [] } : node);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.ownText = "";
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    }
+    getAttribute(name) {
+      return this.attributes[name] ?? null;
     }
     addEventListener(name, fn) {
       if (!this.listeners.has(name)) this.listeners.set(name, []);
@@ -52,6 +81,7 @@ function makeHarness(handlers = {}) {
   const document = {
     readyState: "complete",
     getElementById: get,
+    createElement: (tag) => new Element(tag),
     addEventListener() {},
   };
   const window = {
@@ -83,6 +113,7 @@ function makeHarness(handlers = {}) {
     Uint8Array,
     Math,
     String,
+    Number,
     TextEncoder,
     crypto: webcrypto,
     setTimeout: (fn, ms) => {
@@ -333,4 +364,251 @@ test("a status read that races a save never reverts the editor", async () => {
   await h.runTimers();
   assert.equal(h.get("live-doc-workspace-editor").value, local);
   assert.equal(h.window.MinutesWorkspaceNotes.state().dirty, false);
+});
+
+// ── Speaker proposals (live/corrections/) and artifacts (live/artifacts/) ──
+
+const walk = (node) => [node, ...(node.children || []).flatMap(walk)];
+const cards = (h, listId) => h.get(listId).children;
+const buttonsIn = (node) => walk(node).filter((n) => n.tagName === "BUTTON");
+const buttonLabeled = (node, label) => buttonsIn(node).find((b) => b.textContent === label);
+const callsTo = (h, cmd) => h.calls.filter((c) => c.cmd === cmd);
+
+function proposal(id, status, overrides = {}) {
+  return {
+    id,
+    session_id: "s1",
+    speaker_label: "SPEAKER_01",
+    utterance_ids: ["s1/u000012"],
+    proposed_name: "Sarah Chen",
+    evidence: "SPEAKER_01 at 00:04:10: 'this is Sarah from finance'",
+    confidence: "medium",
+    proposed_by: "codex",
+    status,
+    path: `/home/me/.minutes/workspace/live/corrections/${id}.yaml`,
+    ...overrides,
+  };
+}
+
+function correctionsList(corrections, invalid = []) {
+  return { is_active: true, is_restricted: false, session_id: "s1", corrections, invalid };
+}
+
+function artifactsList(artifacts) {
+  return { is_active: true, is_restricted: false, session_id: "s1", artifacts };
+}
+
+const ARTIFACTS = [
+  {
+    name: "clip-0125.wav",
+    relative_path: "clip-0125.wav",
+    absolute_path: "/home/me/.minutes/workspace/live/artifacts/clip-0125.wav",
+    bytes: 1536,
+    is_wav: true,
+  },
+  {
+    name: "email.md",
+    relative_path: "drafts/email.md",
+    absolute_path: "/home/me/.minutes/workspace/live/artifacts/drafts/email.md",
+    bytes: 512,
+    is_wav: false,
+  },
+];
+
+test("speaker proposals render stacked with status pills, microcopy, and rejected-file warning", async () => {
+  const h = makeHarness({
+    cmd_workspace_status: activeStatus(),
+    cmd_workspace_list_corrections: correctionsList(
+      [
+        proposal("c1", "pending"),
+        proposal("c2", "confirmed", { speaker_label: "SPEAKER_02", proposed_name: "Bob Lee", confidence: 0.82 }),
+        proposal("c3", "dismissed", { proposed_name: "Mallory", unverified_status_claim: true }),
+      ],
+      [{ file: "broken.yaml", reason: "malformed YAML: unexpected end" }],
+    ),
+  });
+  await h.flush();
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, false);
+  const [pending, confirmed, dismissed] = cards(h, "live-doc-workspace-corrections-list");
+  assert.equal(cards(h, "live-doc-workspace-corrections-list").length, 3);
+
+  assert.match(pending.textContent, /SPEAKER_01 → Sarah Chen/);
+  assert.match(pending.textContent, /Medium confidence/);
+  assert.match(pending.textContent, /Proposed by codex/);
+  assert.match(pending.textContent, /this is Sarah from finance/);
+  const pill = walk(pending).find((n) => n.dataset?.kind === "pending");
+  assert.equal(pill.textContent, "Pending");
+  assert.deepEqual(buttonsIn(pending).map((b) => b.textContent), ["Confirm", "Dismiss"]);
+  assert.equal(buttonLabeled(pending, "Confirm").getAttribute("aria-label"), "Confirm SPEAKER_01 as Sarah Chen");
+
+  assert.match(confirmed.textContent, /SPEAKER_02 → Bob Lee/);
+  assert.match(confirmed.textContent, /82% confidence/);
+  assert.ok(walk(confirmed).some((n) => n.dataset?.kind === "confirmed" && n.textContent === "Confirmed"));
+  assert.equal(buttonsIn(confirmed).length, 0, "decided proposals have no actions");
+
+  assert.ok(walk(dismissed).some((n) => n.dataset?.kind === "dismissed" && n.textContent === "Dismissed"));
+  assert.match(dismissed.textContent, /treated as pending/);
+  assert.equal(buttonsIn(dismissed).length, 0);
+
+  assert.equal(h.get("live-doc-workspace-corrections-count").textContent, "1 pending");
+  const warning = h.get("live-doc-workspace-corrections-invalid");
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /1 proposal file was ignored/);
+  assert.match(warning.textContent, /broken\.yaml: malformed YAML/);
+  assert.equal(h.get("live-doc-workspace-corrections-error").hidden, true);
+});
+
+test("confirm decides for the listed session and refreshes the list", async () => {
+  let decided = false;
+  const h = makeHarness({
+    cmd_workspace_status: activeStatus(),
+    cmd_workspace_list_corrections: () =>
+      correctionsList([proposal("c1", decided ? "confirmed" : "pending")]),
+    cmd_workspace_decide_correction: () => {
+      decided = true;
+      return { id: "c1", session_id: "s1", status: "confirmed" };
+    },
+  });
+  await h.flush();
+  const listsBefore = callsTo(h, "cmd_workspace_list_corrections").length;
+  const [card] = cards(h, "live-doc-workspace-corrections-list");
+  await buttonLabeled(card, "Confirm").emit("click");
+  await h.flush();
+  const [decide] = callsTo(h, "cmd_workspace_decide_correction");
+  assert.deepEqual(decide.args, { request: { session_id: "s1", id: "c1", decision: "confirm" } });
+  assert.ok(callsTo(h, "cmd_workspace_list_corrections").length > listsBefore);
+  const [after] = cards(h, "live-doc-workspace-corrections-list");
+  assert.ok(walk(after).some((n) => n.dataset?.kind === "confirmed"));
+  assert.equal(buttonsIn(after).length, 0);
+  assert.equal(h.get("live-doc-workspace-corrections-count").textContent, "1 decided");
+});
+
+test("a refused dismiss shows an inline error and keeps the proposal pending", async () => {
+  const h = makeHarness({
+    cmd_workspace_status: activeStatus(),
+    cmd_workspace_list_corrections: correctionsList([proposal("c1", "pending")]),
+    cmd_workspace_decide_correction: new Error("This call has ended or changed; the proposal list was refreshed."),
+  });
+  await h.flush();
+  await buttonLabeled(cards(h, "live-doc-workspace-corrections-list")[0], "Dismiss").emit("click");
+  await h.flush();
+  assert.equal(callsTo(h, "cmd_workspace_decide_correction")[0].args.request.decision, "dismiss");
+  const error = h.get("live-doc-workspace-corrections-error");
+  assert.equal(error.hidden, false);
+  assert.match(error.textContent, /Could not dismiss this proposal: .*call has ended/);
+  const [card] = cards(h, "live-doc-workspace-corrections-list");
+  assert.equal(buttonLabeled(card, "Dismiss").disabled, false);
+});
+
+test("corrections-changed events refresh proposals; empty lists stay hidden", async () => {
+  let list = correctionsList([]);
+  const h = makeHarness({
+    cmd_workspace_status: activeStatus(),
+    cmd_workspace_list_corrections: () => list,
+  });
+  await h.flush();
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, true);
+  list = correctionsList([proposal("c1", "pending")]);
+  await h.fire("workspace:corrections-changed");
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, false);
+  assert.equal(cards(h, "live-doc-workspace-corrections-list").length, 1);
+});
+
+test("artifacts list renders size, wav badge, folder, and copies the path", async () => {
+  let artifacts = [];
+  const h = makeHarness({
+    cmd_workspace_status: activeStatus(),
+    cmd_workspace_list_artifacts: () => artifactsList(artifacts),
+    cmd_copy_path: null,
+  });
+  await h.flush();
+  assert.equal(h.get("live-doc-workspace-artifacts-section").hidden, true, "empty stays hidden");
+  artifacts = ARTIFACTS;
+  await h.fire("workspace:artifacts-changed");
+  assert.equal(h.get("live-doc-workspace-artifacts-section").hidden, false);
+  assert.equal(h.get("live-doc-workspace-artifacts-count").textContent, "2 files");
+  const [clip, email] = cards(h, "live-doc-workspace-artifacts-list");
+  assert.match(clip.textContent, /clip-0125\.wav/);
+  assert.match(clip.textContent, /1\.5 KB/);
+  assert.ok(walk(clip).some((n) => n.className === "live-doc-pill" && n.textContent === ".wav"));
+  assert.match(email.textContent, /in drafts\//);
+  assert.match(email.textContent, /512 B/);
+  assert.ok(!walk(email).some((n) => n.textContent === ".wav"));
+
+  const copy = buttonLabeled(clip, "Copy path");
+  await copy.emit("click");
+  await h.flush();
+  assert.deepEqual(callsTo(h, "cmd_copy_path")[0].args, { path: ARTIFACTS[0].absolute_path });
+  assert.equal(copy.textContent, "Copied");
+  await h.runTimers();
+  assert.equal(copy.textContent, "Copy path");
+});
+
+test("restricted or stopped sessions hide both review cards and drop their contents", async () => {
+  let status = activeStatus();
+  const h = makeHarness({
+    cmd_workspace_status: () => status,
+    cmd_workspace_list_corrections: correctionsList([proposal("c1", "pending")]),
+    cmd_workspace_list_artifacts: artifactsList(ARTIFACTS),
+  });
+  await h.flush();
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, false);
+  assert.equal(h.get("live-doc-workspace-artifacts-section").hidden, false);
+
+  status = { is_active: false, is_restricted: true, notice: "Restricted session — harness workspace disabled" };
+  const listsBefore = callsTo(h, "cmd_workspace_list_corrections").length;
+  await h.fire("workspace:session-changed");
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, true);
+  assert.equal(h.get("live-doc-workspace-artifacts-section").hidden, true);
+  assert.equal(cards(h, "live-doc-workspace-corrections-list").length, 0);
+  assert.equal(cards(h, "live-doc-workspace-artifacts-list").length, 0);
+  // Events while restricted never fetch or show proposals.
+  await h.fire("workspace:corrections-changed");
+  await h.fire("workspace:artifacts-changed");
+  assert.equal(callsTo(h, "cmd_workspace_list_corrections").length, listsBefore);
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, true);
+
+  status = activeStatus();
+  await h.fire("workspace:session-changed");
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, false);
+
+  status = { is_active: false, is_restricted: false, workspace_path: "/w", room_command: "minutes room --agent codex" };
+  await h.fire("workspace:session-changed");
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, true);
+  assert.equal(h.get("live-doc-workspace-artifacts-section").hidden, true);
+  assert.equal(cards(h, "live-doc-workspace-artifacts-list").length, 0);
+});
+
+test("a restricted list response hides the cards even mid-session", async () => {
+  const h = makeHarness({
+    cmd_workspace_status: activeStatus(),
+    cmd_workspace_list_corrections: { is_active: false, is_restricted: true, session_id: null, corrections: [], invalid: [] },
+    cmd_workspace_list_artifacts: { is_active: false, is_restricted: true, session_id: null, artifacts: [] },
+  });
+  await h.flush();
+  assert.equal(h.get("live-doc-workspace-corrections-section").hidden, true);
+  assert.equal(h.get("live-doc-workspace-artifacts-section").hidden, true);
+});
+
+test("review cards sit right below shared notes in the live panel with the safety microcopy", () => {
+  const html = readFileSync(new URL("../tauri/src/index.html", import.meta.url), "utf8");
+  const at = (needle) => {
+    const index = html.indexOf(needle);
+    assert.ok(index >= 0, `index.html missing ${needle}`);
+    return index;
+  };
+  const livePhase = at('id="live-doc-phase-live"');
+  const notes = at('id="live-doc-workspace-section"');
+  const corrections = at('id="live-doc-workspace-corrections-section"');
+  const artifacts = at('id="live-doc-workspace-artifacts-section"');
+  const autopilot = at('id="live-doc-autopilot-bar"');
+  assert.ok(livePhase < notes && notes < corrections && corrections < artifacts && artifacts < autopilot);
+  assert.ok(
+    html.includes(
+      "Confirming updates live/speakers.yaml only — transcript stays unchanged and no voiceprint is enrolled."
+    )
+  );
+  for (const id of ["live-doc-workspace-corrections-section", "live-doc-workspace-artifacts-section"]) {
+    assert.match(html, new RegExp(`id="${id}" hidden>`), `${id} starts hidden`);
+  }
 });

@@ -1,6 +1,8 @@
 /* Harness workspace notes (RFC 0009): two-way live sync between the docked
  * Live Doc panel and live/notes.md, the file terminal harnesses (Codex,
- * Claude Code, ...) edit during a call.
+ * Claude Code, ...) edit during a call. Also renders the call's speaker
+ * proposals (live/corrections/, confirmed or dismissed only by the user here)
+ * and working files (live/artifacts/).
  *
  * All reconciliation (clean save, clean reload, disjoint 3-way merge, honest
  * conflict + recovery snapshots, session-rollover safety, restricted-session
@@ -20,6 +22,8 @@
   const FLASH_MS = 2400;
   const PREVIEW_LINE_LIMIT = 12;
   const SYNCED_TEXT = 'Synced with live/notes.md';
+  const INVALID_PREVIEW_LIMIT = 3;
+  const STATUS_LABELS = { pending: 'Pending', confirmed: 'Confirmed', dismissed: 'Dismissed' };
 
   const state = {
     sessionId: null,
@@ -35,6 +39,13 @@
     // Bumped on every write/adopt so a disk read that started earlier is
     // never mistaken for a newer external edit.
     epoch: 0,
+  };
+  // Proposals and artifacts of the active session (null while hidden).
+  const review = {
+    corrections: null,
+    artifacts: null,
+    deciding: new Set(),
+    error: null,
   };
   let saveTimer = null;
   let flashTimer = null;
@@ -204,6 +215,7 @@
       state.restricted = true;
       state.workspacePath = null;
       renderVisibility();
+      resetReview();
       return;
     }
     state.restricted = false;
@@ -225,6 +237,11 @@
     }
     state.active = Boolean(nextSession);
     renderVisibility();
+    if (state.active) {
+      void refreshReview();
+    } else {
+      resetReview();
+    }
   }
 
   async function refreshStatus() {
@@ -397,6 +414,235 @@
     }
   }
 
+  // ── Speaker proposals (live/corrections/) and artifacts (live/artifacts/) ──
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function button(label, kind, onClick, ariaLabel) {
+    const node = el('button', `btn btn-${kind} btn-sm`, label);
+    node.type = 'button';
+    if (ariaLabel) node.setAttribute('aria-label', ariaLabel);
+    node.addEventListener('click', onClick);
+    return node;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    const units = ['KB', 'MB', 'GB'];
+    let value = n / 1024;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    return `${value >= 10 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+  }
+
+  function confidenceLabel(confidence) {
+    if (typeof confidence === 'number' && Number.isFinite(confidence)) {
+      return `${Math.round(confidence * 100)}% confidence`;
+    }
+    if (typeof confidence === 'string' && confidence) {
+      return `${confidence.charAt(0).toUpperCase()}${confidence.slice(1)} confidence`;
+    }
+    return null;
+  }
+
+  /** One proposal, stacked top to bottom for the narrow docked panel. All
+   * proposal text is harness-written, so it is only ever set as text. */
+  function correctionCard(item) {
+    const status = STATUS_LABELS[item.status] ? item.status : 'pending';
+    const card = el('div', 'live-doc-card live-doc-review-card');
+    card.dataset.id = item.id;
+
+    const mapping = el('div', 'live-doc-review-mapping');
+    mapping.append(
+      el('code', 'live-doc-review-label', item.speaker_label),
+      el('span', '', ' → '),
+      el('strong', '', item.proposed_name),
+    );
+    card.append(mapping);
+
+    const meta = el('div', 'live-doc-review-meta');
+    const pill = el('span', 'live-doc-pill', STATUS_LABELS[status]);
+    pill.dataset.kind = status;
+    meta.append(pill);
+    const confidence = confidenceLabel(item.confidence);
+    if (confidence) meta.append(el('span', 'live-doc-pill', confidence));
+    if (item.proposed_by) meta.append(el('span', '', `Proposed by ${item.proposed_by}`));
+    card.append(meta);
+
+    if (item.evidence) card.append(el('blockquote', 'live-doc-review-evidence', item.evidence));
+    if (item.unverified_status_claim) {
+      card.append(el('div', 'live-doc-card-meta', 'The file claimed a decision you did not make; treated as pending.'));
+    }
+    if (status === 'pending') {
+      const busy = review.deciding.has(item.id);
+      const who = `${item.speaker_label} as ${item.proposed_name}`;
+      const actions = el('div', 'live-doc-inline-actions live-doc-review-actions');
+      const confirm = button('Confirm', 'primary', () => decideCorrection(item.id, 'confirm'), `Confirm ${who}`);
+      const dismiss = button('Dismiss', 'secondary', () => decideCorrection(item.id, 'dismiss'), `Dismiss ${who}`);
+      confirm.disabled = busy;
+      dismiss.disabled = busy;
+      actions.append(confirm, dismiss);
+      card.append(actions);
+    }
+    return card;
+  }
+
+  function renderInvalid(invalid) {
+    const box = $('live-doc-workspace-corrections-invalid');
+    if (!box) return;
+    box.hidden = invalid.length === 0;
+    if (!invalid.length) {
+      box.replaceChildren();
+      return;
+    }
+    const noun = invalid.length === 1 ? 'proposal file was' : 'proposal files were';
+    const list = el('ul');
+    for (const entry of invalid.slice(0, INVALID_PREVIEW_LIMIT)) {
+      list.append(el('li', '', `${entry.file}: ${entry.reason}`));
+    }
+    if (invalid.length > INVALID_PREVIEW_LIMIT) {
+      list.append(el('li', '', `… ${invalid.length - INVALID_PREVIEW_LIMIT} more`));
+    }
+    box.replaceChildren(
+      el('div', '', `${invalid.length} ${noun} ignored (malformed, from another call, or a symlink).`),
+      list,
+    );
+  }
+
+  function renderCorrections() {
+    const section = $('live-doc-workspace-corrections-section');
+    const list = $('live-doc-workspace-corrections-list');
+    const data = review.corrections;
+    const items = data?.corrections || [];
+    const invalid = data?.invalid || [];
+    const visible = Boolean(
+      data?.is_active && !data.is_restricted && !state.restricted && (items.length || invalid.length),
+    );
+    if (section) section.hidden = !visible;
+    const errorBox = $('live-doc-workspace-corrections-error');
+    if (!visible) {
+      list?.replaceChildren();
+      renderInvalid([]);
+      if (errorBox) errorBox.hidden = true;
+      return;
+    }
+    const pending = items.filter((item) => item.status === 'pending').length;
+    const count = $('live-doc-workspace-corrections-count');
+    if (count) count.textContent = pending ? `${pending} pending` : `${items.length} decided`;
+    renderInvalid(invalid);
+    if (errorBox) {
+      errorBox.hidden = !review.error;
+      errorBox.textContent = review.error || '';
+    }
+    list?.replaceChildren(...items.map(correctionCard));
+  }
+
+  async function copyArtifactPath(artifact, node) {
+    try {
+      await invoke('cmd_copy_path', { path: artifact.absolute_path });
+      node.textContent = 'Copied';
+    } catch {
+      node.textContent = 'Copy failed';
+    }
+    setTimeout(() => {
+      node.textContent = 'Copy path';
+    }, FLASH_MS);
+  }
+
+  function artifactCard(artifact) {
+    const card = el('div', 'live-doc-card live-doc-review-card');
+    const name = el('div', 'live-doc-artifact-name', artifact.name);
+    name.title = artifact.relative_path;
+    card.append(name);
+    const meta = el('div', 'live-doc-artifact-meta');
+    const folder = artifact.relative_path.slice(0, -artifact.name.length).replace(/\/$/, '');
+    if (folder) meta.append(el('span', '', `in ${folder}/`));
+    meta.append(el('span', '', formatBytes(artifact.bytes)));
+    if (artifact.is_wav) meta.append(el('span', 'live-doc-pill', '.wav'));
+    const copy = button('Copy path', 'secondary', () => copyArtifactPath(artifact, copy), `Copy path of ${artifact.name}`);
+    meta.append(copy);
+    card.append(meta);
+    return card;
+  }
+
+  function renderArtifacts() {
+    const section = $('live-doc-workspace-artifacts-section');
+    const list = $('live-doc-workspace-artifacts-list');
+    const data = review.artifacts;
+    const items = data?.artifacts || [];
+    const visible = Boolean(data?.is_active && !data.is_restricted && !state.restricted && items.length);
+    if (section) section.hidden = !visible;
+    if (!visible) {
+      list?.replaceChildren();
+      return;
+    }
+    const count = $('live-doc-workspace-artifacts-count');
+    if (count) count.textContent = items.length === 1 ? '1 file' : `${items.length} files`;
+    list?.replaceChildren(...items.map(artifactCard));
+  }
+
+  /** Hide both review cards and drop their contents (stopped or restricted). */
+  function resetReview() {
+    review.corrections = null;
+    review.artifacts = null;
+    review.error = null;
+    renderCorrections();
+    renderArtifacts();
+  }
+
+  async function refreshCorrections() {
+    if (!state.active || state.restricted) return resetReview();
+    try {
+      const data = await invoke('cmd_workspace_list_corrections');
+      if (data?.session_id !== review.corrections?.session_id) review.error = null;
+      review.corrections = data || null;
+    } catch {
+      // Periodic reconciliation retries; keep what is shown.
+    }
+    renderCorrections();
+  }
+
+  async function refreshArtifacts() {
+    if (!state.active || state.restricted) return resetReview();
+    try {
+      review.artifacts = (await invoke('cmd_workspace_list_artifacts')) || null;
+    } catch {
+      // Periodic reconciliation retries; keep what is shown.
+    }
+    renderArtifacts();
+  }
+
+  function refreshReview() {
+    return Promise.all([refreshCorrections(), refreshArtifacts()]);
+  }
+
+  async function decideCorrection(id, decision) {
+    const sessionId = review.corrections?.session_id;
+    if (!sessionId || review.deciding.has(id)) return;
+    review.deciding.add(id);
+    review.error = null;
+    renderCorrections();
+    try {
+      await invoke('cmd_workspace_decide_correction', {
+        request: { session_id: sessionId, id, decision },
+      });
+    } catch (err) {
+      review.error = `Could not ${decision} this proposal: ${String(err)}`;
+    } finally {
+      review.deciding.delete(id);
+    }
+    await refreshCorrections();
+  }
+
   function onInput() {
     if (state.conflict || !state.sessionId) return;
     if (isDirty()) {
@@ -422,6 +668,8 @@
     if (typeof listen === 'function') {
       Promise.resolve(listen('workspace:notes-changed', () => refreshNotes())).catch(() => {});
       Promise.resolve(listen('workspace:session-changed', () => refreshStatus())).catch(() => {});
+      Promise.resolve(listen('workspace:corrections-changed', () => refreshCorrections())).catch(() => {});
+      Promise.resolve(listen('workspace:artifacts-changed', () => refreshArtifacts())).catch(() => {});
     }
     void refreshStatus();
     // Fallback for missed OS events; cheap and failure-isolated.
@@ -438,6 +686,7 @@
 
   window.MinutesWorkspaceNotes = {
     refresh: refreshStatus,
+    refreshReview,
     saveNow,
     state: () => ({ ...state, dirty: isDirty(), pollActive: Boolean(pollTimer) }),
   };

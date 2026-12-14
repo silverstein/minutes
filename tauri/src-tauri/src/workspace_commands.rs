@@ -7,9 +7,13 @@
 //! - status / read / save / conflict-resolve commands built on the
 //!   `minutes_core::workspace` primitives (content hash, atomic write,
 //!   deterministic 3-way merge, recovery snapshots);
-//! - a failure-isolated directory watcher that emits `workspace:notes-changed`
-//!   and `workspace:session-changed` (the frontend also reconciles
-//!   periodically in case an OS event is missed);
+//! - review commands for harness-proposed speaker corrections
+//!   (`live/corrections/`, decided only by a human here) and the session's
+//!   working files (`live/artifacts/`);
+//! - a failure-isolated directory watcher that emits `workspace:notes-changed`,
+//!   `workspace:session-changed`, `workspace:corrections-changed`, and
+//!   `workspace:artifacts-changed` (the frontend also reconciles periodically
+//!   in case an OS event is missed);
 //! - the desktop capture lifecycle hook that opens a session for meeting
 //!   recordings and folds stop-time notes into post-call processing.
 //!
@@ -24,9 +28,10 @@
 use chrono::Local;
 use minutes_core::pid::CaptureMode;
 use minutes_core::workspace::{
-    content_hash, merge_with_current_notes, write_atomic, CaptureWorkspaceGuard, HarnessWorkspace,
-    NotesReconciler, NotesSyncResult, SessionLifecycle, SessionMeta, SessionStart, LIVE_DIR,
-    NOTES_FILE, SESSION_FILE, TRANSCRIPT_MD_FILE,
+    content_hash, merge_with_current_notes, write_atomic, CaptureWorkspaceGuard,
+    CorrectionDecision, HarnessWorkspace, InvalidCorrection, ListedCorrection, NotesReconciler,
+    NotesSyncResult, SessionLifecycle, SessionMeta, SessionStart, WorkspaceError, ARTIFACTS_DIR,
+    CORRECTIONS_DIR, LIVE_DIR, NOTES_FILE, SESSION_FILE, TRANSCRIPT_MD_FILE,
 };
 use minutes_core::Config;
 use serde::{Deserialize, Serialize};
@@ -39,6 +44,10 @@ use tauri::Emitter;
 pub const NOTES_CHANGED_EVENT: &str = "workspace:notes-changed";
 /// Event emitted when a workspace session opened, stopped, or rolled over.
 pub const SESSION_CHANGED_EVENT: &str = "workspace:session-changed";
+/// Event emitted when `live/corrections/` (or a human decision) changed.
+pub const CORRECTIONS_CHANGED_EVENT: &str = "workspace:corrections-changed";
+/// Event emitted when `live/artifacts/` changed.
+pub const ARTIFACTS_CHANGED_EVENT: &str = "workspace:artifacts-changed";
 /// Harness launch command shown in the desktop workspace bar.
 pub const ROOM_COMMAND: &str = "minutes room --agent codex";
 /// Honest notice shown while a restricted session is active.
@@ -48,6 +57,8 @@ pub const RESTRICTED_NOTICE: &str = "Restricted session — harness workspace di
 /// read and the atomic replace. Narrows the race; does not claim locking.
 const SAVE_ATTEMPTS: usize = 3;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Upper bound on artifacts returned to the panel (all stay on disk).
+const MAX_PANEL_ARTIFACTS: usize = 200;
 const WATCH_IDLE_TICK: Duration = Duration::from_secs(2);
 
 /// Serializes desktop writes to `live/notes.md` within this process.
@@ -203,6 +214,72 @@ pub enum NotesSaveResponse {
         /// Private copy of the unsaved desktop buffer, when one was written.
         recovery_path: Option<String>,
     },
+}
+
+/// Harness-proposed speaker corrections for the active session. Empty (and
+/// path-free) while restricted or when no capture is live.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WorkspaceCorrections {
+    /// True while a non-restricted session is published and capture is live.
+    pub is_active: bool,
+    /// True while a restricted / no-capture sensitive session is active.
+    pub is_restricted: bool,
+    /// Session the proposals were validated against.
+    pub session_id: Option<String>,
+    /// Valid proposals; `status` reflects the private human decision.
+    pub corrections: Vec<ListedCorrection>,
+    /// Proposal files that were rejected (malformed, cross-session, symlink).
+    pub invalid: Vec<InvalidCorrection>,
+}
+
+/// A human's verdict on one proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionVerdict {
+    /// Record the proposed identity in `live/speakers.yaml`.
+    Confirm,
+    /// Leave speaker identity untouched.
+    Dismiss,
+}
+
+/// Confirm or dismiss request from the Live Doc panel.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CorrectionDecisionRequest {
+    /// Session the panel listed the proposal under.
+    pub session_id: String,
+    /// Correction id (the proposal's file stem).
+    pub id: String,
+    /// The human's verdict.
+    pub decision: CorrectionVerdict,
+}
+
+/// One working file in `live/artifacts/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceArtifact {
+    /// File name.
+    pub name: String,
+    /// Path relative to `live/artifacts/` (`/` separators).
+    pub relative_path: String,
+    /// Absolute path (for copying).
+    pub absolute_path: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// True for `.wav` audio clips.
+    pub is_wav: bool,
+}
+
+/// Working files of the active session. Empty (and path-free) while
+/// restricted or when no capture is live.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorkspaceArtifacts {
+    /// True while a non-restricted session is published and capture is live.
+    pub is_active: bool,
+    /// True while a restricted / no-capture sensitive session is active.
+    pub is_restricted: bool,
+    /// Bound session id.
+    pub session_id: Option<String>,
+    /// Non-empty regular files, sorted by relative path.
+    pub artifacts: Vec<WorkspaceArtifact>,
 }
 
 // ── Core logic (pure over a workspace; unit-tested) ───────────────────────
@@ -534,6 +611,130 @@ pub fn resolve_workspace_conflict(
     })
 }
 
+/// The active session's id, when capture is live and the session is not
+/// a leftover `live/` from a process that stopped.
+fn live_session_id(workspace: &HarnessWorkspace, capture_active: bool) -> Option<String> {
+    capture_active
+        .then(|| active_meta(workspace))
+        .flatten()
+        .map(|meta| meta.session_id)
+}
+
+/// Proposals in `live/corrections/` for the active session.
+pub fn list_workspace_corrections(
+    workspace: &HarnessWorkspace,
+    capture_active: bool,
+) -> WorkspaceCorrections {
+    let restricted = WorkspaceCorrections {
+        is_restricted: true,
+        ..WorkspaceCorrections::default()
+    };
+    if workspace.restricted_now() {
+        return restricted;
+    }
+    let Some(session_id) = live_session_id(workspace, capture_active) else {
+        return WorkspaceCorrections::default();
+    };
+    match workspace.list_corrections(&session_id) {
+        Ok(list) => WorkspaceCorrections {
+            is_active: true,
+            is_restricted: false,
+            session_id: Some(session_id),
+            corrections: list.corrections,
+            invalid: list.invalid,
+        },
+        Err(WorkspaceError::Restricted) => restricted,
+        // Stopped or rolled over between the two reads.
+        Err(WorkspaceError::NoActiveSession | WorkspaceError::SessionMismatch { .. }) => {
+            WorkspaceCorrections::default()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not list speaker corrections");
+            WorkspaceCorrections {
+                is_active: true,
+                session_id: Some(session_id),
+                ..WorkspaceCorrections::default()
+            }
+        }
+    }
+}
+
+/// Apply a human's verdict to one proposal of the active session. Refused
+/// when the panel's session is no longer the active one (capture stopped or
+/// rolled over), so a click can never decide another call's proposal.
+pub fn decide_workspace_correction(
+    workspace: &HarnessWorkspace,
+    capture_active: bool,
+    request: &CorrectionDecisionRequest,
+) -> Result<CorrectionDecision, String> {
+    if workspace.restricted_now() {
+        return Err(RESTRICTED_NOTICE.to_string());
+    }
+    if live_session_id(workspace, capture_active).as_deref() != Some(request.session_id.as_str()) {
+        return Err("This call has ended or changed; the proposal list was refreshed.".into());
+    }
+    let decided = match request.decision {
+        CorrectionVerdict::Confirm => {
+            workspace.confirm_correction(&request.session_id, &request.id)
+        }
+        CorrectionVerdict::Dismiss => {
+            workspace.dismiss_correction(&request.session_id, &request.id)
+        }
+    };
+    decided.map_err(|error| error.to_string())
+}
+
+/// Non-empty regular files in `live/artifacts/` of the active session.
+pub fn list_workspace_artifacts(
+    workspace: &HarnessWorkspace,
+    capture_active: bool,
+) -> WorkspaceArtifacts {
+    if workspace.restricted_now() {
+        return WorkspaceArtifacts {
+            is_restricted: true,
+            ..WorkspaceArtifacts::default()
+        };
+    }
+    let Some(session_id) = live_session_id(workspace, capture_active) else {
+        return WorkspaceArtifacts::default();
+    };
+    let artifacts = match workspace.live_artifacts(&session_id) {
+        Ok(artifacts) => artifacts,
+        Err(WorkspaceError::Restricted) => {
+            return WorkspaceArtifacts {
+                is_restricted: true,
+                ..WorkspaceArtifacts::default()
+            };
+        }
+        Err(_) => return WorkspaceArtifacts::default(),
+    };
+    WorkspaceArtifacts {
+        is_active: true,
+        is_restricted: false,
+        session_id: Some(session_id),
+        artifacts: artifacts
+            .into_iter()
+            .take(MAX_PANEL_ARTIFACTS)
+            .map(|artifact| {
+                let name = artifact
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| artifact.relative_path.clone());
+                WorkspaceArtifact {
+                    is_wav: Path::new(&name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
+                    name,
+                    absolute_path: path_string(&artifact.path),
+                    relative_path: artifact.relative_path,
+                    bytes: artifact.bytes,
+                }
+            })
+            .collect(),
+    }
+}
+
 // ── Tauri commands ────────────────────────────────────────────────────────
 
 fn desktop_workspace() -> HarnessWorkspace {
@@ -570,6 +771,30 @@ pub fn cmd_workspace_resolve_conflict(
     request: ConflictResolveRequest,
 ) -> Result<NotesSaveResponse, String> {
     resolve_workspace_conflict(&desktop_workspace(), &request)
+}
+
+/// Speaker-correction proposals of the active session for the Live Doc panel.
+#[tauri::command]
+pub fn cmd_workspace_list_corrections() -> WorkspaceCorrections {
+    list_workspace_corrections(&desktop_workspace(), capture_is_active())
+}
+
+/// Confirm or dismiss one proposal (human decision; recorded privately).
+#[tauri::command]
+pub fn cmd_workspace_decide_correction(
+    app: tauri::AppHandle,
+    request: CorrectionDecisionRequest,
+) -> Result<CorrectionDecision, String> {
+    let result = decide_workspace_correction(&desktop_workspace(), capture_is_active(), &request);
+    // Refresh every listener either way: a refusal usually means the list is stale.
+    let _ = app.emit(CORRECTIONS_CHANGED_EVENT, ());
+    result
+}
+
+/// Working files in `live/artifacts/` of the active session.
+#[tauri::command]
+pub fn cmd_workspace_list_artifacts() -> WorkspaceArtifacts {
+    list_workspace_artifacts(&desktop_workspace(), capture_is_active())
 }
 
 // ── Desktop capture lifecycle ─────────────────────────────────────────────
@@ -658,29 +883,54 @@ pub struct WorkspaceChange {
     pub notes: bool,
     /// The session opened, stopped, or `live/` itself moved.
     pub session: bool,
+    /// Something in `live/corrections/` changed.
+    pub corrections: bool,
+    /// Something in `live/artifacts/` changed.
+    pub artifacts: bool,
 }
 
 impl WorkspaceChange {
     fn any(self) -> bool {
-        self.notes || self.session
+        self.notes || self.session || self.corrections || self.artifacts
     }
 
     fn absorb(&mut self, other: WorkspaceChange) {
         self.notes |= other.notes;
         self.session |= other.session;
+        self.corrections |= other.corrections;
+        self.artifacts |= other.artifacts;
     }
+}
+
+/// Workspace-relative directory as an absolute path (`a/b` → `root/a/b`).
+fn workspace_dir(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |acc, part| acc.join(part))
 }
 
 /// Classify event paths relative to the workspace `root`. Editors and
 /// harnesses save by writing a sibling temp file and renaming it over
 /// `notes.md`, so any `live/` entry whose name mentions `notes.md` counts.
+/// Anything at or below `live/corrections/` or `live/artifacts/` counts for
+/// that directory.
 pub fn classify_workspace_paths(root: &Path, paths: &[PathBuf]) -> WorkspaceChange {
     let live = root.join(LIVE_DIR);
     let session_file = root.join(SESSION_FILE);
+    let corrections = workspace_dir(root, CORRECTIONS_DIR);
+    let artifacts = workspace_dir(root, ARTIFACTS_DIR);
     let mut change = WorkspaceChange::default();
     for path in paths {
         if path == &live || path == &session_file {
             change.session = true;
+            continue;
+        }
+        if path.starts_with(&corrections) {
+            change.corrections = true;
+            continue;
+        }
+        if path.starts_with(&artifacts) {
+            change.artifacts = true;
             continue;
         }
         if path.parent() != Some(live.as_path()) {
@@ -777,6 +1027,12 @@ pub(crate) fn spawn_workspace_watcher(app: &tauri::AppHandle) {
                 }
                 if change.notes {
                     let _ = app.emit(NOTES_CHANGED_EVENT, ());
+                }
+                if change.corrections {
+                    let _ = app.emit(CORRECTIONS_CHANGED_EVENT, ());
+                }
+                if change.artifacts {
+                    let _ = app.emit(ARTIFACTS_CHANGED_EVENT, ());
                 }
             }
         });
@@ -1298,7 +1554,7 @@ mod tests {
             notes(&[live.join(".notes.md.1234.0.tmp"), live.join("notes.md")]),
             WorkspaceChange {
                 notes: true,
-                session: false
+                ..WorkspaceChange::default()
             }
         );
         assert!(notes(&[live.join("session.json")]).session);
@@ -1309,5 +1565,332 @@ mod tests {
         assert!(!notes(&[live.join("speakers.yaml")]).any());
         assert!(!notes(&[root.join("AGENTS.md")]).any());
         assert!(!notes(&[root.join("skills").join("notes.md")]).any());
+    }
+
+    #[test]
+    fn watcher_classifies_corrections_and_artifacts() {
+        let root = PathBuf::from("/ws");
+        let live = root.join("live");
+        let classify = |paths: &[PathBuf]| classify_workspace_paths(&root, paths);
+        let corrections = live.join("corrections");
+        let artifacts = live.join("artifacts");
+        assert_eq!(
+            classify(&[corrections.join("c1.yaml")]),
+            WorkspaceChange {
+                corrections: true,
+                ..WorkspaceChange::default()
+            }
+        );
+        assert!(classify(&[corrections.join(".c1.yaml.1.2.tmp")]).corrections);
+        assert!(classify(std::slice::from_ref(&corrections)).corrections);
+        assert_eq!(
+            classify(&[artifacts.join("drafts").join("email.txt")]),
+            WorkspaceChange {
+                artifacts: true,
+                ..WorkspaceChange::default()
+            }
+        );
+        assert!(classify(std::slice::from_ref(&artifacts)).artifacts);
+        // A notes.md inside artifacts is an artifact, not the shared notes.
+        let nested_notes = classify(&[artifacts.join("notes.md")]);
+        assert!(nested_notes.artifacts && !nested_notes.notes);
+        let burst = classify(&[corrections.join("c2.yaml"), artifacts.join("clip.wav")]);
+        assert!(burst.corrections && burst.artifacts && !burst.session);
+        assert!(!classify(&[root.join("people").join("sarah-chen.md")]).any());
+        assert!(!classify(&[root.join("corrections").join("c1.yaml")]).any());
+    }
+
+    // ── Speaker corrections and artifacts (v0.43) ─────────────────────────
+
+    fn write_proposal(workspace: &HarnessWorkspace, id: &str, session: &str, name: &str) {
+        let body = format!(
+            "id: {id}\nsession_id: {session}\nspeaker_label: SPEAKER_01\nutterance_ids: [{session}/u000001]\nproposed_name: {name}\nevidence: \"SPEAKER_01 said 'this is {name}'\"\nconfidence: medium\nproposed_by: codex\nstatus: pending\n"
+        );
+        std::fs::write(
+            workspace.path(CORRECTIONS_DIR).join(format!("{id}.yaml")),
+            body,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn list_corrections_reports_valid_and_rejected_proposals() {
+        let f = fixture();
+        open_session(&f.workspace, "s-corr");
+        write_proposal(&f.workspace, "c1", "s-corr", "Sarah Chen");
+        write_proposal(&f.workspace, "foreign", "s-other", "Mallory");
+        let dir = f.workspace.path(CORRECTIONS_DIR);
+        std::fs::write(dir.join("broken.yaml"), "id: [unclosed").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("c1.yaml"), dir.join("linked.yaml")).unwrap();
+
+        let listed = list_workspace_corrections(&f.workspace, true);
+        assert!(listed.is_active);
+        assert!(!listed.is_restricted);
+        assert_eq!(listed.session_id.as_deref(), Some("s-corr"));
+        assert_eq!(listed.corrections.len(), 1);
+        let first = &listed.corrections[0].correction;
+        assert_eq!(first.id, "c1");
+        assert_eq!(first.proposed_name, "Sarah Chen");
+        assert_eq!(
+            first.status,
+            minutes_core::workspace::CorrectionStatus::Pending
+        );
+        let rejected: Vec<&str> = listed.invalid.iter().map(|i| i.file.as_str()).collect();
+        assert!(rejected.contains(&"broken.yaml"));
+        assert!(rejected.contains(&"foreign.yaml"));
+        #[cfg(unix)]
+        assert!(rejected.contains(&"linked.yaml"));
+
+        let json = serde_json::to_value(&listed).unwrap();
+        assert_eq!(json["corrections"][0]["speaker_label"], "SPEAKER_01");
+        assert_eq!(json["corrections"][0]["status"], "pending");
+        assert_eq!(json["corrections"][0]["confidence"], "medium");
+    }
+
+    #[test]
+    fn list_corrections_is_empty_when_inactive_stale_or_restricted() {
+        let f = fixture();
+        assert_eq!(
+            list_workspace_corrections(&f.workspace, true),
+            WorkspaceCorrections::default()
+        );
+        open_session(&f.workspace, "s-stale");
+        write_proposal(&f.workspace, "c1", "s-stale", "Sarah Chen");
+        // A live/ left by a dead capture is not an active call.
+        assert_eq!(
+            list_workspace_corrections(&f.workspace, false),
+            WorkspaceCorrections::default()
+        );
+        let restricted = HarnessWorkspace::new(
+            f.workspace.root().to_path_buf(),
+            f._dir.path().join("meetings"),
+            f._dir.path().join("private"),
+        )
+        .with_restriction_probe(|| true);
+        let hidden = list_workspace_corrections(&restricted, true);
+        assert_eq!(
+            hidden,
+            WorkspaceCorrections {
+                is_restricted: true,
+                ..WorkspaceCorrections::default()
+            }
+        );
+        let json = serde_json::to_string(&hidden).unwrap();
+        assert!(!json.contains("Sarah"));
+        assert!(!json.contains("corrections/"));
+    }
+
+    fn decide(
+        f: &Fixture,
+        session: &str,
+        id: &str,
+        decision: CorrectionVerdict,
+    ) -> Result<CorrectionDecision, String> {
+        decide_workspace_correction(
+            &f.workspace,
+            true,
+            &CorrectionDecisionRequest {
+                session_id: session.into(),
+                id: id.into(),
+                decision,
+            },
+        )
+    }
+
+    #[test]
+    fn decide_confirms_and_dismisses_without_touching_transcript_or_voices() {
+        let f = fixture();
+        open_session(&f.workspace, "s-dec");
+        write_proposal(&f.workspace, "c1", "s-dec", "Sarah Chen");
+        write_proposal(&f.workspace, "c2", "s-dec", "Mallory");
+        let transcript_before =
+            std::fs::read_to_string(f.workspace.path(TRANSCRIPT_MD_FILE)).unwrap();
+
+        let confirmed = decide(&f, "s-dec", "c1", CorrectionVerdict::Confirm).unwrap();
+        assert_eq!(
+            confirmed.status,
+            minutes_core::workspace::CorrectionStatus::Confirmed
+        );
+        assert_eq!(confirmed.name, "Sarah Chen");
+        let dismissed = decide(&f, "s-dec", "c2", CorrectionVerdict::Dismiss).unwrap();
+        assert_eq!(
+            dismissed.status,
+            minutes_core::workspace::CorrectionStatus::Dismissed
+        );
+
+        let speakers =
+            std::fs::read_to_string(f.workspace.path(minutes_core::workspace::SPEAKERS_FILE))
+                .unwrap();
+        assert!(speakers.contains("name: Sarah Chen"));
+        assert!(speakers.contains("source: human_confirmed"));
+        assert!(!speakers.contains("Mallory"));
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.path(TRANSCRIPT_MD_FILE)).unwrap(),
+            transcript_before
+        );
+        assert!(!f._dir.path().join("private").join("voices.db").exists());
+        // The human decision lives in the private ledger, outside the workspace.
+        assert!(f
+            .workspace
+            .recovery_dir("s-dec")
+            .join("speaker-corrections.yaml")
+            .is_file());
+
+        let listed = list_workspace_corrections(&f.workspace, true);
+        let statuses: Vec<String> = listed
+            .corrections
+            .iter()
+            .map(|c| c.correction.status.to_string())
+            .collect();
+        assert_eq!(statuses, vec!["confirmed", "dismissed"]);
+        // The opposite verdict is refused once decided.
+        assert!(decide(&f, "s-dec", "c1", CorrectionVerdict::Dismiss).is_err());
+        assert!(decide(&f, "s-dec", "missing", CorrectionVerdict::Confirm).is_err());
+        assert!(decide(&f, "s-dec", "../escape", CorrectionVerdict::Confirm).is_err());
+    }
+
+    #[test]
+    fn decide_rejects_rollover_stopped_capture_and_restricted_sessions() {
+        let f = fixture();
+        open_session(&f.workspace, "s-old");
+        write_proposal(&f.workspace, "c1", "s-old", "Sarah Chen");
+        f.workspace.finish_session("s-old").unwrap();
+        open_session(&f.workspace, "s-new");
+        write_proposal(&f.workspace, "c1", "s-new", "Bob Lee");
+
+        // The panel still shows the old call: its click must not decide s-new.
+        assert!(decide(&f, "s-old", "c1", CorrectionVerdict::Confirm).is_err());
+        assert!(!f
+            .workspace
+            .recovery_dir("s-new")
+            .join("speaker-corrections.yaml")
+            .exists());
+        let listed = list_workspace_corrections(&f.workspace, true);
+        assert_eq!(
+            listed.corrections[0].correction.status,
+            minutes_core::workspace::CorrectionStatus::Pending
+        );
+
+        // No capture holds the lock: nothing is decided.
+        let stopped = decide_workspace_correction(
+            &f.workspace,
+            false,
+            &CorrectionDecisionRequest {
+                session_id: "s-new".into(),
+                id: "c1".into(),
+                decision: CorrectionVerdict::Confirm,
+            },
+        );
+        assert!(stopped.is_err());
+
+        let restricted = HarnessWorkspace::new(
+            f.workspace.root().to_path_buf(),
+            f._dir.path().join("meetings"),
+            f._dir.path().join("private"),
+        )
+        .with_restriction_probe(|| true);
+        let refused = decide_workspace_correction(
+            &restricted,
+            true,
+            &CorrectionDecisionRequest {
+                session_id: "s-new".into(),
+                id: "c1".into(),
+                decision: CorrectionVerdict::Confirm,
+            },
+        );
+        assert_eq!(refused.unwrap_err(), RESTRICTED_NOTICE);
+        assert!(!f
+            .workspace
+            .recovery_dir("s-new")
+            .join("speaker-corrections.yaml")
+            .exists());
+
+        let request: CorrectionDecisionRequest =
+            serde_json::from_str(r#"{"session_id":"s-new","id":"c1","decision":"dismiss"}"#)
+                .unwrap();
+        assert_eq!(request.decision, CorrectionVerdict::Dismiss);
+    }
+
+    #[test]
+    fn list_artifacts_returns_regular_files_only() {
+        let f = fixture();
+        open_session(&f.workspace, "s-art");
+        let dir = f.workspace.path(ARTIFACTS_DIR);
+        std::fs::create_dir_all(dir.join("drafts")).unwrap();
+        std::fs::write(dir.join("clip-0125.WAV"), b"RIFF0000").unwrap();
+        std::fs::write(dir.join("drafts").join("email.md"), "Hi Sarah").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        let outside = f._dir.path().join("outside.txt");
+        std::fs::write(&outside, "not an artifact").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("linked.txt")).unwrap();
+
+        let listed = list_workspace_artifacts(&f.workspace, true);
+        assert!(listed.is_active);
+        assert_eq!(listed.session_id.as_deref(), Some("s-art"));
+        let names: Vec<(&str, &str, u64, bool)> = listed
+            .artifacts
+            .iter()
+            .map(|a| (a.name.as_str(), a.relative_path.as_str(), a.bytes, a.is_wav))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("clip-0125.WAV", "clip-0125.WAV", 8, true),
+                ("email.md", "drafts/email.md", 8, false),
+            ]
+        );
+        assert!(listed.artifacts[1].absolute_path.ends_with(&format!(
+            "artifacts{}drafts{}email.md",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_artifacts_never_follows_a_swapped_in_artifacts_symlink() {
+        let f = fixture();
+        open_session(&f.workspace, "s-art");
+        let outside = f._dir.path().join("home-like");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("id_rsa"), "private").unwrap();
+        let dir = f.workspace.path(ARTIFACTS_DIR);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        let listed = list_workspace_artifacts(&f.workspace, true);
+        assert!(listed.is_active);
+        assert!(listed.artifacts.is_empty());
+    }
+
+    #[test]
+    fn list_artifacts_is_hidden_when_inactive_stale_or_restricted() {
+        let f = fixture();
+        assert_eq!(
+            list_workspace_artifacts(&f.workspace, true),
+            WorkspaceArtifacts::default()
+        );
+        open_session(&f.workspace, "s-art");
+        std::fs::write(f.workspace.path(ARTIFACTS_DIR).join("plan.md"), "plan").unwrap();
+        assert_eq!(
+            list_workspace_artifacts(&f.workspace, false),
+            WorkspaceArtifacts::default()
+        );
+        let restricted = HarnessWorkspace::new(
+            f.workspace.root().to_path_buf(),
+            f._dir.path().join("meetings"),
+            f._dir.path().join("private"),
+        )
+        .with_restriction_probe(|| true);
+        let hidden = list_workspace_artifacts(&restricted, true);
+        assert_eq!(
+            hidden,
+            WorkspaceArtifacts {
+                is_restricted: true,
+                ..WorkspaceArtifacts::default()
+            }
+        );
+        assert!(!serde_json::to_string(&hidden).unwrap().contains("plan.md"));
     }
 }

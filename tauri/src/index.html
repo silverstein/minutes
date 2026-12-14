@@ -4865,6 +4865,118 @@
       margin-top: 8px;
     }
 
+    /* RFC 0009 v0.43: speaker proposals and session artifacts. Stacked
+       vertically so the ~360px docked panel never squeezes a column. */
+    .live-doc-review-note {
+      margin-bottom: 10px;
+    }
+
+    .live-doc-review-warning,
+    .live-doc-review-error {
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-radius: var(--radius);
+      font-size: var(--text-xs);
+      line-height: 1.45;
+    }
+
+    .live-doc-review-warning {
+      border: 1px solid var(--orange-border);
+      background: var(--orange-tint-soft);
+      color: var(--text);
+    }
+
+    .live-doc-review-warning ul {
+      margin: 4px 0 0;
+      padding-left: 16px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
+    .live-doc-review-error {
+      border: 1px solid var(--red-border-strong);
+      color: var(--red);
+    }
+
+    .live-doc-review-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .live-doc-review-mapping {
+      font-size: var(--text-sm);
+      color: var(--text);
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .live-doc-review-label,
+    .live-doc-artifact-name {
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      overflow-wrap: anywhere;
+    }
+
+    .live-doc-review-label {
+      color: var(--text-secondary);
+    }
+
+    .live-doc-review-meta,
+    .live-doc-artifact-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 6px;
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+    }
+
+    .live-doc-review-evidence {
+      margin: 0;
+      padding: 4px 0 4px 10px;
+      border-left: 2px solid var(--border);
+      color: var(--text-secondary);
+      font-size: var(--text-xs);
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .live-doc-review-actions {
+      flex-wrap: wrap;
+    }
+
+    .live-doc-pill[data-kind="pending"] {
+      border-color: var(--orange-border);
+      background: var(--orange-tint-soft);
+      color: var(--orange);
+    }
+
+    .live-doc-pill[data-kind="confirmed"] {
+      border-color: var(--accent-border-strong);
+      color: var(--accent);
+    }
+
+    .live-doc-pill[data-kind="dismissed"] {
+      color: var(--text-tertiary);
+    }
+
+    .live-doc-artifact-name {
+      color: var(--text);
+    }
+
+    .live-doc-artifact-meta .btn {
+      margin-left: auto;
+    }
+
+    .live-doc-artifact-note {
+      margin-top: 8px;
+    }
+
     .live-doc-workspace-restricted {
       margin-bottom: 16px;
       padding: 10px 14px;
@@ -8224,6 +8336,26 @@
               </div>
               <textarea class="live-doc-workspace-editor" id="live-doc-workspace-editor" spellcheck="true" aria-label="Shared notes, saved to live/notes.md" placeholder="Notes typed here save to live/notes.md. Agents attached with minutes room edit the same file."></textarea>
               <div class="live-doc-empty-line">Trusted Local: agents you attach run with your permissions. Overlapping edits are kept in ~/.minutes/recovery.</div>
+            </div>
+
+            <div class="live-doc-section" id="live-doc-workspace-corrections-section" hidden>
+              <div class="live-doc-workspace-head">
+                <div class="live-doc-section-title">Speaker Proposals · live/corrections</div>
+                <span class="live-doc-pill" id="live-doc-workspace-corrections-count" role="status" aria-live="polite"></span>
+              </div>
+              <div class="live-doc-empty-line live-doc-review-note">Confirming updates live/speakers.yaml only — transcript stays unchanged and no voiceprint is enrolled.</div>
+              <div class="live-doc-review-warning" id="live-doc-workspace-corrections-invalid" role="status" hidden></div>
+              <div class="live-doc-review-error" id="live-doc-workspace-corrections-error" role="alert" hidden></div>
+              <div class="live-doc-stack" id="live-doc-workspace-corrections-list"></div>
+            </div>
+
+            <div class="live-doc-section" id="live-doc-workspace-artifacts-section" hidden>
+              <div class="live-doc-workspace-head">
+                <div class="live-doc-section-title">Session Artifacts · live/artifacts</div>
+                <span class="live-doc-pill" id="live-doc-workspace-artifacts-count"></span>
+              </div>
+              <div class="live-doc-stack" id="live-doc-workspace-artifacts-list"></div>
+              <div class="live-doc-empty-line live-doc-artifact-note">Files agents create here are saved privately when the call stops.</div>
             </div>
 
             <div class="live-doc-autopilot-bar" id="live-doc-autopilot-bar">

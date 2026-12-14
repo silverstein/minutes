@@ -2363,10 +2363,21 @@ fn non_restricted_meeting(content: &str) -> Option<crate::markdown::Frontmatter>
 }
 
 /// A display name worth a view: one line, bounded, not a diarization
-/// placeholder such as `SPEAKER_01` or `Unknown`.
+/// placeholder such as `SPEAKER_01` or `Unknown`, and not numeric/timestamp/prose
+/// noise imported from messy frontmatter.
 fn clean_person_name(raw: &str) -> Option<String> {
     let name = single_line(raw);
     if name.is_empty() || name.len() > MAX_LABEL_LEN {
+        return None;
+    }
+    let first = name.chars().next()?;
+    if !first.is_alphabetic() {
+        return None;
+    }
+    if name.contains(':') {
+        return None;
+    }
+    if !name.contains('@') && name.split_whitespace().count() > 5 {
         return None;
     }
     let lower = name.to_lowercase();
@@ -4061,5 +4072,29 @@ mod tests {
             restricted.live_artifacts("sess-1"),
             Err(WorkspaceError::Restricted)
         ));
+    }
+
+    #[test]
+    fn clean_person_name_filters_numeric_timestamp_and_prose_noise() {
+        assert_eq!(
+            clean_person_name("Sarah Chen").as_deref(),
+            Some("Sarah Chen")
+        );
+        assert_eq!(
+            clean_person_name("jordan@acme.com").as_deref(),
+            Some("jordan@acme.com")
+        );
+        assert_eq!(clean_person_name("小林").as_deref(), Some("小林"));
+        assert_eq!(clean_person_name("000"), None);
+        assert_eq!(clean_person_name("~15 Years In The Space"), None);
+        assert_eq!(
+            clean_person_name("13:22-26:36 blank or black screens"),
+            None
+        );
+        assert_eq!(
+            clean_person_name("a few others appear only as initials"),
+            None
+        );
+        assert_eq!(clean_person_name("SPEAKER_01"), None);
     }
 }

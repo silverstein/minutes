@@ -609,7 +609,10 @@ pub fn slice_wav(source: &Path, range: ClipRange, out: &Path) -> Result<ClipRepo
             });
         }
         writer.finalize().map_err(wav_err(&tmp))?;
-        fs::File::open(&tmp)
+        // Open with write access so `sync_all()` (`FlushFileBuffers`) succeeds on Windows.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
             .and_then(|file| file.sync_all())
             .map_err(io_err(&tmp))?;
         set_file_permissions_0600(&tmp);
@@ -954,24 +957,28 @@ mod tests {
         );
 
         // Restricted meeting: refused by path, by slug, and via its WAV.
-        let secret = config.output_dir.join("2026-12-02-board.md");
+        let restricted_meeting = config.output_dir.join("2026-12-02-board.md");
         fs::write(
-            &secret,
+            &restricted_meeting,
             "---\ntitle: Board\nsensitivity: restricted\n---\nx\n",
         )
         .unwrap();
-        write_wav(&secret.with_extension("wav"), 8_000, 1, 8_000);
+        write_wav(&restricted_meeting.with_extension("wav"), 8_000, 1, 8_000);
         for target in [
-            secret.to_str().unwrap().to_string(),
+            restricted_meeting.to_str().unwrap().to_string(),
             "board".to_string(),
-            secret.with_extension("wav").to_str().unwrap().to_string(),
+            restricted_meeting
+                .with_extension("wav")
+                .to_str()
+                .unwrap()
+                .to_string(),
         ] {
             assert!(
                 matches!(
                     resolve_source_in(&target, &config, &restricted_dir),
                     Err(ClipError::Restricted { .. })
                 ),
-                "{target} was not refused"
+                "restricted target was not refused"
             );
         }
         let no_capture = config.output_dir.join("2026-12-03-hr.md");

@@ -435,12 +435,16 @@ pub enum CorrectionsAction {
 
 /// Run a corrections action against the default workspace's active session.
 pub fn cmd_room_corrections(action: CorrectionsAction, config: &Config) -> Result<()> {
+    use std::io::Write as _;
+
     let deciding = !matches!(action, CorrectionsAction::List { .. });
     if deciding && !crate::assistant_policy_allows_restricted_content() {
         bail!("speaker corrections are confirmed or dismissed by a person, not under the active assistant policy");
     }
     let output = run_corrections(&HarnessWorkspace::for_config(config), &action)?;
-    println!("{output}");
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(output.as_bytes())?;
+    stdout.write_all(b"\n")?;
     Ok(())
 }
 
@@ -492,7 +496,7 @@ fn active_correction_session(workspace: &HarnessWorkspace) -> Result<String> {
 }
 
 fn render_corrections(list: &CorrectionList) -> String {
-    let mut out = format!("Speaker corrections for session {}:\n", list.session_id);
+    let mut out = String::from("Speaker corrections:\n");
     if list.corrections.is_empty() {
         out.push_str("  (none proposed in live/corrections/)\n");
     }

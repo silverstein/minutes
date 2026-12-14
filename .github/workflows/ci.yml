@@ -1107,6 +1107,7 @@ jobs:
           node scripts/test_dictation_history.mjs
           node scripts/test_voice_enrollment.mjs
           node --test scripts/test_live_meeting_doc.mjs
+          node --test scripts/test_workspace_notes.mjs
 
       - name: Verify Wayland shortcut picker swap
         run: node --test scripts/test_wayland_shortcuts.mjs

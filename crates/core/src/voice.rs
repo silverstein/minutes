@@ -154,6 +154,25 @@ pub fn db_path() -> PathBuf {
     base.join("voices.db")
 }
 
+/// Slugs of people with an active voice enrollment in the store at `path`.
+///
+/// Opens the database read-only and selects only the slug column, never an
+/// embedding, so declarative views can publish an "is enrolled" boolean
+/// without touching biometric data or migrating the store.
+pub fn enrolled_person_slugs(
+    path: &Path,
+) -> Result<std::collections::BTreeSet<String>, VoiceError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut stmt = conn.prepare("SELECT DISTINCT person_slug FROM voice_active_profiles")?;
+    let slugs = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(slugs)
+}
+
 pub fn open_db() -> Result<Connection, VoiceError> {
     open_db_at(&db_path())
 }

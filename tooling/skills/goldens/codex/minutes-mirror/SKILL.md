@@ -25,12 +25,15 @@ The point is not to roast you. The point is to give you a kind, evidence-based m
 
 ### Phase 0: Identify "you"
 
-Mirror needs to know which speaker label in the transcript is the user. Real transcripts use one of two formats:
+Mirror needs to know which speaker label in the transcript is the user. These examples show the supported formats.
 
 - **Enrolled users**: `[Mat 0:00] Hey there.` — first-name labels from voice enrollment
 - **Non-enrolled users**: `[SPEAKER_0 0:00] Hey there.` — generic labels from diarization
+- **Imported transcripts**: `**Alex**: Hello` or `Alex(00:01:22): Hello`. The timed form also accepts a full-width colon, as in `小林(00:01:22)：你好`.
 
-Either way, mirror needs to know which label maps to the user. Check sources in order:
+For languages without regular spaces between words, use speaker turns and timestamps. Whitespace-based word counts and talk ratios can be misleading.
+
+Check sources in order:
 
 **1. Enrolled voice profile:**
 ```bash

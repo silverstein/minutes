@@ -1254,6 +1254,60 @@ fn meeting_involves_person(path: &Path, person: &str) -> bool {
         })
 }
 
+fn artifact_citation(path: &Path) -> Citation {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("meeting");
+    Citation {
+        source_kind: CitationSourceKind::MeetingArtifact,
+        event_id: stem.to_string(),
+    }
+}
+
+/// Build cited prior-meeting context cards using full-text topic search,
+/// optionally scoped to `person`.
+///
+/// Never reads `sensitivity: restricted` meetings: delegates exclusively to
+/// [`crate::search::search`] with default non-restricted filters.
+pub fn build_topic_search_prep_cards(
+    config: &Config,
+    topic: &str,
+    person: Option<&str>,
+    limit: usize,
+) -> Result<Vec<MemoryPrepCard>, crate::error::SearchError> {
+    let cap = limit.clamp(1, 20);
+    let query = topic.trim();
+    if query.is_empty() || !config.output_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let person_clean = person.map(str::trim).filter(|s| !s.is_empty());
+    let filters = crate::search::SearchFilters {
+        attendee: person_clean.map(str::to_string),
+        ..Default::default()
+    };
+    let mut cards: Vec<MemoryPrepCard> = Vec::new();
+    let mut seen_cites: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for hit in crate::search::search(query, config, &filters)? {
+        if cards.len() >= cap {
+            break;
+        }
+        let cite = artifact_citation(&hit.path);
+        if !seen_cites.insert(cite.event_id.clone()) {
+            continue;
+        }
+        let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clipped: String = snippet.chars().take(120).collect();
+        cards.push(MemoryPrepCard {
+            text: format!("Prior meeting ({} · {}): {}", hit.date, hit.title, clipped),
+            citations: vec![cite],
+            propose_question: false,
+        });
+    }
+    Ok(cards)
+}
+
 /// Build cited pre-call memory cards from policy-authorized meetings in
 /// `config.output_dir`.
 ///
@@ -1276,16 +1330,15 @@ pub fn build_memory_prep_cards(
         return Ok(cards);
     }
 
-    let artifact_citation = |path: &Path| -> Citation {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("meeting");
-        Citation {
-            source_kind: CitationSourceKind::MeetingArtifact,
-            event_id: stem.to_string(),
+    let mut person_match_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
+    let mut involves_person_cached = |path: &Path, person: &str| -> bool {
+        if let Some(&cached) = person_match_cache.get(path) {
+            return cached;
         }
+        let matched = meeting_involves_person(path, person);
+        person_match_cache.insert(path.to_path_buf(), matched);
+        matched
     };
 
     // 1. Unresolved decision contradictions -> advice card + proposed question.
@@ -1298,16 +1351,16 @@ pub fn build_memory_prep_cards(
                 continue;
             }
             let matching_previous: Vec<_> = if let Some(person) = person_clean {
-                if !meeting_involves_person(&conflict.latest.path, person) {
+                if !involves_person_cached(&conflict.latest.path, person) {
                     continue;
                 }
                 let prevs: Vec<_> = conflict
                     .previous
                     .iter()
                     .filter(|p| {
-                        meeting_involves_person(&p.path, person)
-                            && p.path != conflict.latest.path
+                        p.path != conflict.latest.path
                             && p.date != conflict.latest.date
+                            && involves_person_cached(&p.path, person)
                             && !crate::search::decisions_effectively_same(
                                 &conflict.latest.what,
                                 &p.what,
@@ -1403,26 +1456,20 @@ pub fn build_memory_prep_cards(
     // 3. Prior meeting context when a topic query was supplied.
     if cards.len() < cap {
         if let Some(query) = topic_clean {
-            let filters = crate::search::SearchFilters {
-                attendee: person_clean.map(str::to_string),
-                ..Default::default()
-            };
-            if let Ok(hits) = crate::search::search(query, config, &filters) {
-                for hit in hits {
+            if let Ok(topic_cards) = build_topic_search_prep_cards(config, query, person_clean, cap)
+            {
+                for card in topic_cards {
                     if cards.len() >= cap {
                         break;
                     }
-                    let cite = artifact_citation(&hit.path);
-                    if cards.iter().any(|c| c.citations.contains(&cite)) {
+                    if card
+                        .citations
+                        .iter()
+                        .any(|cite| cards.iter().any(|c| c.citations.contains(cite)))
+                    {
                         continue;
                     }
-                    let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let clipped: String = snippet.chars().take(120).collect();
-                    cards.push(MemoryPrepCard {
-                        text: format!("Prior meeting ({} · {}): {}", hit.date, hit.title, clipped),
-                        citations: vec![cite],
-                        propose_question: false,
-                    });
+                    cards.push(card);
                 }
             }
         }
@@ -3322,5 +3369,41 @@ mod tests {
             .try_acquire_autopilot_lease("desktop", Some("sess-ap"))
             .unwrap();
         assert_eq!(lease2.info().source, "desktop");
+    }
+
+    #[test]
+    fn build_topic_search_prep_cards_scopes_to_person_and_excludes_restricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings = dir.path().join("meetings");
+        fs::create_dir_all(&meetings).unwrap();
+
+        fs::write(
+            meetings.join("2026-04-01-origin-public.md"),
+            "---\ntitle: Origin Ventures Intro\ntype: meeting\ndate: 2026-04-01T10:00:00Z\nduration: 30m\nattendees:\n  - Brent Hill\n---\n\nDiscussed Origin Ventures seed thesis and X1 demo.\n",
+        )
+        .unwrap();
+        fs::write(
+            meetings.join("2026-04-02-origin-restricted.md"),
+            "---\ntitle: Origin Ventures Private Terms\ntype: meeting\ndate: 2026-04-02T10:00:00Z\nduration: 15m\nsensitivity: restricted\nattendees:\n  - Brent Hill\n---\n\nConfidential Origin Ventures term sheet details.\n",
+        )
+        .unwrap();
+
+        let config = Config {
+            output_dir: meetings,
+            ..Default::default()
+        };
+
+        let cards =
+            build_topic_search_prep_cards(&config, "Origin Ventures", Some("Brent Hill"), 5)
+                .unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].text.contains("Origin Ventures Intro"));
+        assert!(!cards[0].text.contains("Private Terms"));
+        assert_eq!(cards[0].citations[0].event_id, "2026-04-01-origin-public");
+
+        let unrelated =
+            build_topic_search_prep_cards(&config, "Origin Ventures", Some("Nobody Else"), 5)
+                .unwrap();
+        assert!(unrelated.is_empty());
     }
 }

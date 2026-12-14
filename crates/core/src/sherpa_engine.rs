@@ -708,6 +708,7 @@ pub(crate) fn transcribe_segments_with_recognizer(
     let mut segments = Vec::new();
     for range in ranges {
         let window = &samples[range.decode_start..range.decode_end];
+        crate::sherpa_plugin::validate_decode_window(SAMPLE_RATE as u32, window.len())?;
         let start_ms = range.speech_start as u64 * 1000 / SAMPLE_RATE as u64;
         let text = recognizer.transcribe(16_000, window)?.trim().to_string();
         if !text.is_empty() {
@@ -742,6 +743,7 @@ pub(crate) fn transcribe_timed_segments_with_recognizer(
     let mut text_mismatches = 0usize;
     for range in ranges {
         let window = &samples[range.decode_start..range.decode_end];
+        crate::sherpa_plugin::validate_decode_window(SAMPLE_RATE as u32, window.len())?;
         let start_ms = range.speech_start as u64 * 1000 / SAMPLE_RATE as u64;
         let decode_offset_secs = range.decode_start as f64 / SAMPLE_RATE as f64;
         let window_duration_secs = window.len() as f64 / SAMPLE_RATE as f64;
@@ -1120,6 +1122,16 @@ mod tests {
                 .all(|range| range.decode_end - range.decode_start
                     <= SHERPA_MAX_REGION_SAMPLES + SHERPA_MIN_SPLIT_SEGMENT_SAMPLES),
             "chained sub-second regions must never exceed the decode window cap"
+        );
+        assert!(
+            ranges.iter().all(|range| {
+                crate::sherpa_plugin::validate_decode_window(
+                    SAMPLE_RATE as u32,
+                    range.decode_end - range.decode_start,
+                )
+                .is_ok()
+            }),
+            "every segmented decode window must satisfy the hard pre-decode guard"
         );
     }
 }

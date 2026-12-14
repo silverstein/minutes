@@ -320,6 +320,32 @@ pub struct PluginRecognizer {
 // inside the recognizer at once.
 unsafe impl Send for PluginRecognizer {}
 
+/// Hard safety ceiling on a single Sherpa/Parakeet decode window in seconds.
+///
+/// Parakeet TDT's encoder uses relative positional encodings with a 5,000-frame
+/// (~400 s at 16 kHz) ceiling; feeding a longer window triggers an uncaught
+/// C++ `Ort::Exception` inside ONNX Runtime that aborts the worker process.
+/// Normal VAD segmentation caps windows around 25-30 s, so 360 s gives ample
+/// headroom while converting any future segmentation regression into a clean,
+/// recoverable Rust `Err`.
+pub const SHERPA_HARD_MAX_DECODE_SECS: usize = 360;
+
+/// Reject invalid sample rates or decode windows that exceed
+/// [`SHERPA_HARD_MAX_DECODE_SECS`] before crossing the C FFI boundary.
+pub fn validate_decode_window(sample_rate: u32, sample_count: usize) -> Result<(), String> {
+    if sample_rate == 0 {
+        return Err("sherpa decode window has invalid sample rate 0".to_string());
+    }
+    let max_samples = (sample_rate as u64).saturating_mul(SHERPA_HARD_MAX_DECODE_SECS as u64);
+    if (sample_count as u64) > max_samples {
+        let secs = sample_count as f64 / sample_rate as f64;
+        return Err(format!(
+            "sherpa decode window too long ({secs:.1}s exceeds {SHERPA_HARD_MAX_DECODE_SECS}s safety limit); refusing FFI decode to prevent ONNX Runtime abort"
+        ));
+    }
+    Ok(())
+}
+
 impl PluginRecognizer {
     /// Load the parakeet model in `model_dir` through the plugin.
     pub fn new(model_dir: &Path, config: &Config) -> Result<Self, String> {
@@ -347,6 +373,7 @@ impl PluginRecognizer {
 
     /// Transcribe 16 kHz mono f32 samples.
     pub fn transcribe(&mut self, sample_rate: u32, samples: &[f32]) -> Result<String, String> {
+        validate_decode_window(sample_rate, samples.len())?;
         // SAFETY: `handle` came from the plugin and is still alive; `samples`
         // is a valid slice for its length.
         let raw = unsafe {
@@ -371,6 +398,7 @@ impl PluginRecognizer {
         sample_rate: u32,
         samples: &[f32],
     ) -> Result<TimedTranscription, String> {
+        validate_decode_window(sample_rate, samples.len())?;
         let Some(transcribe_timed) = self.api.transcribe_timed else {
             return Ok(TimedTranscription {
                 text: self.transcribe(sample_rate, samples)?,
@@ -572,6 +600,27 @@ mod tests {
         assert!(
             error.contains(&fake.display().to_string()),
             "error should name the file it tried: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_decode_window_accepts_bounded_windows_and_rejects_oversized_or_zero_rate() {
+        assert!(validate_decode_window(16_000, 0).is_ok());
+        assert!(validate_decode_window(16_000, 16_000 * 30).is_ok());
+        assert!(validate_decode_window(16_000, 16_000 * SHERPA_HARD_MAX_DECODE_SECS).is_ok());
+
+        let oversized = validate_decode_window(16_000, 16_000 * (SHERPA_HARD_MAX_DECODE_SECS + 1))
+            .expect_err("window past hard max must be rejected before FFI");
+        assert!(
+            oversized.contains("safety limit"),
+            "unexpected error: {oversized}"
+        );
+
+        let zero_rate = validate_decode_window(0, 16_000)
+            .expect_err("zero sample rate must be rejected before FFI");
+        assert!(
+            zero_rate.contains("sample rate"),
+            "unexpected error: {zero_rate}"
         );
     }
 

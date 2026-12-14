@@ -6,6 +6,7 @@
 //! promotion targets to the configured meetings directory.
 
 use chrono::Utc;
+use minutes_core::config::IdentityConfig;
 use minutes_core::events;
 use minutes_core::live_strategist::{
     current_live_transcript_init_policy, is_live_transcript_allowed_for_doc, live_transcript_owner,
@@ -15,8 +16,9 @@ use minutes_core::live_strategist::{
     StrategistError, StrategistRunOptions, StrategistRunReport,
 };
 use minutes_core::meeting_doc::{
-    build_memory_prep_cards, AutopilotLease, MeetingDoc, MeetingDocError, MeetingDocStore,
-    MemoryPrepCard, SectionKind, TranscriptInitPolicy, UserDecisionAction,
+    build_memory_prep_cards, build_topic_search_prep_cards, AutopilotLease, MeetingDoc,
+    MeetingDocError, MeetingDocStore, MemoryPrepCard, SectionKind, TranscriptInitPolicy,
+    UserDecisionAction,
 };
 use minutes_core::ollama::CancelToken;
 use minutes_core::pid;
@@ -63,6 +65,8 @@ pub struct MeetingDocPrepResponse {
     pub advice_added: usize,
     pub questions_proposed: usize,
     pub skipped_duplicates: usize,
+    #[serde(default)]
+    pub prep_people: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +167,95 @@ fn push_unique_cards(
     }
 }
 
+fn normalize_identity_slug(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .replace('_', "-")
+}
+
+/// True iff `candidate` (e.g. a calendar attendee name or `Name <email>`)
+/// unambiguously refers to the local user configured in `[identity]`.
+fn is_self_attendee(candidate: &str, identity: &IdentityConfig) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let mut self_exact: HashSet<String> = HashSet::new();
+    let mut self_slugs: HashSet<String> = HashSet::new();
+    let mut add_self = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() {
+            self_exact.insert(t.to_ascii_lowercase());
+            self_slugs.insert(normalize_identity_slug(t));
+        }
+    };
+    if let Some(name) = identity.name.as_deref() {
+        add_self(name);
+    }
+    for alias in identity.all_user_aliases() {
+        add_self(&alias);
+    }
+    if self_exact.is_empty() {
+        return false;
+    }
+
+    // Parse optional "Display Name <email@domain>" shape.
+    let (display_part, email_part) = if let Some((before, rest)) = trimmed.split_once('<') {
+        let email = rest
+            .split_once('>')
+            .map(|(addr, _)| addr.trim())
+            .filter(|s| !s.is_empty());
+        (before.trim().trim_matches('"'), email)
+    } else {
+        (trimmed, None)
+    };
+
+    let matches_token = |tok: &str| -> bool {
+        let lower = tok.trim().to_ascii_lowercase();
+        !lower.is_empty()
+            && (self_exact.contains(&lower)
+                || self_slugs.contains(&normalize_identity_slug(&lower)))
+    };
+
+    if matches_token(trimmed)
+        || matches_token(display_part)
+        || email_part.is_some_and(matches_token)
+    {
+        return true;
+    }
+
+    // Match "<alias-first> <identity-last>" (e.g. name="Mat Silverstein",
+    // aliases=["Mathieu"] -> calendar attendee "Mathieu Silverstein") without
+    // collapsing unrelated people who share only a first or last name.
+    if let Some(id_name) = identity.name.as_deref() {
+        let id_parts: Vec<&str> = id_name.split_whitespace().collect();
+        let cand_parts: Vec<&str> = display_part.split_whitespace().collect();
+        if id_parts.len() >= 2 && cand_parts.len() >= 2 {
+            let id_last = id_parts[id_parts.len() - 1].to_ascii_lowercase();
+            let cand_last = cand_parts[cand_parts.len() - 1].to_ascii_lowercase();
+            if id_last == cand_last {
+                let cand_first = cand_parts[0].to_ascii_lowercase();
+                let id_first = id_parts[0].to_ascii_lowercase();
+                if cand_first == id_first {
+                    return true;
+                }
+                if identity.aliases.iter().any(|alias| {
+                    let parts: Vec<&str> = alias.split_whitespace().collect();
+                    parts.len() == 1 && parts[0].eq_ignore_ascii_case(&cand_first)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn prep_in_store(
     store: &MeetingDocStore,
     config: &Config,
@@ -178,23 +271,28 @@ fn prep_in_store(
     let clean_topic = topic
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    let from_people_list = people
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|s| !s.trim().is_empty()));
     let mut clean_people: Vec<String> = Vec::new();
     let mut seen_people: HashSet<String> = HashSet::new();
     if let Some(p) = person
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
     {
-        if seen_people.insert(p.to_ascii_lowercase()) {
+        if (!from_people_list || !is_self_attendee(&p, &config.identity))
+            && seen_people.insert(p.to_ascii_lowercase())
+        {
             clean_people.push(p);
         }
     }
-    let from_people_list = people
-        .as_ref()
-        .is_some_and(|list| list.iter().any(|s| !s.trim().is_empty()));
     if let Some(list) = people {
         for raw in list {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen_people.insert(trimmed.to_ascii_lowercase()) {
+            if !trimmed.is_empty()
+                && !is_self_attendee(trimmed, &config.identity)
+                && seen_people.insert(trimmed.to_ascii_lowercase())
+            {
                 clean_people.push(trimmed.to_string());
                 if clean_people.len() >= 6 {
                     break;
@@ -204,8 +302,14 @@ fn prep_in_store(
     }
     let bounded_limit = limit.unwrap_or(6).clamp(1, 20);
 
-    // Ensure a live doc exists before seeding memory cards so Prep works in one click.
-    if matches!(store.load(None), Err(MeetingDocError::NotFound)) {
+    // Ensure an active unfrozen live doc exists before seeding memory cards so
+    // Prep works in one click even after a prior finished call froze the old doc.
+    let needs_fresh_doc = match store.load(None) {
+        Err(MeetingDocError::NotFound) => true,
+        Ok(existing) => existing.frozen,
+        Err(err) => return Err(err.to_string()),
+    };
+    if needs_fresh_doc {
         let auto_title = clean_title.or_else(|| match (&clean_topic, clean_people.first()) {
             (Some(t), Some(p)) => Some(format!("{t} · {p}")),
             (Some(t), None) => Some(t.clone()),
@@ -219,9 +323,20 @@ fn prep_in_store(
     let mut seen_cards: HashSet<(bool, String)> = HashSet::new();
 
     if clean_people.is_empty() {
-        let batch = build_memory_prep_cards(config, clean_topic.as_deref(), None, bounded_limit)
-            .map_err(|e| e.to_string())?;
-        push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+        if from_people_list {
+            // Calendar attendees only contained the local user; search by topic
+            // alone (if supplied) without dumping global unrelated conflicts.
+            if let Some(topic_str) = clean_topic.as_deref() {
+                let batch = build_topic_search_prep_cards(config, topic_str, None, bounded_limit)
+                    .map_err(|e| e.to_string())?;
+                push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+            }
+        } else {
+            let batch =
+                build_memory_prep_cards(config, clean_topic.as_deref(), None, bounded_limit)
+                    .map_err(|e| e.to_string())?;
+            push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
+        }
     } else if clean_people.len() == 1 && !from_people_list {
         let batch = build_memory_prep_cards(
             config,
@@ -233,8 +348,8 @@ fn prep_in_store(
         push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
     } else {
         // Multi-attendee / calendar prep: scope every lookup to the named
-        // attendees so a call with someone who has no prior history never
-        // pulls in unrelated global decision conflicts.
+        // non-self attendees so a call with someone who has no prior history
+        // never pulls in unrelated global decision conflicts.
         for attendee in &clean_people {
             if cards.len() >= bounded_limit {
                 break;
@@ -244,16 +359,18 @@ fn prep_in_store(
                     .map_err(|e| e.to_string())?;
             push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
         }
+        // Pass 2 runs topic-only search (never re-scanning conflicts/actions).
         if let Some(topic_str) = clean_topic.as_deref() {
             for attendee in &clean_people {
-                if cards.len() >= bounded_limit {
+                let remaining = bounded_limit.saturating_sub(cards.len());
+                if remaining == 0 {
                     break;
                 }
-                let batch = build_memory_prep_cards(
+                let batch = build_topic_search_prep_cards(
                     config,
-                    Some(topic_str),
+                    topic_str,
                     Some(attendee.as_str()),
-                    bounded_limit,
+                    remaining,
                 )
                 .map_err(|e| e.to_string())?;
                 push_unique_cards(&mut cards, &mut seen_cards, batch, bounded_limit);
@@ -269,6 +386,7 @@ fn prep_in_store(
         advice_added: prep.advice_added,
         questions_proposed: prep.questions_proposed,
         skipped_duplicates: prep.skipped_duplicates,
+        prep_people: clean_people,
     })
 }
 
@@ -348,37 +466,47 @@ fn undo_promote_in_store(
 }
 
 #[tauri::command]
-pub fn cmd_meeting_doc_get() -> Result<Option<MeetingDoc>, String> {
-    load_optional(&MeetingDocStore::default_store())
+pub async fn cmd_meeting_doc_get() -> Result<Option<MeetingDoc>, String> {
+    tauri::async_runtime::spawn_blocking(move || load_optional(&MeetingDocStore::default_store()))
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn cmd_meeting_doc_init(
+pub async fn cmd_meeting_doc_init(
     title: Option<String>,
     session_id: Option<String>,
 ) -> Result<MeetingDoc, String> {
-    let store = MeetingDocStore::default_store();
-    init_in_store(&store, title, session_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = MeetingDocStore::default_store();
+        init_in_store(&store, title, session_id)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn cmd_meeting_doc_prep(
+pub async fn cmd_meeting_doc_prep(
     title: Option<String>,
     topic: Option<String>,
     person: Option<String>,
     people: Option<Vec<String>>,
     limit: Option<usize>,
 ) -> Result<MeetingDocPrepResponse, String> {
-    let config = Config::load();
-    prep_in_store(
-        &MeetingDocStore::default_store(),
-        &config,
-        title,
-        topic,
-        person,
-        people,
-        limit,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = Config::load();
+        prep_in_store(
+            &MeetingDocStore::default_store(),
+            &config,
+            title,
+            topic,
+            person,
+            people,
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -590,21 +718,29 @@ fn set_agent_grant(
 }
 
 #[tauri::command]
-pub fn cmd_meeting_doc_promote(
+pub async fn cmd_meeting_doc_promote(
     path: String,
     dry_run: bool,
 ) -> Result<MeetingDocPromoteResponse, String> {
-    let config = Config::load();
-    promote_in_store(&MeetingDocStore::default_store(), &config, &path, dry_run)
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = Config::load();
+        promote_in_store(&MeetingDocStore::default_store(), &config, &path, dry_run)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn cmd_meeting_doc_undo_promote(
+pub async fn cmd_meeting_doc_undo_promote(
     path: String,
     previous_approved_block: Option<String>,
 ) -> Result<bool, String> {
-    let config = Config::load();
-    undo_promote_in_store(&config, &path, previous_approved_block.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = Config::load();
+        undo_promote_in_store(&config, &path, previous_approved_block.as_deref())
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1678,5 +1814,133 @@ mod tests {
             grants.warnings[0].suggestion.as_deref(),
             Some("live_doc.decisions")
         );
+    }
+
+    #[test]
+    fn prep_starts_fresh_doc_when_previous_doc_is_frozen() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-12-01-origin.md"),
+            "---\ntitle: Origin Ventures Intro\ntype: meeting\ndate: 2026-12-01T10:00:00Z\nduration: 30m\nattendees:\n  - Brent Hill\n---\n\nDiscussed Origin Ventures seed thesis.\n",
+        )
+        .unwrap();
+
+        let store = test_store(dir.path());
+        init_in_store(
+            &store,
+            Some("Jerry Fetta: Review".into()),
+            Some("old-call".into()),
+        )
+        .unwrap();
+        store.freeze(None).unwrap();
+        assert!(store.load(None).unwrap().frozen);
+
+        let config = Config {
+            output_dir: meetings_dir,
+            ..Default::default()
+        };
+
+        let prep = prep_in_store(
+            &store,
+            &config,
+            Some("X1 x Origin Ventures".into()),
+            Some("Origin Ventures".into()),
+            Some("Brent Hill".into()),
+            Some(vec!["Brent Hill".into()]),
+            Some(6),
+        )
+        .expect("prepping over a frozen doc must start a fresh unfrozen doc");
+
+        assert!(!prep.doc.frozen);
+        assert_eq!(prep.doc.title.as_deref(), Some("X1 x Origin Ventures"));
+        assert_eq!(prep.advice_added, 1);
+        assert_eq!(prep.prep_people, vec!["Brent Hill".to_string()]);
+    }
+
+    #[test]
+    fn prep_filters_self_identity_from_calendar_attendees_and_avoids_self_corpus_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let meetings_dir = dir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).unwrap();
+
+        // Two unrelated meetings involving the user (Mat/Mathieu) with a conflict.
+        std::fs::write(
+            meetings_dir.join("2026-11-01-mat-1.md"),
+            "---\ntitle: Internal Pricing\ntype: meeting\ndate: 2026-11-01T10:00:00Z\nduration: 20m\nattendees:\n  - Mathieu Silverstein\ndecisions:\n  - text: \"Price X1 at $99/month\"\n    topic: pricing\n---\n\nInternal pricing note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-11-10-mat-2.md"),
+            "---\ntitle: Internal Pricing 2\ntype: meeting\ndate: 2026-11-10T10:00:00Z\nduration: 20m\nattendees:\n  - Mathieu Silverstein\ndecisions:\n  - text: \"Price X1 at $49/month\"\n    topic: pricing\n---\n\nRevised pricing note.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            meetings_dir.join("2026-12-01-origin.md"),
+            "---\ntitle: Origin Ventures Follow-up\ntype: meeting\ndate: 2026-12-01T10:00:00Z\nduration: 25m\nattendees:\n  - Mathieu Silverstein\n  - Brent Hill\n---\n\nOrigin Ventures wants a follow-up demo.\n",
+        )
+        .unwrap();
+
+        let store = test_store(dir.path());
+        let mut config = Config {
+            output_dir: meetings_dir,
+            ..Default::default()
+        };
+        config.identity = IdentityConfig {
+            name: Some("Mat Silverstein".into()),
+            email: Some("mat@x1.com".into()),
+            emails: vec!["mathieu@x1.com".into()],
+            aliases: vec!["Mathieu".into()],
+        };
+
+        assert!(is_self_attendee("Mat Silverstein", &config.identity));
+        assert!(is_self_attendee("Mathieu Silverstein", &config.identity));
+        assert!(is_self_attendee(
+            "Mathieu Silverstein <mat@x1.com>",
+            &config.identity
+        ));
+        assert!(!is_self_attendee("Jane Silverstein", &config.identity));
+        assert!(!is_self_attendee("Mathieu Dupont", &config.identity));
+        assert!(!is_self_attendee("Brent Hill", &config.identity));
+
+        // Calendar event where organizer (self) is first, followed by external attendee.
+        let prep = prep_in_store(
+            &store,
+            &config,
+            Some("X1 x Origin Ventures".into()),
+            Some("Origin Ventures".into()),
+            Some("Mathieu Silverstein".into()),
+            Some(vec!["Mathieu Silverstein".into(), "Brent Hill".into()]),
+            Some(6),
+        )
+        .unwrap();
+        assert_eq!(prep.prep_people, vec!["Brent Hill".to_string()]);
+        assert_eq!(
+            prep.questions_proposed, 0,
+            "self-only pricing conflict must not bleed into external attendee prep"
+        );
+        assert_eq!(prep.advice_added, 1);
+        assert!(prep.doc.advice.cards[0].text.contains("Origin Ventures"));
+
+        // Calendar event where ONLY self appears in attendees: falls back to topic search only.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = test_store(dir2.path());
+        let self_only = prep_in_store(
+            &store2,
+            &config,
+            Some("X1 x Origin Ventures".into()),
+            Some("Origin Ventures".into()),
+            Some("Mathieu Silverstein".into()),
+            Some(vec!["Mathieu Silverstein".into()]),
+            Some(6),
+        )
+        .unwrap();
+        assert!(self_only.prep_people.is_empty());
+        assert_eq!(self_only.questions_proposed, 0);
+        assert_eq!(self_only.advice_added, 1);
+        assert!(self_only.doc.advice.cards[0]
+            .text
+            .contains("Origin Ventures"));
     }
 }

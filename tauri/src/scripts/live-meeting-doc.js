@@ -82,9 +82,9 @@
   }
 
   function chooseDefaultPhase(doc) {
+    if (isCaptureActive()) return 'live';
     if (!doc) return 'prep';
     if (doc.frozen) return 'wrapup';
-    if (isCaptureActive()) return 'live';
     const hasPrep = (doc.advice?.cards?.length || 0) > 0;
     const hasOutline = Boolean((doc.outline?.body || '').trim());
     if (hasPrep && !hasOutline && pendingCount(doc) === 0) return 'prep';

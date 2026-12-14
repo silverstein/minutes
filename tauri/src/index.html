@@ -4734,9 +4734,16 @@
 
     .live-doc-header-actions {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
+    }
+
+    #live-doc-overlay .readiness-header {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
     }
 
     .live-doc-status {
@@ -4757,14 +4764,19 @@
     /* RFC 0009: live/notes.md shared with terminal harnesses. */
     .live-doc-workspace-head {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 6px 8px;
       margin-bottom: 10px;
     }
 
     .live-doc-workspace-head .live-doc-section-title {
       margin-bottom: 0;
+    }
+
+    .live-doc-workspace-pill {
+      white-space: nowrap;
     }
 
     .live-doc-workspace-pill[data-kind="synced"],
@@ -5091,9 +5103,9 @@
 
     .live-doc-autopilot-bar {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
       padding: 12px 14px;
       border-radius: 12px;
       border: 1px solid var(--border);

@@ -4998,9 +4998,10 @@
 
     .live-doc-nudge {
       display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 16px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+      padding: 10px 14px;
       background: var(--bg-elevated);
       border-bottom: 1px solid var(--border);
     }
@@ -5010,7 +5011,6 @@
     }
 
     .live-doc-nudge-info {
-      flex: 1;
       min-width: 0;
     }
 
@@ -5018,12 +5018,12 @@
       font-size: var(--text-sm);
       font-weight: 600;
       color: var(--text);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
     }
 
     .live-doc-nudge-sub {
+      margin-top: 2px;
       font-size: var(--text-xs);
       color: var(--text-secondary);
       line-height: 1.4;
@@ -5033,7 +5033,11 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      flex-shrink: 0;
+    }
+
+    .live-doc-nudge-actions .btn {
+      flex: 1;
+      justify-content: center;
     }
 
     .live-doc-grants-row {
@@ -5925,15 +5929,21 @@
     /* ── Upcoming meeting ── */
     .upcoming {
       display: none;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
-      padding: 10px 16px;
+      gap: 8px 10px;
+      padding: 10px 14px;
       background: var(--green-tint-soft);
       border-bottom: 1px solid var(--green-border);
     }
 
     .upcoming.active {
       display: flex;
+    }
+
+    .upcoming-info {
+      flex: 1 1 140px;
+      min-width: 0;
     }
 
     .upcoming-dismiss {

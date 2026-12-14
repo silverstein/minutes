@@ -340,7 +340,7 @@ Dictation clipboard behavior is platform-specific:
 
 | key | default | meaning |
 |---|---|---|
-| `post_record` | unset | Shell command run after each recording; transcript path appended as final arg |
+| `post_record` | unset | Shell command run after each recording; transcript path appended as final arg. See the [task tracker recipe](../integration/task-tracker.md) |
 | `post_dictation` | unset | Shell command run after each dictation; file path appended as final arg, JSON with the text on stdin. See the [post-dictation hook guide](../integration/post-dictation-hook.md) |
 
 Hooks run one at a time on a background queue and are killed after 5 minutes.

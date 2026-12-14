@@ -111,10 +111,10 @@ describe("meeting-doc SDK client", () => {
     expect(res.output).toContain("Proposed decision d1");
     expect(calls[0].args).toEqual([
       "doc",
-      "propose",
+      "write",
       "--section",
       "decisions",
-      "--expected-rev",
+      "--rev",
       "1",
       "--agent",
       "eve",

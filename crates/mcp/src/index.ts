@@ -9847,10 +9847,10 @@ registerTool(
 
     const args = [
       "doc",
-      "propose",
+      "write",
       "--section",
       section,
-      "--expected-rev",
+      "--rev",
       String(expected_rev),
       "--agent",
       agent,

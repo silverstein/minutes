@@ -1283,6 +1283,13 @@ fn run_with_partials_internal(
         if let Some(path) = snapshot.notes_snapshot.as_deref() {
             tracing::info!(notes = %path.display(), "live workspace notes snapshot saved");
         }
+        if let Some(dir) = snapshot.artifacts_dir.as_deref() {
+            tracing::info!(
+                artifacts = snapshot.artifacts.len(),
+                dir = %dir.display(),
+                "live workspace artifacts preserved"
+            );
+        }
     }
     // The activity ends here, before archival/batch processing, including errors.
     match live_result {

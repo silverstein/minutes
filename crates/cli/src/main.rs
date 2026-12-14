@@ -1180,6 +1180,9 @@ enum Commands {
     /// Open the harness workspace and launch your agent in it (plain terminal, Rex, or herdr)
     Room(Box<RoomCliArgs>),
 
+    /// Cut a WAV clip of a time range from a saved meeting's retained audio or a WAV file
+    Clip(Box<ClipCliArgs>),
+
     /// Open the Meeting Intelligence Dashboard in your browser
     Dashboard {
         /// Port to serve on (default: 3141)
@@ -2874,26 +2877,32 @@ fn main() -> Result<()> {
             format.as_deref(),
             include_current,
         ),
-        Commands::Room(args) => room::cmd_room(
-            room::RoomArgs {
-                host: room::HostSelection::parse(&args.host)?,
-                rex_session: args.rex_session,
-                label: args.label,
-                agent: args.agent,
-                no_agent: args.no_agent,
-                with_doc: args.doc,
-                doc_session: args.doc_session,
-                prep: args.prep,
-                prep_topic: args.prep_topic,
-                prep_person: args.prep_person,
-                cwd: args.cwd,
-                print_resume_rule: args.print_resume_rule,
-                print_path: args.print_path,
-                dry_run: args.dry_run,
-                json: args.json,
-            },
-            &config,
-        ),
+        Commands::Room(mut args) => match args.action.take() {
+            Some(RoomCliAction::Corrections { action }) => {
+                room::cmd_room_corrections(action, &config)
+            }
+            None => room::cmd_room(
+                room::RoomArgs {
+                    host: room::HostSelection::parse(&args.host)?,
+                    rex_session: args.rex_session,
+                    label: args.label,
+                    agent: args.agent,
+                    no_agent: args.no_agent,
+                    with_doc: args.doc,
+                    doc_session: args.doc_session,
+                    prep: args.prep,
+                    prep_topic: args.prep_topic,
+                    prep_person: args.prep_person,
+                    cwd: args.cwd,
+                    print_resume_rule: args.print_resume_rule,
+                    print_path: args.print_path,
+                    dry_run: args.dry_run,
+                    json: args.json,
+                },
+                &config,
+            ),
+        },
+        Commands::Clip(args) => cmd_clip(*args, &config),
         Commands::Dashboard { port, no_open } => dashboard::serve(&config, port, !no_open),
     };
 
@@ -3899,6 +3908,18 @@ fn cmd_record(
     // Snapshot `live/notes.md` against the session and retire `live/` before
     // post-call processing reads notes.
     let workspace_stop = workspace_guard.finish();
+    if let Some(snapshot) = workspace_stop.as_ref() {
+        if let (Some(dir), false) = (
+            snapshot.artifacts_dir.as_deref(),
+            snapshot.artifacts.is_empty(),
+        ) {
+            eprintln!(
+                "Preserved {} working artifact(s) from live/artifacts/ in {}",
+                snapshot.artifacts.len(),
+                dir.display()
+            );
+        }
+    }
     if let Err(error) = capture_result {
         status.report(program_status::State::Error, None, "Recording failed");
         let preserve_for_recovery = cleanup_failed_capture_state();
@@ -3912,11 +3933,13 @@ fn cmd_record(
     }
     status.report(program_status::State::Working, None, "Saving recording");
     let recording_finished_at = Local::now();
+    // Notes plus the preserved-artifact list and human-confirmed speakers.
+    let workspace_notes = workspace_stop
+        .as_ref()
+        .and_then(|snapshot| snapshot.processing_notes());
     let user_notes = minutes_core::workspace::merge_with_current_notes(
         minutes_core::notes::read_notes(),
-        workspace_stop
-            .as_ref()
-            .and_then(|snapshot| snapshot.notes.as_deref()),
+        workspace_notes.as_deref(),
     );
     let pre_context = minutes_core::notes::read_context();
     let (consent, consent_notice) = if capture_mode == CaptureMode::Meeting {
@@ -10685,6 +10708,97 @@ mod tests {
             }
             _ => panic!("expected Room command"),
         }
+    }
+
+    #[test]
+    fn room_corrections_cli_parsing() {
+        let cli = parse_cli(["minutes", "room", "corrections", "list"]).unwrap();
+        match cli.command {
+            Commands::Room(args) => assert_eq!(
+                args.action,
+                Some(RoomCliAction::Corrections {
+                    action: room::CorrectionsAction::List { json: false }
+                })
+            ),
+            _ => panic!("expected Room command"),
+        }
+        let cli = parse_cli(["minutes", "room", "corrections", "confirm", "c1", "--json"]).unwrap();
+        match cli.command {
+            Commands::Room(args) => assert_eq!(
+                args.action,
+                Some(RoomCliAction::Corrections {
+                    action: room::CorrectionsAction::Confirm {
+                        id: "c1".into(),
+                        json: true
+                    }
+                })
+            ),
+            _ => panic!("expected Room command"),
+        }
+        let cli = parse_cli(["minutes", "room", "corrections", "dismiss", "c2"]).unwrap();
+        match cli.command {
+            Commands::Room(args) => assert!(matches!(
+                args.action,
+                Some(RoomCliAction::Corrections {
+                    action: room::CorrectionsAction::Dismiss { .. }
+                })
+            )),
+            _ => panic!("expected Room command"),
+        }
+        // Plain `minutes room` still launches; ids are required; launcher
+        // flags do not mix with the corrections subcommand.
+        match parse_cli(["minutes", "room", "--agent", "codex"])
+            .unwrap()
+            .command
+        {
+            Commands::Room(args) => assert!(args.action.is_none()),
+            _ => panic!("expected Room command"),
+        }
+        assert!(parse_cli(["minutes", "room", "corrections", "confirm"]).is_err());
+        assert!(parse_cli(["minutes", "room", "corrections"]).is_err());
+        assert!(parse_cli(["minutes", "room", "--dry-run", "corrections", "list"]).is_err());
+    }
+
+    #[test]
+    fn clip_cli_parsing_accepts_ranges_or_start_end() {
+        let cli = parse_cli(["minutes", "clip", "pricing-sync", "01:25-01:45"]).unwrap();
+        match cli.command {
+            Commands::Clip(args) => {
+                assert_eq!(args.target, "pricing-sync");
+                assert_eq!(args.range.as_deref(), Some("01:25-01:45"));
+                assert!(args.out.is_none());
+                assert!(!args.json);
+            }
+            _ => panic!("expected Clip command"),
+        }
+        let cli = parse_cli([
+            "minutes",
+            "clip",
+            "a.wav",
+            "--start",
+            "85",
+            "--end",
+            "105",
+            "--out",
+            "/tmp/c.wav",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Clip(args) => {
+                assert!(args.range.is_none());
+                assert_eq!(args.start.as_deref(), Some("85"));
+                assert_eq!(args.end.as_deref(), Some("105"));
+                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/c.wav")));
+                assert!(args.json);
+            }
+            _ => panic!("expected Clip command"),
+        }
+        assert!(parse_cli(["minutes", "clip", "a.wav"]).is_err());
+        assert!(parse_cli(["minutes", "clip", "a.wav", "--start", "1"]).is_err());
+        assert!(
+            parse_cli(["minutes", "clip", "a.wav", "1-2", "--start", "1", "--end", "2"]).is_err()
+        );
     }
 
     #[test]
@@ -20910,6 +21024,7 @@ fn read_current_speech_replay() -> std::result::Result<
 }
 
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct RoomCliArgs {
     /// Workspace host: auto (Rex/herdr when running inside one, else plain), plain (current terminal), rex, or herdr
     #[arg(long, default_value = "auto", value_parser = ["auto", "plain", "rex", "herdr"])]
@@ -20970,6 +21085,75 @@ struct RoomCliArgs {
     /// Output structured JSON
     #[arg(long)]
     json: bool,
+
+    #[command(subcommand)]
+    action: Option<RoomCliAction>,
+}
+
+#[derive(clap::Subcommand, Debug, PartialEq, Eq)]
+enum RoomCliAction {
+    /// Review harness-proposed speaker corrections (`live/corrections/<id>.yaml`) for the active session
+    Corrections {
+        #[command(subcommand)]
+        action: room::CorrectionsAction,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct ClipCliArgs {
+    /// Meeting slug, meeting Markdown path, or WAV file path
+    target: String,
+
+    /// Time range START-END: `01:25-01:45`, `00:01:25-00:01:45`, or seconds like `85-105`
+    #[arg(required_unless_present = "start")]
+    range: Option<String>,
+
+    /// Range start (instead of START-END)
+    #[arg(long, conflicts_with = "range", requires = "end")]
+    start: Option<String>,
+
+    /// Range end (instead of START-END)
+    #[arg(long, conflicts_with = "range", requires = "start")]
+    end: Option<String>,
+
+    /// Output WAV path (default: live/artifacts/ during a live call, else ~/.minutes/clips/). Never overwritten.
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Output structured JSON
+    #[arg(long)]
+    json: bool,
+}
+
+/// `minutes clip`: slice a WAV clip. Restricted meetings are refused and
+/// pruned raw audio is reported honestly (see `minutes_core::clip`).
+fn cmd_clip(args: ClipCliArgs, config: &Config) -> Result<()> {
+    use minutes_core::clip;
+    let range = clip::ClipRange::from_parts(
+        args.range.as_deref(),
+        args.start.as_deref(),
+        args.end.as_deref(),
+    )?;
+    let report = clip::clip(&args.target, range, args.out.as_deref(), config)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!("{}", report.output.display());
+    eprintln!(
+        "Clipped {}-{} ({:.1} s) from {}",
+        clip::format_ms(report.start_ms),
+        clip::format_ms(report.end_ms),
+        report.duration_ms as f64 / 1000.0,
+        report.source.display()
+    );
+    if report.clamped {
+        eprintln!(
+            "  Requested end {} ran past the audio; clipped to its end.",
+            clip::format_ms(report.requested.end_ms)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "whisper")]

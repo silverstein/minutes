@@ -21,11 +21,18 @@
 //!   `--cwd` points to a custom directory, which Minutes never modifies).
 //! - Minutes never edits the user's terminal config (`init.lua`). Use
 //!   `--print-resume-rule` to print the opt-in Rex resume snippet.
+//! - Speaker corrections (`minutes room corrections`) are proposed by
+//!   harnesses as files and decided only by a person: confirming records a
+//!   private human decision and updates `live/speakers.yaml`; it never
+//!   rewrites transcripts or enrolls voiceprints.
 
 use crate::program_resume;
 use anyhow::{bail, Context, Result};
 use minutes_core::meeting_doc::{build_memory_prep_cards, MeetingDocError, MeetingDocStore};
-use minutes_core::workspace::{HarnessWorkspace, WorkspaceError};
+use minutes_core::workspace::{
+    CorrectionConfidence, CorrectionDecision, CorrectionList, HarnessWorkspace, SessionLifecycle,
+    WorkspaceError,
+};
 use minutes_core::Config;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -397,6 +404,148 @@ pub fn prepare_room_workspace(
             )
         }),
     }
+}
+
+/// `minutes room corrections …`: review harness-proposed speaker corrections.
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum CorrectionsAction {
+    /// List proposals in live/corrections/ with their human decision status
+    List {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Confirm a proposal: record the speaker as human-confirmed (no transcript rewrite, no voiceprint)
+    Confirm {
+        /// Correction id (the proposal's file stem)
+        id: String,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dismiss a proposal; speaker identity is left untouched
+    Dismiss {
+        /// Correction id (the proposal's file stem)
+        id: String,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Run a corrections action against the default workspace's active session.
+pub fn cmd_room_corrections(action: CorrectionsAction, config: &Config) -> Result<()> {
+    let deciding = !matches!(action, CorrectionsAction::List { .. });
+    if deciding && !crate::assistant_policy_allows_restricted_content() {
+        bail!("speaker corrections are confirmed or dismissed by a person, not under the active assistant policy");
+    }
+    let output = run_corrections(&HarnessWorkspace::for_config(config), &action)?;
+    println!("{output}");
+    Ok(())
+}
+
+/// Execute `action` and render its output (JSON or text).
+pub fn run_corrections(workspace: &HarnessWorkspace, action: &CorrectionsAction) -> Result<String> {
+    let session_id = active_correction_session(workspace)?;
+    let map_err = |error: WorkspaceError| match error {
+        WorkspaceError::Restricted => anyhow::anyhow!(RESTRICTED_ROOM_MESSAGE),
+        other => anyhow::Error::new(other),
+    };
+    match action {
+        CorrectionsAction::List { json } => {
+            let list = workspace.list_corrections(&session_id).map_err(map_err)?;
+            if *json {
+                Ok(serde_json::to_string_pretty(&list)?)
+            } else {
+                Ok(render_corrections(&list))
+            }
+        }
+        CorrectionsAction::Confirm { id, json } => {
+            let decision = workspace
+                .confirm_correction(&session_id, id)
+                .map_err(map_err)?;
+            render_decision(&decision, *json)
+        }
+        CorrectionsAction::Dismiss { id, json } => {
+            let decision = workspace
+                .dismiss_correction(&session_id, id)
+                .map_err(map_err)?;
+            render_decision(&decision, *json)
+        }
+    }
+}
+
+fn active_correction_session(workspace: &HarnessWorkspace) -> Result<String> {
+    if workspace.restricted_now() {
+        bail!(RESTRICTED_ROOM_MESSAGE);
+    }
+    workspace
+        .read_session_meta()
+        .filter(|meta| meta.lifecycle == SessionLifecycle::Active)
+        .map(|meta| meta.session_id)
+        .with_context(|| {
+            format!(
+                "no active live session in {}; speaker corrections exist only while a non-restricted call is being captured",
+                workspace.root().display()
+            )
+        })
+}
+
+fn render_corrections(list: &CorrectionList) -> String {
+    let mut out = format!("Speaker corrections for session {}:\n", list.session_id);
+    if list.corrections.is_empty() {
+        out.push_str("  (none proposed in live/corrections/)\n");
+    }
+    for listed in &list.corrections {
+        let c = &listed.correction;
+        let confidence = match c.confidence {
+            Some(CorrectionConfidence::Level(level)) => {
+                format!(", {}", format!("{level:?}").to_lowercase())
+            }
+            Some(CorrectionConfidence::Score(score)) => format!(", {score:.2}"),
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "  [{}] {}  {} → {}  ({}{confidence})\n      evidence: {}\n",
+            c.status,
+            c.id,
+            c.speaker_label,
+            c.proposed_name,
+            c.proposed_by,
+            c.evidence.trim()
+        ));
+        if listed.unverified_status_claim {
+            out.push_str(
+                "      note: the file claims a decision no person made; treated as pending\n",
+            );
+        }
+    }
+    if !list.invalid.is_empty() {
+        out.push_str("Rejected proposal files:\n");
+        for invalid in &list.invalid {
+            out.push_str(&format!("  {}: {}\n", invalid.file, invalid.reason));
+        }
+    }
+    out.push_str(
+        "Confirm with `minutes room corrections confirm <id>` or dismiss with `minutes room corrections dismiss <id>`.",
+    );
+    out
+}
+
+fn render_decision(decision: &CorrectionDecision, json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(decision)?);
+    }
+    Ok(match decision.status {
+        minutes_core::workspace::CorrectionStatus::Confirmed => format!(
+            "Confirmed {}: {} = {} (listed in live/speakers.yaml as human_confirmed; transcript unchanged, no voiceprint enrolled)",
+            decision.id, decision.speaker_label, decision.name
+        ),
+        _ => format!(
+            "Dismissed {}: {} stays as is",
+            decision.id, decision.speaker_label
+        ),
+    })
 }
 
 /// Resolve where the room's panes and agent start. A custom `--cwd` is
@@ -1455,6 +1604,83 @@ mod tests {
         assert!(workspace.live_dir().exists());
         prepare_room_workspace(&workspace, false).unwrap();
         assert!(!workspace.live_dir().exists());
+    }
+
+    #[test]
+    fn corrections_list_confirm_and_dismiss_render_for_people_and_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = test_workspace(tmp.path());
+        let list = CorrectionsAction::List { json: false };
+        let error = run_corrections(&workspace, &list).unwrap_err().to_string();
+        assert!(error.contains("no active live session"), "{error}");
+
+        let session = workspace
+            .begin_session(minutes_core::workspace::SessionStart::new(
+                minutes_core::pid::CaptureMode::Meeting,
+            ))
+            .unwrap();
+        let sid = session.session_id().to_string();
+        let dir = workspace.path(minutes_core::workspace::CORRECTIONS_DIR);
+        for (id, label, name) in [
+            ("c1", "SPEAKER_01", "Sarah Chen"),
+            ("c2", "SPEAKER_02", "Bob"),
+        ] {
+            std::fs::write(
+                dir.join(format!("{id}.yaml")),
+                format!(
+                    "id: {id}\nsession_id: {sid}\nspeaker_label: {label}\nproposed_name: {name}\nevidence: said so\nconfidence: 0.7\nproposed_by: claude\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("bad.yaml"), "nope: [").unwrap();
+
+        let text = run_corrections(&workspace, &list).unwrap();
+        assert!(
+            text.contains("[pending] c1  SPEAKER_01 → Sarah Chen  (claude, 0.70)"),
+            "{text}"
+        );
+        assert!(text.contains("bad.yaml: malformed YAML"), "{text}");
+
+        let confirmed = run_corrections(
+            &workspace,
+            &CorrectionsAction::Confirm {
+                id: "c1".into(),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            confirmed.contains("Confirmed c1: SPEAKER_01 = Sarah Chen"),
+            "{confirmed}"
+        );
+        assert!(confirmed.contains("no voiceprint enrolled"));
+        let dismissed: serde_json::Value = serde_json::from_str(
+            &run_corrections(
+                &workspace,
+                &CorrectionsAction::Dismiss {
+                    id: "c2".into(),
+                    json: true,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dismissed["status"], "dismissed");
+        let listed: serde_json::Value = serde_json::from_str(
+            &run_corrections(&workspace, &CorrectionsAction::List { json: true }).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed["corrections"][0]["status"], "confirmed");
+        assert_eq!(listed["corrections"][1]["status"], "dismissed");
+        assert_eq!(listed["invalid"][0]["file"], "bad.yaml");
+
+        fn always_restricted() -> bool {
+            true
+        }
+        let restricted = workspace.clone().with_restriction_probe(always_restricted);
+        let error = run_corrections(&restricted, &list).unwrap_err().to_string();
+        assert!(error.contains("restricted"), "{error}");
     }
 
     #[test]

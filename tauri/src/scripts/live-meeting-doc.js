@@ -1335,6 +1335,9 @@
         people: attendees.length > 0 ? attendees : null,
         limit: 8,
       });
+      if (personEl && Array.isArray(res?.prepPeople)) {
+        personEl.value = res.prepPeople[0] || '';
+      }
       renderDoc(res.doc);
       const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
       setStatus(

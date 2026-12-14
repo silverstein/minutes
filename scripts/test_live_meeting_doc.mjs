@@ -1026,3 +1026,25 @@ test("Phase 2: index.html wires bar speaker containers, Coach vs Auto-notes copy
   assert.ok(!html.includes("tab: 'capture', section: 'settings-voice-section'"));
   assert.equal(html.split("openSettings({ tab: 'ai', section: 'settings-voice-section' })").length - 1, 2);
 });
+
+test("prepForUpcoming replaces self attendee in #live-doc-prep-person using backend prepPeople", async () => {
+  const freshDoc = sampleDoc({ title: "X1 x Origin Ventures", frozen: false });
+  const { get, window } = makeHarness({
+    cmd_meeting_doc_get: () => sampleDoc({ title: "Jerry Fetta: Review", frozen: true }),
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_prep: () => ({
+      doc: freshDoc,
+      adviceAdded: 1,
+      questionsProposed: 0,
+      skippedDuplicates: 0,
+      prepPeople: ["Brent Hill"],
+    }),
+  });
+
+  await window.MinutesLiveDoc.prepForUpcoming({
+    title: "X1 x Origin Ventures",
+    attendees: ["Mathieu Silverstein", "Brent Hill"],
+  });
+  assert.equal(get("live-doc-prep-topic").value, "X1 x Origin Ventures");
+  assert.equal(get("live-doc-prep-person").value, "Brent Hill");
+});

@@ -12,17 +12,17 @@
   "dependencies": {
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
-    "@remotion/player": "4.0.548",
+    "@remotion/player": "4.0.549",
     "@types/three": "^0.187.0",
-    "geist": "^1.9.2",
-    "next": "^16.5.0",
+    "geist": "^1.10.0",
+    "next": "^16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.548",
+    "remotion": "4.0.549",
     "three": "^0.187.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "postcss": "^8.5.34",

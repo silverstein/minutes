@@ -5,8 +5,16 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { discoverCanonicalSkills } from "./discover.js";
 import { auditSkill } from "./skill-audit.js";
+import { isCodexSidecarPath } from "./render.js";
 
 const REPO_ROOT = path.resolve(process.cwd(), "..", "..");
+
+test("Codex metadata checks accept both path separators and require the agents directory", () => {
+  assert.ok(isCodexSidecarPath("demo/agents/openai.yaml"));
+  assert.ok(isCodexSidecarPath("demo\\agents\\openai.yaml"));
+  assert.ok(!isCodexSidecarPath("demo/notagents/openai.yaml"));
+  assert.ok(!isCodexSidecarPath("demo\\agents\\other.yaml"));
+});
 
 async function makeFixtureSkill(
   root: string,

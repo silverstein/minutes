@@ -4,7 +4,7 @@ import { access, readFile } from "node:fs/promises";
 import { cwd, exit } from "node:process";
 import { discoverCanonicalSkills } from "./discover.js";
 import { HOSTS } from "../hosts/index.js";
-import { renderSkillForHost } from "./render.js";
+import { isCodexSidecarPath, renderSkillForHost } from "./render.js";
 import { validateSkillAssets } from "./validate.js";
 import { renderClaudePluginManifest } from "./plugin.js";
 import { renderSiteSkillCatalog } from "./site.js";
@@ -103,7 +103,7 @@ async function main(): Promise<void> {
 
       if (
         host.name === "codex" &&
-        !artifact.sidecarFiles.some((file) => file.relativePath.endsWith("agents/openai.yaml"))
+        !artifact.sidecarFiles.some((file) => isCodexSidecarPath(file.relativePath))
       ) {
         failures.push({
           skill: skill.id,

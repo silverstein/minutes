@@ -4,7 +4,7 @@ import { argv, cwd, exit } from "node:process";
 import type { CanonicalSkillSource } from "../schema.js";
 import { HOSTS } from "../hosts/index.js";
 import { discoverCanonicalSkills } from "./discover.js";
-import { renderSkillForHost } from "./render.js";
+import { isCodexSidecarPath, renderSkillForHost } from "./render.js";
 import { validateSkillAssets } from "./validate.js";
 import { analyzeResolverIntegrity } from "./resolver.js";
 import { ROUTING_FIXTURES } from "./routing.fixtures.js";
@@ -152,7 +152,7 @@ export async function auditSkill(
   if (!skill.frontmatter.output?.claude?.path || !skill.frontmatter.output?.codex?.path) {
     hostIssues.push("canonical output paths for claude/codex are not fully declared");
   }
-  if (!codexArtifact.sidecarFiles.some((file) => file.relativePath.endsWith("agents/openai.yaml"))) {
+  if (!codexArtifact.sidecarFiles.some((file) => isCodexSidecarPath(file.relativePath))) {
     hostIssues.push("codex openai.yaml sidecar is not planned");
   }
   if (

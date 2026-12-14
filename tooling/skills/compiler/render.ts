@@ -6,6 +6,11 @@ import type {
   HostName,
 } from "../schema.js";
 
+export function isCodexSidecarPath(relativePath: string): boolean {
+  const normalized = relativePath.replaceAll("\\", "/");
+  return normalized === "agents/openai.yaml" || normalized.endsWith("/agents/openai.yaml");
+}
+
 function rewritePaths(body: string, host: HostConfig): string {
   return host.pathPolicy.pathRewrites.reduce(
     (current, rewrite) => current.split(rewrite.from).join(rewrite.to),

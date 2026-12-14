@@ -428,7 +428,10 @@ fn split_long_region(
         speech_start = split;
     }
     if end > start {
-        if end - start < SHERPA_MIN_SPLIT_SEGMENT_SAMPLES {
+        // Absorb only a tail left by splitting this region. For an unsplit region
+        // `out.last()` is an earlier region, and stretching it across the silence
+        // overflowed Parakeet's 5000-frame (400 s) encoder and aborted the worker.
+        if end - start < SHERPA_MIN_SPLIT_SEGMENT_SAMPLES && start > range.decode_start {
             if let Some(last) = out.last_mut() {
                 last.decode_end = end;
                 return;
@@ -1062,6 +1065,61 @@ mod tests {
         assert_eq!(
             ranges,
             vec![SherpaTranscriptionRange::new(0, audio.len(), 0)]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "engine-sherpa")]
+    fn sherpa_vad_ranges_keep_a_tiny_region_apart_from_the_previous_one() {
+        let audio = samples(120, 0.05);
+        let blip = SAMPLE_RATE * 100;
+
+        let ranges = pad_merge_and_split_regions(
+            &audio,
+            &[
+                (SAMPLE_RATE, SAMPLE_RATE * 5),
+                (blip, blip + SAMPLE_RATE / 4),
+            ],
+        );
+
+        assert_eq!(
+            ranges,
+            vec![
+                SherpaTranscriptionRange::new(
+                    SAMPLE_RATE - SHERPA_PADDING_SAMPLES,
+                    SAMPLE_RATE * 5 + SHERPA_PADDING_SAMPLES,
+                    SAMPLE_RATE,
+                ),
+                SherpaTranscriptionRange::new(
+                    blip - SHERPA_PADDING_SAMPLES,
+                    blip + SAMPLE_RATE / 4 + SHERPA_PADDING_SAMPLES,
+                    blip,
+                ),
+            ],
+            "a sub-second region must not stretch the previous range across the gap"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "engine-sherpa")]
+    fn sherpa_vad_ranges_bound_a_long_chain_of_tiny_regions() {
+        let audio = samples(605, 0.05);
+        // One 3 s utterance, then a 300 ms blip every 5 s for 10 minutes.
+        let mut regions = vec![(SAMPLE_RATE, SAMPLE_RATE * 4)];
+        regions.extend((1..=120).map(|blip| {
+            let start = SAMPLE_RATE * (4 + blip * 5);
+            (start, start + SAMPLE_RATE * 3 / 10)
+        }));
+
+        let ranges = pad_merge_and_split_regions(&audio, &regions);
+
+        assert_eq!(ranges.len(), regions.len());
+        assert!(
+            ranges
+                .iter()
+                .all(|range| range.decode_end - range.decode_start
+                    <= SHERPA_MAX_REGION_SAMPLES + SHERPA_MIN_SPLIT_SEGMENT_SAMPLES),
+            "chained sub-second regions must never exceed the decode window cap"
         );
     }
 }

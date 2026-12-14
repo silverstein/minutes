@@ -624,7 +624,10 @@ impl DesktopCaptureWorkspace {
             return;
         };
         let had_session = guard.session_id().is_some();
-        self.notes = guard.finish().and_then(|snapshot| snapshot.notes);
+        // Notes plus the preserved-artifact list and human-confirmed speakers.
+        self.notes = guard
+            .finish()
+            .and_then(|snapshot| snapshot.processing_notes());
         if had_session {
             let _ = self.app.emit(SESSION_CHANGED_EVENT, ());
         }

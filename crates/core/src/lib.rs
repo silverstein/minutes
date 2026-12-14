@@ -132,6 +132,7 @@ pub mod calendar;
 pub mod capture;
 /// Failure-isolated desktop native-call checkpoint producer.
 pub mod capture_checkpoint;
+pub mod clip;
 pub mod config;
 pub mod context_store;
 pub mod copilot;

@@ -9,8 +9,8 @@ Usage:
     mirror_metrics.py <meeting_file.md> --self "Mat,Mat S.,MAT_SILVERSTEIN"
     minutes get <meeting-path> | mirror_metrics.py - --self "Mat"
 
-Self labels are matched case-insensitively against the speaker label inside
-[NAME 0:00] markers in the transcript section. Multiple labels can be passed
+Self labels are matched case-insensitively against each speaker label
+in the transcript section. Multiple labels can be passed
 comma-separated for users who appear under different names across meetings.
 
 Output: JSON to stdout with talk_ratio, fillers, hedging, monologue, etc.
@@ -39,8 +39,7 @@ HEDGES = (
     "somewhat", "a little", "perhaps", "sorry to",
 )
 
-# Speaker turn markers. Real Minutes transcripts use two distinct formats and
-# mirror needs to handle both:
+# Supported speaker turn markers:
 #
 #   1. Bracket form (from local whisper + diarization):
 #        [Mat 0:00] Hello
@@ -53,10 +52,17 @@ HEDGES = (
 #        **Y.T.**: Hello
 #        **Name** 12:34: Hello        ← optional timestamp before the colon
 #
-# Both capture groups are non-greedy so the optional timestamp can claim any
-# trailing `\s+\d+:\d+`, leaving multi-word names intact in group 1.
+#   3. Imported text with an elapsed timestamp:
+#        Alex Lee(00:01:22): Hello
+#        小林(00:01:22)：你好
+#
+# All three capture speaker, timestamp and text, in that order.
 BRACKET_SPEAKER_RE = re.compile(r"^\[(.+?)(?:\s+(\d+:\d+(?::\d+)?))?\]\s*(.*)$")
 BOLD_SPEAKER_RE = re.compile(r"^\*\*(.+?)\*\*(?:\s+(\d+:\d+(?::\d+)?))?\s*:\s*(.*)$")
+# Require the complete elapsed time to avoid splitting prose like "Lunch (12:30): ...".
+TIMED_SPEAKER_RE = re.compile(
+    r"^([^():：\s][^():：]*)\(([0-9]{2}:[0-5][0-9]:[0-5][0-9])\)\s*[:：]\s*(.*)$"
+)
 TRANSCRIPT_HEADER_RE = re.compile(r"^##\s*Transcript\s*$", re.MULTILINE | re.IGNORECASE)
 NEXT_SECTION_RE = re.compile(r"^##\s+\S", re.MULTILINE)  # next top-level section after transcript
 
@@ -103,7 +109,11 @@ def match_speaker_line(line: str):
     Bracket form is checked first because it's more common in locally-recorded
     Minutes transcripts. Bold form handles imported/cleaned transcripts.
     """
-    return BRACKET_SPEAKER_RE.match(line) or BOLD_SPEAKER_RE.match(line)
+    return (
+        BRACKET_SPEAKER_RE.match(line)
+        or BOLD_SPEAKER_RE.match(line)
+        or TIMED_SPEAKER_RE.match(line)
+    )
 
 
 def parse_turns(transcript: str, self_labels: set[str]) -> list[dict]:

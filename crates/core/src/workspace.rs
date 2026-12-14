@@ -949,9 +949,13 @@ impl LiveTranscriptMirror {
 
 /// Notes text minus the seeded template, or `None` when nothing was written.
 pub fn meaningful_notes(raw: &str) -> Option<String> {
-    let body = raw.strip_prefix(NOTES_SEED).unwrap_or(raw);
-    let trimmed = body.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    let body = raw.strip_prefix(NOTES_SEED).unwrap_or(raw).trim();
+    let body = body
+        .strip_prefix("# Notes")
+        .filter(|rest| rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n"))
+        .unwrap_or(body)
+        .trim();
+    (!body.is_empty()).then(|| body.to_string())
 }
 
 /// Combine `current-notes.md` content with stop-time workspace notes for
@@ -963,9 +967,9 @@ pub fn merge_with_current_notes(
     let workspace_notes = workspace_notes.map(str::trim).filter(|s| !s.is_empty());
     match (current, workspace_notes) {
         (current, None) => current,
-        (None, Some(notes)) => Some(format!("## Live workspace notes\n\n{notes}\n")),
+        (None, Some(notes)) => Some(format!("{notes}\n")),
         (Some(current), Some(notes)) => Some(format!(
-            "{}\n\n## Live workspace notes\n\n{notes}\n",
+            "{}\n\n### Live workspace notes\n\n{notes}\n",
             current.trim_end()
         )),
     }
@@ -1853,10 +1857,16 @@ mod tests {
         );
         assert_eq!(
             merge_with_current_notes(None, Some("  ws  ")).as_deref(),
-            Some("## Live workspace notes\n\nws\n")
+            Some("ws\n")
         );
         let both = merge_with_current_notes(Some("[1:00] cli note\n".into()), Some("ws")).unwrap();
-        assert_eq!(both, "[1:00] cli note\n\n## Live workspace notes\n\nws\n");
+        assert_eq!(both, "[1:00] cli note\n\n### Live workspace notes\n\nws\n");
+
+        assert_eq!(
+            meaningful_notes("# Notes\n\n- [Codex] verified auth\n").as_deref(),
+            Some("- [Codex] verified auth")
+        );
+        assert_eq!(meaningful_notes("# Notes\n\n").as_deref(), None);
     }
 
     #[test]

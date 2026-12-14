@@ -1656,7 +1656,23 @@ pub(crate) fn render_markdown(
         for line in notes.lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                content.push_str(&format!("- {}\n", trimmed));
+                if trimmed.starts_with("- ")
+                    || trimmed.starts_with("* ")
+                    || trimmed.starts_with("### ")
+                    || trimmed.starts_with("#### ")
+                {
+                    content.push_str(trimmed);
+                    content.push('\n');
+                } else if let Some(heading) = trimmed
+                    .strip_prefix("## ")
+                    .or_else(|| trimmed.strip_prefix("# "))
+                {
+                    content.push_str("### ");
+                    content.push_str(heading.trim());
+                    content.push('\n');
+                } else {
+                    content.push_str(&format!("- {}\n", trimmed));
+                }
             }
         }
         content.push('\n');
@@ -4591,6 +4607,17 @@ mod tests {
         let range = find_unique_section(body, "Transcript").unwrap().unwrap();
         assert_eq!(range.end, body.len());
         assert_eq!(section_text(body, range), "[SPEAKER_00 0:00] tail");
+    }
+
+    #[test]
+    fn notes_section_preserves_markdown_bullets_and_demotes_h2_headings() {
+        let fm = test_frontmatter();
+        let notes =
+            "Plain note\n- Already bulleted\n## Subtopic\n### Live workspace notes\n* Star item";
+        let rendered = render_markdown(&fm, "[0:00] hello", None, Some(notes), None).unwrap();
+        assert!(rendered.contains("## Notes\n\n- Plain note\n- Already bulleted\n### Subtopic\n### Live workspace notes\n* Star item\n\n## Transcript"));
+        assert!(!rendered.contains("- - "));
+        assert!(!rendered.contains("- ## "));
     }
 
     #[test]

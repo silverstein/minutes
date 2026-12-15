@@ -33,6 +33,30 @@ class MirrorMetricsTests(unittest.TestCase):
         self.assertEqual(turns[1]["text"],
                          "Hi Review (12:30): agenda Note (00:72:00): typo (00:12:34): no name")
 
+    def test_timestamp_only_lines_are_not_speaker_labels(self):
+        self.assertEqual(
+            mirror["parse_turns"]("[0:00] Hello\n[0:05] Goodbye", {"mat"}),
+            [],
+        )
+
+        turns = mirror["parse_turns"](
+            "[Mat 0:00] Hello\n[0:05] unattributed\n[SPEAKER_1 0:06] Hi",
+            {"mat"},
+        )
+        self.assertEqual([t["speaker"] for t in turns], ["Mat", "SPEAKER_1"])
+        self.assertEqual(turns[0]["text"], "Hello")
+
+    def test_timestamp_only_transcript_cli_fails_as_undiarized(self):
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(HELPER), "-", "--self", "Mat"],
+            input="## Transcript\n[0:00] Hello\n[0:05] Goodbye\n",
+            capture_output=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        error = json.loads(result.stderr)
+        self.assertEqual(error["error"], "no diarized speaker turns found")
+        self.assertIn("timestamp-only", error["hint"])
+
     def test_imported_transcript_cli(self):
         result = subprocess.run(
             [sys.executable, "-X", "utf8", str(HELPER), "-", "--self", "小林"],

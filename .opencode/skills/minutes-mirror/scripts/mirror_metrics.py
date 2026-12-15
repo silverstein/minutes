@@ -58,6 +58,7 @@ HEDGES = (
 #
 # All three capture speaker, timestamp and text, in that order.
 BRACKET_SPEAKER_RE = re.compile(r"^\[(.+?)(?:\s+(\d+:\d+(?::\d+)?))?\]\s*(.*)$")
+BARE_TIMESTAMP_RE = re.compile(r"^\[(\d+:\d+(?::\d+)?)\]\s*(.*)$")
 BOLD_SPEAKER_RE = re.compile(r"^\*\*(.+?)\*\*(?:\s+(\d+:\d+(?::\d+)?))?\s*:\s*(.*)$")
 # Require the complete elapsed time to avoid splitting prose like "Lunch (12:30): ...".
 TIMED_SPEAKER_RE = re.compile(
@@ -116,11 +117,20 @@ def match_speaker_line(line: str):
     )
 
 
+def has_bare_timestamp_lines(transcript: str) -> bool:
+    return any(BARE_TIMESTAMP_RE.match(line.strip()) for line in transcript.splitlines())
+
+
 def parse_turns(transcript: str, self_labels: set[str]) -> list[dict]:
     turns: list[dict] = []
     current: dict | None = None
     for raw in transcript.splitlines():
         line = raw.strip()
+        if BARE_TIMESTAMP_RE.match(line):
+            if current is not None:
+                turns.append(current)
+                current = None
+            continue
         match = match_speaker_line(line)
         if match:
             if current is not None:
@@ -299,11 +309,16 @@ def main() -> int:
     turns = parse_turns(transcript, self_labels)
 
     if not turns:
+        hint = (
+            "timestamp-only transcripts do not identify which speaker is you"
+            if has_bare_timestamp_lines(transcript)
+            else "transcript may be a single block without [NAME 0:00] markers"
+        )
         print(
             json.dumps(
                 {
                     "error": "no diarized speaker turns found",
-                    "hint": "transcript may be a single block without [NAME 0:00] markers",
+                    "hint": hint,
                 }
             ),
             file=sys.stderr,

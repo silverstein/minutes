@@ -1,6 +1,6 @@
 # RFC 0009: Harness-First Workspace ("Give Your AI Agent Ears")
 
-Status: accepted for v0.42 Phase 1 (Trusted Local) — v0.44 Scoped Room staged
+Status: accepted — v0.42–v0.44 implemented (Trusted Local + Continuity & Corrections + Enforced Scoped Rooms); v0.45 staged
 
 Date: 2026-12-13
 

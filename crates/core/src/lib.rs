@@ -213,6 +213,7 @@ pub mod remote_silence;
 pub mod resummarize;
 pub mod retention;
 pub mod retrieval;
+pub mod scoped_room;
 // Shared mono-downmix + decimation resampler (used by capture and streaming)
 pub(crate) mod resample;
 pub mod screen;

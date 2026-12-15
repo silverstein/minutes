@@ -2189,6 +2189,7 @@ mod tests {
             cooldown_minutes: 5,
             apps,
             auto_record: false,
+            show_window_on_auto_record: true,
             auto_record_apps: vec!["MSTeams".into(), "zoom.us".into()],
             stop_when_call_ends: false,
             call_end_stop_countdown_secs: 30,

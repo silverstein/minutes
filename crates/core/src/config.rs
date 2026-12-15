@@ -976,6 +976,11 @@ pub struct CallDetectionConfig {
     pub apps: Vec<String>,
     /// Opt in to native call recording without clicking the detection banner.
     pub auto_record: bool,
+    /// Bring the main Minutes window to the front when an automatic call
+    /// recording starts. When false, rely on the OS notification and tray
+    /// indicator instead (falling back to raising the window if notifications
+    /// are denied or fail to send). Default: true.
+    pub show_window_on_auto_record: bool,
     /// Desktop app names eligible for auto-record. An empty list starts nothing.
     pub auto_record_apps: Vec<String>,
     /// When a call that the detector started a recording for ends, show a
@@ -1627,6 +1632,7 @@ impl Default for CallDetectionConfig {
             cooldown_minutes: 5,
             apps: vec!["zoom.us".into(), "Microsoft Teams".into(), "Webex".into()],
             auto_record: false,
+            show_window_on_auto_record: true,
             auto_record_apps: vec!["MSTeams".into(), "zoom.us".into()],
             stop_when_call_ends: false,
             call_end_stop_countdown_secs: 30,
@@ -3646,13 +3652,18 @@ backend = "parakeet"
     fn auto_record_old_config_stays_off_and_explicit_empty_list_round_trips() {
         let old: CallDetectionConfig = toml::from_str("enabled = true").unwrap();
         assert!(!old.auto_record);
-        let selected: CallDetectionConfig =
-            toml::from_str("auto_record = true\nauto_record_apps = []").unwrap();
+        assert!(old.show_window_on_auto_record);
+        let selected: CallDetectionConfig = toml::from_str(
+            "auto_record = true\nshow_window_on_auto_record = false\nauto_record_apps = []",
+        )
+        .unwrap();
         assert!(selected.auto_record);
+        assert!(!selected.show_window_on_auto_record);
         assert!(selected.auto_record_apps.is_empty());
         let again: CallDetectionConfig =
             toml::from_str(&toml::to_string(&selected).unwrap()).unwrap();
         assert!(again.auto_record);
+        assert!(!again.show_window_on_auto_record);
         assert!(again.auto_record_apps.is_empty());
     }
 

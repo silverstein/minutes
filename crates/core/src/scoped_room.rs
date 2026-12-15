@@ -1661,20 +1661,30 @@ mod tests {
                 ..ScopedRoomSpec::default()
             })
             .unwrap();
-        let sb_offline = render_macos_seatbelt_profile(&offline, None).unwrap();
-        assert!(sb_offline.contains("(deny default)"));
-        assert!(!sb_offline.contains("network-outbound"));
-        let deny_idx = sb_offline.find("(deny file-read*").unwrap();
-        let allow_room_idx = sb_offline
-            .find(&format!(
-                "(allow file-read* (subpath \"{}\"))",
-                offline.root.display()
-            ))
-            .unwrap();
-        assert!(
-            deny_idx < allow_room_idx,
-            "deny rules for private/meetings dirs must precede scoped room allow rule"
-        );
+        #[cfg(unix)]
+        {
+            let sb_offline = render_macos_seatbelt_profile(&offline, None).unwrap();
+            assert!(sb_offline.contains("(deny default)"));
+            assert!(!sb_offline.contains("network-outbound"));
+            let deny_idx = sb_offline.find("(deny file-read*").unwrap();
+            let allow_room_idx = sb_offline
+                .find(&format!(
+                    "(allow file-read* (subpath \"{}\"))",
+                    offline.root.display()
+                ))
+                .unwrap();
+            assert!(
+                deny_idx < allow_room_idx,
+                "deny rules for private/meetings dirs must precede scoped room allow rule"
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            assert!(matches!(
+                detect_isolation_backend(),
+                Err(ScopedRoomError::IsolationUnavailable(_))
+            ));
+        }
         let bwrap_offline = offline
             .prepare_launch_for_backend(IsolationBackend::LinuxBwrap, &["codex".into()])
             .unwrap();
@@ -1690,9 +1700,12 @@ mod tests {
                 ..ScopedRoomSpec::default()
             })
             .unwrap();
-        let sb_online = render_macos_seatbelt_profile(&online, None).unwrap();
-        assert!(sb_online.contains("(allow network-outbound (remote ip))"));
-        assert!(!sb_online.contains("local unix"));
+        #[cfg(unix)]
+        {
+            let sb_online = render_macos_seatbelt_profile(&online, None).unwrap();
+            assert!(sb_online.contains("(allow network-outbound (remote ip))"));
+            assert!(!sb_online.contains("local unix"));
+        }
         let bwrap_online = online
             .prepare_launch_for_backend(IsolationBackend::LinuxBwrap, &["codex".into()])
             .unwrap();

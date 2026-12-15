@@ -223,6 +223,255 @@ fn schedule_window_state_save(app: &tauri::AppHandle) {
     });
 }
 
+/// Pure state machine for the macOS post-fullscreen-exit WebView redraw nudge
+/// (#1564). Kept platform-agnostic so the transition, debounce, and re-entry
+/// invariants are unit-tested on every OS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Default)]
+struct FullscreenExitRedrawTracker {
+    was_fullscreen: bool,
+    exit_pending: bool,
+    nudging: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenExitAction {
+    None,
+    /// Ignore window-state persistence because this event was caused by our
+    /// synthetic 1pt redraw nudge.
+    IgnoreSynthetic,
+    /// Fullscreen exit detected (or still animating); arm/refresh the settle
+    /// timer so we nudge once the Space transition completes.
+    ScheduleRedraw,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl FullscreenExitRedrawTracker {
+    fn observe(&mut self, is_fullscreen: bool, is_resize: bool) -> FullscreenExitAction {
+        if is_fullscreen {
+            self.was_fullscreen = true;
+            self.exit_pending = false;
+            return if self.nudging {
+                FullscreenExitAction::IgnoreSynthetic
+            } else {
+                FullscreenExitAction::None
+            };
+        }
+        if self.nudging {
+            return FullscreenExitAction::IgnoreSynthetic;
+        }
+        if self.was_fullscreen {
+            self.was_fullscreen = false;
+            self.exit_pending = true;
+            return FullscreenExitAction::ScheduleRedraw;
+        }
+        if self.exit_pending && is_resize {
+            return FullscreenExitAction::ScheduleRedraw;
+        }
+        FullscreenExitAction::None
+    }
+
+    fn begin_nudge_if_pending(&mut self) -> bool {
+        if self.exit_pending && !self.was_fullscreen && !self.nudging {
+            self.exit_pending = false;
+            self.nudging = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_nudge(&mut self) {
+        self.nudging = false;
+    }
+
+    fn is_exit_pending(&self) -> bool {
+        self.exit_pending && !self.was_fullscreen
+    }
+}
+
+/// Choose a 1-logical-pixel temporary width that never violates the window's
+/// minimum width and never expands past a screen-wide window.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn compute_redraw_nudge_width(logical_width: f64, min_width: f64) -> f64 {
+    if logical_width >= min_width + 1.0 {
+        logical_width - 1.0
+    } else {
+        logical_width + 1.0
+    }
+}
+
+/// Only restore the original size if the user hasn't manually dragged the
+/// window during the 2-frame redraw nudge.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn should_restore_after_nudge(
+    current_logical_w: f64,
+    current_logical_h: f64,
+    expected_nudge_w: f64,
+    original_h: f64,
+) -> bool {
+    (current_logical_w - expected_nudge_w).abs() <= 2.0
+        && (current_logical_h - original_h).abs() <= 2.0
+}
+
+#[cfg(target_os = "macos")]
+const MAIN_WINDOW_MIN_LOGICAL_WIDTH: f64 = 460.0;
+#[cfg(target_os = "macos")]
+const FULLSCREEN_EXIT_SETTLE_MS: u64 = 220;
+#[cfg(target_os = "macos")]
+const FULLSCREEN_NUDGE_FRAME_MS: u64 = 32;
+
+#[cfg(target_os = "macos")]
+static FULLSCREEN_EXIT_TRACKER: std::sync::OnceLock<std::sync::Mutex<FullscreenExitRedrawTracker>> =
+    std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+static FULLSCREEN_EXIT_LAST_RESIZE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static FULLSCREEN_EXIT_WAITER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn fullscreen_exit_tracker() -> &'static std::sync::Mutex<FullscreenExitRedrawTracker> {
+    FULLSCREEN_EXIT_TRACKER
+        .get_or_init(|| std::sync::Mutex::new(FullscreenExitRedrawTracker::default()))
+}
+
+/// Track fullscreen -> windowed transitions on the macOS main window and
+/// trigger a 1-logical-pixel resize-and-restore nudge once the native Space
+/// exit animation settles. Returns `true` when the caller should skip
+/// scheduling a window-state save (synthetic nudge event).
+///
+/// Workaround for #1564: on macOS 26/27 (especially multi-display setups),
+/// WKWebView behind `TitleBarStyle::Overlay` can stall its compositor surface
+/// after exiting native fullscreen until a real frame size change forces WebKit
+/// to re-commit its backing store.
+#[cfg(target_os = "macos")]
+fn handle_macos_fullscreen_window_event(window: &tauri::Window, is_resize: bool) -> bool {
+    let is_fullscreen = window.is_fullscreen().unwrap_or(false);
+    let action = match fullscreen_exit_tracker().lock() {
+        Ok(mut guard) => guard.observe(is_fullscreen, is_resize),
+        Err(poisoned) => poisoned.into_inner().observe(is_fullscreen, is_resize),
+    };
+    match action {
+        FullscreenExitAction::None => false,
+        FullscreenExitAction::IgnoreSynthetic => true,
+        FullscreenExitAction::ScheduleRedraw => {
+            FULLSCREEN_EXIT_LAST_RESIZE_MS.store(window_state_now_ms(), Ordering::Relaxed);
+            if !FULLSCREEN_EXIT_WAITER_ACTIVE.swap(true, Ordering::AcqRel) {
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        FULLSCREEN_EXIT_SETTLE_MS / 2,
+                    ));
+                    let still_pending = match fullscreen_exit_tracker().lock() {
+                        Ok(guard) => guard.is_exit_pending(),
+                        Err(poisoned) => poisoned.into_inner().is_exit_pending(),
+                    };
+                    if !still_pending {
+                        FULLSCREEN_EXIT_WAITER_ACTIVE.store(false, Ordering::Release);
+                        break;
+                    }
+                    let last = FULLSCREEN_EXIT_LAST_RESIZE_MS.load(Ordering::Relaxed);
+                    if window_state_now_ms().saturating_sub(last) >= FULLSCREEN_EXIT_SETTLE_MS {
+                        let should_nudge = match fullscreen_exit_tracker().lock() {
+                            Ok(mut guard) => guard.begin_nudge_if_pending(),
+                            Err(poisoned) => poisoned.into_inner().begin_nudge_if_pending(),
+                        };
+                        FULLSCREEN_EXIT_WAITER_ACTIVE.store(false, Ordering::Release);
+                        if should_nudge {
+                            perform_macos_fullscreen_redraw_nudge(app);
+                        }
+                        break;
+                    }
+                });
+            }
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn perform_macos_fullscreen_redraw_nudge(app: tauri::AppHandle) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(f64, f64, f64)>>(1);
+    let app_step1 = app.clone();
+    let dispatch_ok = app
+        .run_on_main_thread(move || {
+            let result = (|| {
+                let win = app_step1.get_webview_window("main")?;
+                if !win.is_visible().unwrap_or(false) || win.is_fullscreen().unwrap_or(true) {
+                    return None;
+                }
+                let scale = win
+                    .scale_factor()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)?;
+                let size = win.inner_size().ok()?;
+                let orig_w = (size.width as f64 / scale).round();
+                let orig_h = (size.height as f64 / scale).round();
+                if orig_w <= 0.0 || orig_h <= 0.0 {
+                    return None;
+                }
+                let nudge_w = compute_redraw_nudge_width(orig_w, MAIN_WINDOW_MIN_LOGICAL_WIDTH);
+                win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    nudge_w, orig_h,
+                )))
+                .ok()?;
+                Some((orig_w, orig_h, nudge_w))
+            })();
+            let _ = tx.send(result);
+        })
+        .is_ok();
+
+    let Some((orig_w, orig_h, nudge_w)) = dispatch_ok
+        .then(|| {
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .ok()
+                .flatten()
+        })
+        .flatten()
+    else {
+        match fullscreen_exit_tracker().lock() {
+            Ok(mut guard) => guard.finish_nudge(),
+            Err(poisoned) => poisoned.into_inner().finish_nudge(),
+        }
+        return;
+    };
+
+    // Wait ~2 display frames so WebKit's RemoteLayerTreeDrawingAreaProxy commits
+    // a real frame at the nudged dimensions instead of coalescing with restore.
+    std::thread::sleep(std::time::Duration::from_millis(FULLSCREEN_NUDGE_FRAME_MS));
+
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let app_step2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_step2.get_webview_window("main") {
+            if win.is_visible().unwrap_or(false) && !win.is_fullscreen().unwrap_or(true) {
+                if let (Ok(scale), Ok(size)) = (win.scale_factor(), win.inner_size()) {
+                    if scale.is_finite() && scale > 0.0 {
+                        let cur_w = size.width as f64 / scale;
+                        let cur_h = size.height as f64 / scale;
+                        if should_restore_after_nudge(cur_w, cur_h, nudge_w, orig_h) {
+                            let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                                orig_w, orig_h,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+
+    // Brief settle so the synchronous restore Resized event passes through
+    // on_window_event while `nudging` is still true.
+    std::thread::sleep(std::time::Duration::from_millis(FULLSCREEN_NUDGE_FRAME_MS));
+    match fullscreen_exit_tracker().lock() {
+        Ok(mut guard) => guard.finish_nudge(),
+        Err(poisoned) => poisoned.into_inner().finish_nudge(),
+    }
+}
+
 fn cleanup_before_process_exit(app: &tauri::AppHandle) {
     persist_window_state_on_event_loop(app, Some(WINDOW_STATE_EXIT_SAVE_WAIT));
     if let Some(state) = app.try_state::<commands::AppState>() {
@@ -3399,7 +3648,16 @@ fn main() {
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
                     if window.label() == "main" =>
                 {
-                    schedule_window_state_save(window.app_handle());
+                    #[cfg(target_os = "macos")]
+                    let skip_state_save = handle_macos_fullscreen_window_event(
+                        window,
+                        matches!(event, tauri::WindowEvent::Resized(_)),
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let skip_state_save = false;
+                    if !skip_state_save {
+                        schedule_window_state_save(window.app_handle());
+                    }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                     // Hide main window on close instead of quitting (app stays in tray)
@@ -4736,6 +4994,63 @@ mod window_state_save_tests {
         );
         let other = std::thread::spawn(on_event_loop_thread).join().unwrap();
         assert!(!other, "a spawned thread is never the event loop");
+    }
+
+    #[test]
+    fn fullscreen_exit_tracker_arms_only_on_fullscreen_to_windowed_and_ignores_synthetic_nudges() {
+        use super::{
+            compute_redraw_nudge_width, should_restore_after_nudge, FullscreenExitAction,
+            FullscreenExitRedrawTracker,
+        };
+
+        let mut tracker = FullscreenExitRedrawTracker::default();
+        // Normal windowed resizes must never arm a redraw nudge.
+        assert_eq!(tracker.observe(false, true), FullscreenExitAction::None);
+        assert!(!tracker.is_exit_pending());
+        assert!(!tracker.begin_nudge_if_pending());
+
+        // Entering fullscreen records state without scheduling an exit nudge.
+        assert_eq!(tracker.observe(true, true), FullscreenExitAction::None);
+        assert!(!tracker.is_exit_pending());
+
+        // Exiting fullscreen schedules the settle timer; follow-up animation
+        // resizes refresh it, while Moves do not re-arm after exit settled.
+        assert_eq!(
+            tracker.observe(false, true),
+            FullscreenExitAction::ScheduleRedraw
+        );
+        assert!(tracker.is_exit_pending());
+        assert_eq!(
+            tracker.observe(false, true),
+            FullscreenExitAction::ScheduleRedraw
+        );
+
+        // Re-entering fullscreen before settle cancels the pending exit nudge.
+        assert_eq!(tracker.observe(true, true), FullscreenExitAction::None);
+        assert!(!tracker.is_exit_pending());
+        assert!(!tracker.begin_nudge_if_pending());
+
+        // Exit via Moved (e.g. if final post-Space event is Moved) still arms.
+        assert_eq!(
+            tracker.observe(false, false),
+            FullscreenExitAction::ScheduleRedraw
+        );
+        assert!(tracker.begin_nudge_if_pending());
+        assert!(!tracker.begin_nudge_if_pending());
+
+        // Synthetic nudge resizes are ignored so they never loop or dirty state.
+        assert_eq!(
+            tracker.observe(false, true),
+            FullscreenExitAction::IgnoreSynthetic
+        );
+        tracker.finish_nudge();
+        assert_eq!(tracker.observe(false, true), FullscreenExitAction::None);
+
+        // Width nudge stays inside bounds and respects manual user drags.
+        assert_eq!(compute_redraw_nudge_width(1120.0, 460.0), 1119.0);
+        assert_eq!(compute_redraw_nudge_width(460.0, 460.0), 461.0);
+        assert!(should_restore_after_nudge(1119.0, 720.0, 1119.0, 720.0));
+        assert!(!should_restore_after_nudge(1050.0, 720.0, 1119.0, 720.0));
     }
 }
 

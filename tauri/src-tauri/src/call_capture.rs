@@ -30,6 +30,10 @@ pub struct CallSourceHealth {
     /// buffers) yet carry no remote audio, which `call_audio_live` alone
     /// cannot show.
     pub remote_audio_silent: bool,
+    /// Set by the recording loop while the live microphone-silence alert is
+    /// outstanding (`minutes-9bc8`): the mic stream may be delivering silent
+    /// buffers (denied TCC, wrong input, or hardware mute).
+    pub mic_audio_silent: bool,
     /// Which source is writing the system stem right now (#1266):
     /// `core_audio_tap` or `screencapturekit`. `None` before the helper says.
     pub call_audio_source: Option<String>,
@@ -653,6 +657,7 @@ impl NativeCallCaptureSession {
                 system_frames_silenced: 0,
                 last_update: chrono::Local::now().to_rfc3339(),
                 remote_audio_silent: false,
+                mic_audio_silent: false,
                 call_audio_source: None,
                 call_audio_tap_heard: false,
                 call_audio_tap_seconds: 0.0,
@@ -860,6 +865,7 @@ pub fn start_native_call_capture(
         system_frames_silenced: 0,
         last_update: chrono::Local::now().to_rfc3339(),
         remote_audio_silent: false,
+        mic_audio_silent: false,
         call_audio_source: None,
         call_audio_tap_heard: false,
         call_audio_tap_seconds: 0.0,
@@ -1636,6 +1642,7 @@ mod tests {
             system_frames_silenced: 0,
             last_update: chrono::Local::now().to_rfc3339(),
             remote_audio_silent: false,
+            mic_audio_silent: false,
             call_audio_source: None,
             call_audio_tap_heard: false,
             call_audio_tap_seconds: 0.0,

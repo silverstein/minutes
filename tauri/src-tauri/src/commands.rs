@@ -4090,8 +4090,10 @@ fn start_native_call_recording(
     // live. Independent of call detection: FaceTime is not detected, and its
     // call audio can arrive as digital silence while the mic is fine.
     let mut remote_silence = minutes_core::remote_silence::RemoteSilenceDetector::default();
+    let mut mic_silence = minutes_core::mic_silence::MicSilenceDetector::default();
     // Clears any stale live state now and on every exit from this function.
     let _remote_audio_state_guard = LiveRemoteAudioStateGuard::new();
+    let _mic_silence_guard = minutes_core::mic_silence::LiveMicSilenceGuard::new();
     while !stop_flag.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         // Stems grow ~200-400 KB/s; checking every 5 s overshoots by at most
@@ -4227,6 +4229,58 @@ fn start_native_call_recording(
                 source_health.call_audio_capture(),
             );
         }
+        if let Some(event) = mic_silence.observe(
+            std::time::Instant::now(),
+            minutes_core::mic_silence::MicLevelSample {
+                mic_level: if source_health.mic_live {
+                    source_health.mic_level
+                } else {
+                    0
+                },
+                mic_muted: minutes_core::streaming::is_mic_muted(),
+                remote_audio_active: source_health.call_audio_live
+                    && source_health.call_audio_level >= 2,
+            },
+        ) {
+            match event {
+                minutes_core::mic_silence::MicSilenceEvent::Alert(alert) => {
+                    let title = minutes_core::mic_silence::alert_title(alert.kind);
+                    let detail = minutes_core::mic_silence::alert_body(
+                        alert.kind,
+                        config.recording.device.as_deref(),
+                    );
+                    tracing::warn!(
+                        kind = alert.kind.as_str(),
+                        silent_secs = alert.silent_secs,
+                        "{title}: {detail}"
+                    );
+                    minutes_core::mic_silence::set_live_mic_silence(Some(
+                        minutes_core::mic_silence::LiveMicSilenceAlert {
+                            kind: alert.kind.as_str().to_string(),
+                            title: title.to_string(),
+                            detail: detail.clone(),
+                            silent_secs: alert.silent_secs,
+                            device: config.recording.device.clone(),
+                        },
+                    ));
+                    set_latest_output(
+                        latest_output,
+                        Some(OutputNotice {
+                            kind: "warning".into(),
+                            title: title.to_string(),
+                            path: output_path.display().to_string(),
+                            detail: detail.clone(),
+                            job_id: None,
+                        }),
+                    );
+                    show_user_notification_nonmodal(app_handle, title, &detail);
+                }
+                minutes_core::mic_silence::MicSilenceEvent::Recovered => {
+                    tracing::info!("microphone audio recovered after silence warning");
+                    minutes_core::mic_silence::set_live_mic_silence(None);
+                }
+            }
+        }
         if let Some((title, detail)) = session.take_call_audio_notice() {
             set_latest_output(
                 latest_output,
@@ -4243,6 +4297,7 @@ fn start_native_call_recording(
             show_user_notification_nonmodal(app_handle, &title, &detail);
         }
         source_health.remote_audio_silent = remote_silence.is_alerting();
+        source_health.mic_audio_silent = mic_silence.is_alerting();
         if let Ok(mut health) = call_capture_health.lock() {
             *health = Some(source_health);
         }
@@ -8148,6 +8203,9 @@ fn status_value(state: &AppState, include_readiness: bool) -> serde_json::Value 
     );
     let recording_live_status =
         recording_active.then(minutes_core::live_transcript::session_status);
+    let mic_silence_alert = recording_active
+        .then(minutes_core::mic_silence::current_live_mic_silence)
+        .flatten();
 
     let mut value = serde_json::json!({
         "recording": recording || (status.recording && !processing),
@@ -8163,6 +8221,7 @@ fn status_value(state: &AppState, include_readiness: bool) -> serde_json::Value 
         "updateState": update_state,
         "latestOutput": latest_output,
         "callCaptureHealth": call_capture_health,
+        "micSilenceAlert": mic_silence_alert,
         "autoRecordApp": if recording || starting { state.auto_record_app.lock().ok().and_then(|value| value.clone()) } else { None },
         "configWarning": Config::load_strict().err().map(|error| {
             let defaults = Config::default();
@@ -16917,6 +16976,7 @@ mod tests {
             system_frames_silenced: 0,
             last_update: now.to_rfc3339(),
             remote_audio_silent: false,
+            mic_audio_silent: false,
             call_audio_source: None,
             call_audio_tap_heard: false,
             call_audio_tap_seconds: 0.0,

@@ -1335,11 +1335,18 @@ fn run_scoped_room(
             "  Writable:  {} (notes.md, artifacts/, corrections/)",
             room.writable_dir.display()
         );
+        let before_digest = room.writable_digest();
         let status = room.run_plan(&plan)?;
-        eprintln!(
-            "Scoped Room outputs preserved at: {}",
-            room.writable_dir.display()
-        );
+        let changed = room.writable_digest() != before_digest;
+        if changed || args.keep_room {
+            eprintln!(
+                "Scoped Room outputs preserved at: {}",
+                room.writable_dir.display()
+            );
+        } else {
+            let _ = room.cleanup();
+            eprintln!("Scoped Room cleaned up (no changes written to writable/).");
+        }
         if !status.success() {
             bail!("sandboxed agent exited with {status}");
         }

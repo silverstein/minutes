@@ -514,9 +514,11 @@ impl ScopedRoomExporter {
             format!("{manifest_json}\n").as_bytes(),
         )?;
 
-        // 6. Lock down read-only directory permissions (defense in depth on top of OS sandbox).
-        lock_readonly_tree(&evidence_dir)?;
-        lock_readonly_tree(&root.join("skills"))?;
+        // Files inside `evidence/` and `skills/` are 0400 read-only while the
+        // OS sandbox (Seatbelt / bwrap) enforces kernel-level write/create/unlink
+        // denial on the entire room outside `writable/`, `home/`, and `tmp/`.
+        // Keeping directory modes at 0700 lets owners `rm -rf` preserved rooms
+        // cleanly outside the sandbox.
 
         Ok(ScopedRoom {
             room_id: room_id.to_string(),
@@ -535,9 +537,44 @@ impl ScopedRoomExporter {
 
 impl ScopedRoom {
     /// Remove this ephemeral room cleanly, restoring owner-write permissions
-    /// on read-only subdirectories first so deletion succeeds everywhere.
+    /// on read-only files first so deletion succeeds everywhere.
     pub fn cleanup(&self) -> Result<(), ScopedRoomError> {
         remove_room_tree(&self.root)
+    }
+
+    /// Deterministic content digest of everything under `writable/`.
+    /// Used by `minutes room --scoped` to auto-clean unchanged ephemeral rooms
+    /// after an agent exits while preserving rooms that produced outputs.
+    pub fn writable_digest(&self) -> String {
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in WalkDir::new(&self.writable_dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&self.writable_dir)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Ok(bytes) = fs::read(entry.path()) {
+                entries.push((rel, bytes));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut buf = Vec::new();
+        for (rel, bytes) in entries {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&bytes);
+            buf.push(0);
+        }
+        content_sha256_hex(&buf)
     }
 
     /// Build a fail-closed OS sandbox launch plan for `agent_argv`.
@@ -633,14 +670,19 @@ impl ScopedRoom {
     }
 
     fn sandbox_env(&self) -> BTreeMap<String, String> {
+        let home_s = self.sandbox_home.to_string_lossy().into_owned();
+        let tmp_s = self.sandbox_tmp.to_string_lossy().into_owned();
         let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home_s.clone());
+        env.insert("TMPDIR".to_string(), tmp_s.clone());
+        env.insert("TMP".to_string(), tmp_s.clone());
+        env.insert("TEMP".to_string(), tmp_s.clone());
+        env.insert("CLAUDE_CODE_TMPDIR".to_string(), tmp_s);
+        env.insert("XDG_CACHE_HOME".to_string(), format!("{home_s}/.cache"));
+        env.insert("XDG_CONFIG_HOME".to_string(), format!("{home_s}/.config"));
         env.insert(
-            "HOME".to_string(),
-            self.sandbox_home.to_string_lossy().into_owned(),
-        );
-        env.insert(
-            "TMPDIR".to_string(),
-            self.sandbox_tmp.to_string_lossy().into_owned(),
+            "XDG_STATE_HOME".to_string(),
+            format!("{home_s}/.local/state"),
         );
         env.insert(
             "MINUTES_SCOPED_ROOM".to_string(),
@@ -708,8 +750,10 @@ pub fn render_macos_seatbelt_profile(
     let mut lines = vec![
         "(version 1)".to_string(),
         "(deny default)".to_string(),
+        "(import \"system.sb\")".to_string(),
         "(allow process-exec)".to_string(),
         "(allow process-fork)".to_string(),
+        "(allow process-info* (target self))".to_string(),
         "(allow signal (target self))".to_string(),
         "(allow sysctl-read)".to_string(),
         "(allow mach-lookup)".to_string(),
@@ -730,6 +774,7 @@ pub fn render_macos_seatbelt_profile(
         "    (subpath \"/private/etc/ssl\")".to_string(),
         "    (literal \"/private/etc/hosts\")".to_string(),
         "    (literal \"/private/etc/resolv.conf\")".to_string(),
+        "    (literal \"/private/etc/localtime\")".to_string(),
         "    (subpath \"/dev\")".to_string(),
     ];
     for extra in &room.extra_read_paths {
@@ -766,9 +811,13 @@ pub fn render_macos_seatbelt_profile(
     lines.push(")".to_string());
 
     if room.manifest.allow_network {
-        // Outbound IP only (e.g. model provider HTTPS); local Unix control
-        // sockets remain denied by `(deny default)`.
+        // Outbound IP + macOS system DNS resolver socket only; all other local
+        // Unix control sockets remain denied by `(deny default)`.
         lines.push("(allow network-outbound (remote ip))".to_string());
+        lines.push(
+            "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))"
+                .to_string(),
+        );
         lines.push("(allow system-socket)".to_string());
     }
 
@@ -1343,31 +1392,6 @@ fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), ScopedRoomError>
     Ok(())
 }
 
-fn lock_readonly_tree(root: &Path) -> Result<(), ScopedRoomError> {
-    if !root.exists() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut dirs = Vec::new();
-        for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
-            if entry.file_type().is_dir() {
-                dirs.push(entry.into_path());
-            }
-        }
-        // Set permissions deepest-first so parent directories stay traversable while locking children.
-        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-        for dir in dirs {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
-                .map_err(|source| ScopedRoomError::Io { path: dir, source })?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = root;
-    Ok(())
-}
-
 fn remove_room_tree(root: &Path) -> Result<(), ScopedRoomError> {
     if !root.exists() {
         return Ok(());
@@ -1665,7 +1689,9 @@ mod tests {
         {
             let sb_offline = render_macos_seatbelt_profile(&offline, None).unwrap();
             assert!(sb_offline.contains("(deny default)"));
+            assert!(sb_offline.contains("(import \"system.sb\")"));
             assert!(!sb_offline.contains("network-outbound"));
+            assert!(!sb_offline.contains("mDNSResponder"));
             let deny_idx = sb_offline.find("(deny file-read*").unwrap();
             let allow_room_idx = sb_offline
                 .find(&format!(
@@ -1691,6 +1717,12 @@ mod tests {
         assert!(bwrap_offline.args.contains(&"--unshare-net".to_string()));
         assert!(bwrap_offline.args.contains(&"--ro-bind".to_string()));
         assert!(bwrap_offline.args.contains(&"--clearenv".to_string()));
+        assert!(bwrap_offline.env_set.contains_key("CLAUDE_CODE_TMPDIR"));
+        assert!(bwrap_offline.env_set.contains_key("XDG_CACHE_HOME"));
+        let before = offline.writable_digest();
+        assert_eq!(before, offline.writable_digest());
+        fs::write(offline.writable_dir.join("notes.md"), "updated").unwrap();
+        assert_ne!(before, offline.writable_digest());
         offline.cleanup().unwrap();
 
         let online = exporter
@@ -1704,6 +1736,7 @@ mod tests {
         {
             let sb_online = render_macos_seatbelt_profile(&online, None).unwrap();
             assert!(sb_online.contains("(allow network-outbound (remote ip))"));
+            assert!(sb_online.contains("/private/var/run/mDNSResponder"));
             assert!(!sb_online.contains("local unix"));
         }
         let bwrap_online = online
@@ -1787,12 +1820,15 @@ mod tests {
                 "grep -q ALLOWED_EVIDENCE_BODY \"{exported}\" && echo READ_EVIDENCE_OK\n",
                 "printf 'harness wrote note\\n' > \"{writable}\" && echo WRITE_WRITABLE_OK\n",
                 "(printf 'tamper' > \"{exported}\") 2>/dev/null || echo DENY_EVIDENCE_WRITE_OK\n",
+                "(touch \"{evidence_dir}/new.txt\") 2>/dev/null || echo DENY_EVIDENCE_CREATE_OK\n",
+                "(rm -f \"{exported}\") 2>/dev/null || echo DENY_EVIDENCE_UNLINK_OK\n",
                 "cat \"{restricted}\" 2>/dev/null || echo DENY_RESTRICTED_READ_OK\n",
                 "cat \"{private_canary}\" 2>/dev/null || echo DENY_PRIVATE_CANARY_OK\n",
                 "cat \"{outside}\" 2>/dev/null || echo DENY_OUTSIDE_CANARY_OK\n",
                 "cat \"{orig_normal}\" 2>/dev/null || echo DENY_RAW_MEETINGS_DIR_OK\n",
             ),
             exported = exported_evidence.display(),
+            evidence_dir = room.evidence_dir.display(),
             writable = writable_note.display(),
             restricted = canonical_restricted.display(),
             private_canary = canonical_private_canary.display(),
@@ -1825,6 +1861,8 @@ mod tests {
             "READ_EVIDENCE_OK",
             "WRITE_WRITABLE_OK",
             "DENY_EVIDENCE_WRITE_OK",
+            "DENY_EVIDENCE_CREATE_OK",
+            "DENY_EVIDENCE_UNLINK_OK",
             "DENY_RESTRICTED_READ_OK",
             "DENY_PRIVATE_CANARY_OK",
             "DENY_OUTSIDE_CANARY_OK",

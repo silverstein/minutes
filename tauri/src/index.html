@@ -1413,6 +1413,17 @@
     }
 
     @container listsearch (max-width: 280px) {
+      .list-header-actions {
+        width: 100%;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      .list-toggle-btn {
+        padding: 5px 6px;
+        flex: 1 0 auto;
+      }
+
       .list-toggle-btn .label-long {
         display: none;
       }
@@ -2261,7 +2272,16 @@
 
 
     .list-toggle-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
       padding: 6px 10px;
+      white-space: nowrap;
+    }
+
+    .list-toggle-btn .live-doc-badge {
+      margin-left: 0;
     }
 
     .recall-toggle-btn {
@@ -6053,9 +6073,9 @@
     /* ── Upcoming meeting ── */
     .upcoming {
       display: none;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px 10px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
       padding: 10px 14px;
       background: var(--green-tint-soft);
       border-bottom: 1px solid var(--green-border);
@@ -6065,8 +6085,15 @@
       display: flex;
     }
 
+    .upcoming-header {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      min-width: 0;
+    }
+
     .upcoming-info {
-      flex: 1 1 140px;
+      flex: 1;
       min-width: 0;
     }
 
@@ -6074,6 +6101,7 @@
       flex: none;
       width: 24px;
       height: 24px;
+      margin: -2px -4px 0 0;
       border: none;
       border-radius: 6px;
       background: transparent;
@@ -6124,12 +6152,8 @@
 
     .upcoming-icon {
       font-size: var(--text-base);
+      line-height: 1.2;
       flex-shrink: 0;
-    }
-
-    .upcoming-info {
-      flex: 1;
-      min-width: 0;
     }
 
     .upcoming-title {
@@ -6145,10 +6169,24 @@
       font-size: var(--text-meta);
       color: var(--accent);
       font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
-    .upcoming .btn {
-      flex-shrink: 0;
+    .upcoming-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .upcoming-actions .btn {
+      flex: 1 0 auto;
+      justify-content: center;
+      white-space: nowrap;
+      padding-left: 10px;
+      padding-right: 10px;
     }
 
     /* ── Call detected banner ──
@@ -6159,8 +6197,9 @@
        carried no actionable info. */
     .call-detected {
       display: none;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      gap: 8px 10px;
       padding: 10px 12px 10px 16px;
       background: var(--green-tint-soft);
       border-bottom: 1px solid var(--green-border);
@@ -6179,7 +6218,7 @@
       font-size: var(--text-body);
       font-weight: 600;
       color: var(--text);
-      flex: 1;
+      flex: 1 1 90px;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -7774,16 +7813,14 @@
     <!-- Search -->
     <div class="search-wrap">
       <div class="list-header-actions">
-        <div class="list-header-group">
-          <button class="sidebar-collapse-btn" id="btn-sidebar-collapse" type="button" aria-label="Collapse list pane" title="Collapse list pane"><span class="sidebar-glyph-chevron" aria-hidden="true">‹</span><svg class="sidebar-glyph-panel" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25"/><path d="M6 2.75v10.5"/></svg></button>
-        </div>
+        <div class="list-header-group"><button class="sidebar-collapse-btn" id="btn-sidebar-collapse" type="button" aria-label="Collapse list pane" title="Collapse list pane"><span class="sidebar-glyph-chevron" aria-hidden="true">‹</span><svg class="sidebar-glyph-panel" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25"/><path d="M6 2.75v10.5"/></svg></button></div>
         <!-- Recall opens a panel; it is navigation, not capture, so it lives
              with the other pane controls rather than beside Start Recording.
              Same id and nudge element: every existing handler keeps working. -->
         <button class="list-toggle-btn recall-toggle-btn" id="btn-assistant" type="button" aria-expanded="false" title="Open Recall">Recall <span class="recall-nudge"
             id="recall-nudge" aria-label="Recall has new content"></span></button>
         <button class="list-toggle-btn" id="btn-documents-toggle" type="button" aria-pressed="false" aria-label="Show documents"><span class="label-long">Documents</span><span class="label-short" aria-hidden="true">Docs</span></button>
-        <button class="list-toggle-btn" id="btn-live-doc-open" type="button" aria-pressed="false" title="Live Doc: shared outline, agenda, notes and proposals (⌘⇧D)"><span>Live Doc</span><span class="live-doc-badge" id="live-doc-badge" hidden></span></button>
+        <button class="list-toggle-btn" id="btn-live-doc-open" type="button" aria-pressed="false" aria-label="Live Doc" title="Live Doc: shared outline, agenda, notes and proposals (⌘⇧D)"><span class="label-long">Live Doc</span><span class="label-short" aria-hidden="true">Doc</span><span class="live-doc-badge" id="live-doc-badge" hidden></span></button>
       </div>
       <div class="search-field">
         <svg class="search-field-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.5 10.5 14 14"/></svg>
@@ -7808,14 +7845,18 @@
 
     <!-- Upcoming meeting suggestion -->
     <div class="upcoming" id="upcoming">
-      <div class="upcoming-icon">📅</div>
-      <div class="upcoming-info">
-        <div class="upcoming-title" id="upcoming-title"></div>
-        <div class="upcoming-time" id="upcoming-time"></div>
+      <div class="upcoming-header">
+        <div class="upcoming-icon">📅</div>
+        <div class="upcoming-info">
+          <div class="upcoming-title" id="upcoming-title"></div>
+          <div class="upcoming-time" id="upcoming-time"></div>
+        </div>
+        <button class="upcoming-dismiss" id="btn-dismiss-upcoming" type="button" aria-haspopup="menu" aria-label="Hide this suggestion" title="Hide this suggestion">&times;</button>
       </div>
-      <button class="btn btn-secondary btn-sm" id="btn-prep-upcoming" type="button" title="Seed local memory into Live Doc before this call">Prep for call</button>
-      <button class="btn btn-primary btn-sm" id="btn-record-upcoming">Record</button>
-      <button class="upcoming-dismiss" id="btn-dismiss-upcoming" type="button" aria-haspopup="menu" aria-label="Hide this suggestion" title="Hide this suggestion">&times;</button>
+      <div class="upcoming-actions">
+        <button class="btn btn-secondary btn-sm" id="btn-prep-upcoming" type="button" title="Seed local memory into Live Doc before this call">Prep for call</button>
+        <button class="btn btn-primary btn-sm" id="btn-record-upcoming">Record</button>
+      </div>
     </div>
 
     <!-- Live Meeting Doc promote nudge (shown after a recording saves when approved items exist) -->

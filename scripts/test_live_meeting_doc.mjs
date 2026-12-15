@@ -1048,3 +1048,23 @@ test("prepForUpcoming replaces self attendee in #live-doc-prep-person using back
   assert.equal(get("live-doc-prep-topic").value, "X1 x Origin Ventures");
   assert.equal(get("live-doc-prep-person").value, "Brent Hill");
 });
+
+test("narrow sidebar responsiveness: upcoming banner uses 2-row card and Live Doc toggle stays single-line with short label", () => {
+  const html = readFileSync(new URL("../tauri/src/index.html", import.meta.url), "utf8");
+  const upcomingStart = html.indexOf('<div class="upcoming" id="upcoming">');
+  const upcomingEnd = html.indexOf("<!-- Live Meeting Doc promote nudge", upcomingStart);
+  assert.ok(upcomingStart >= 0 && upcomingEnd > upcomingStart);
+  const upcomingBlock = html.slice(upcomingStart, upcomingEnd);
+  assert.ok(upcomingBlock.includes('class="upcoming-header"'));
+  assert.ok(upcomingBlock.includes('class="upcoming-actions"'));
+  assert.ok(upcomingBlock.indexOf('id="btn-dismiss-upcoming"') < upcomingBlock.indexOf('class="upcoming-actions"'));
+
+  // Only one .upcoming-info CSS block should exist so flex sizing cannot be shadowed.
+  assert.equal((html.match(/^\s*\.upcoming-info\s*\{/gm) || []).length, 1);
+
+  // Live Doc sidebar toggle keeps single-line layout and exposes a narrow-sidebar short label.
+  assert.match(
+    html,
+    /id="btn-live-doc-open"[^>]*aria-label="Live Doc"[^>]*><span class="label-long">Live Doc<\/span><span class="label-short" aria-hidden="true">Doc<\/span>/
+  );
+});

@@ -7719,6 +7719,9 @@
         <span class="call-health-chip" id="recording-health-audio">Call audio waiting</span>
       </div>
       <div class="recording-transcript-state" id="recording-transcript-state" role="status" aria-live="polite">Listening…</div>
+      <div class="live-call-warning" id="recording-mic-silence-warning" role="alert" hidden>
+        <span id="recording-mic-silence-warning-text"></span>
+      </div>
       <div class="audio-viz" id="audio-viz"></div>
       <div class="live-bar-speakers" id="recording-bar-speakers" role="group" aria-label="Detected speakers" aria-live="off" hidden></div>
       <div class="recording-actions">
@@ -11125,11 +11128,15 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           // carries no remote audio at all, e.g. FaceTime or a phone call
           // answered on this Mac. The recording loop flags that state.
           const remoteAudioSilent = !!(callHealth && callHealth.remote_audio_silent);
+          const micAudioSilent = !!((callHealth && callHealth.mic_audio_silent) || status.micSilenceAlert);
+          const micHealthLabel = micAudioSilent
+            ? 'Mic silent'
+            : (callHealth && callHealth.mic_live ? 'Mic live' : 'Mic missing');
           const callAudioLabel = remoteAudioSilent
             ? 'Not hearing the other side'
             : (callHealth && callHealth.call_audio_live ? 'Call audio live' : 'Call audio missing');
           if (callHealth) {
-            statusBits.push(callHealth.mic_live ? 'Mic live' : 'Mic missing');
+            statusBits.push(micHealthLabel);
             statusBits.push(callAudioLabel);
           }
           recordingLabel.textContent = stopRequested
@@ -11139,10 +11146,20 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
               : currentModeLabel(mode));
           if (callHealth) {
             recordingSourceHealth.classList.add('active');
-            setCallHealthChip(recordingHealthMic, callHealth.mic_live ? 'Mic live' : 'Mic missing', callHealth.mic_live);
+            setCallHealthChip(recordingHealthMic, micHealthLabel, callHealth.mic_live && !micAudioSilent);
             setCallHealthChip(recordingHealthAudio, callAudioLabel, callHealth.call_audio_live && !remoteAudioSilent);
           } else {
             recordingSourceHealth.classList.remove('active');
+          }
+          const micWarnEl = document.getElementById('recording-mic-silence-warning');
+          const micWarnTextEl = document.getElementById('recording-mic-silence-warning-text');
+          if (micWarnEl && micWarnTextEl) {
+            if (status.micSilenceAlert && status.micSilenceAlert.detail) {
+              micWarnTextEl.textContent = `${status.micSilenceAlert.title}: ${status.micSilenceAlert.detail}`;
+              micWarnEl.hidden = false;
+            } else {
+              micWarnEl.hidden = true;
+            }
           }
           recordingBar.classList.add('active');
           processingBar.classList.toggle('active', isProcessing);

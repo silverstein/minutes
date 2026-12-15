@@ -1067,4 +1067,9 @@ test("narrow sidebar responsiveness: upcoming banner uses 2-row card and Live Do
     html,
     /id="btn-live-doc-open"[^>]*aria-label="Live Doc"[^>]*><span class="label-long">Live Doc<\/span><span class="label-short" aria-hidden="true">Doc<\/span>/
   );
+
+  // Recording bar surfaces persistent live mic-silence alerts (minutes-9bc8).
+  assert.ok(html.includes('id="recording-mic-silence-warning" role="alert" hidden'));
+  assert.ok(html.includes('id="recording-mic-silence-warning-text"'));
+  assert.ok(html.includes("status.micSilenceAlert"));
 });

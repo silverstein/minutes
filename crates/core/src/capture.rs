@@ -1843,6 +1843,9 @@ fn record_to_wav_dual_source(
     // Mixer stats for diagnosing dual-source issues
     let mut slot_stats = DualSlotStats::default();
     let mut peak_level: u32 = 0;
+    let mut mic_silence = crate::mic_silence::MicSilenceDetector::default();
+    let _mic_silence_guard = crate::mic_silence::LiveMicSilenceGuard::new();
+    let mic_device_label = plan.voice_override.clone();
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
@@ -1867,7 +1870,43 @@ fn record_to_wav_dual_source(
         crate::streaming::refresh_mic_mute_from_sentinel();
 
         let call_app_active = detect_active_call_app(config).is_some();
-        match safety_guard.check(audio_level(), call_app_active) {
+        let current_level = audio_level();
+        if let Some(event) = mic_silence.observe(
+            Instant::now(),
+            crate::mic_silence::MicLevelSample {
+                mic_level: current_level,
+                mic_muted: crate::streaming::is_mic_muted(),
+                remote_audio_active: false,
+            },
+        ) {
+            match event {
+                crate::mic_silence::MicSilenceEvent::Alert(alert) => {
+                    let title = crate::mic_silence::alert_title(alert.kind);
+                    let detail =
+                        crate::mic_silence::alert_body(alert.kind, mic_device_label.as_deref());
+                    tracing::warn!(
+                        kind = alert.kind.as_str(),
+                        silent_secs = alert.silent_secs,
+                        "{title}: {detail}"
+                    );
+                    crate::mic_silence::set_live_mic_silence(Some(
+                        crate::mic_silence::LiveMicSilenceAlert {
+                            kind: alert.kind.as_str().to_string(),
+                            title: title.to_string(),
+                            detail: detail.clone(),
+                            silent_secs: alert.silent_secs,
+                            device: mic_device_label.clone(),
+                        },
+                    ));
+                    send_silence_notification_msg(&format!("{title}: {detail}"));
+                }
+                crate::mic_silence::MicSilenceEvent::Recovered => {
+                    tracing::info!("microphone audio recovered after silence warning");
+                    crate::mic_silence::set_live_mic_silence(None);
+                }
+            }
+        }
+        match safety_guard.check(current_level, call_app_active) {
             SafetyAction::None => {}
             SafetyAction::Nudge(msg) => {
                 tracing::info!("{}", msg);
@@ -2355,6 +2394,8 @@ pub fn record_to_wav_with_lifecycle(
         safety_guard = safety_guard.with_intent(intent);
     }
     let mut peak_level = 0;
+    let mut mic_silence = crate::mic_silence::MicSilenceDetector::default();
+    let _mic_silence_guard = crate::mic_silence::LiveMicSilenceGuard::new();
 
     // Wait for stop signal (Ctrl+C sets stop_flag, `minutes stop` writes sentinel)
     while !stop_flag.load(Ordering::Relaxed) {
@@ -2386,6 +2427,47 @@ pub fn record_to_wav_with_lifecycle(
         let call_app_active = detect_active_call_app(config).is_some();
         let current_level = audio_level();
         peak_level = peak_level.max(current_level);
+        #[cfg(feature = "streaming")]
+        let mic_muted = crate::streaming::is_mic_muted();
+        #[cfg(not(feature = "streaming"))]
+        let mic_muted = false;
+        if let Some(event) = mic_silence.observe(
+            Instant::now(),
+            crate::mic_silence::MicLevelSample {
+                mic_level: current_level,
+                mic_muted,
+                remote_audio_active: false,
+            },
+        ) {
+            match event {
+                crate::mic_silence::MicSilenceEvent::Alert(alert) => {
+                    let title = crate::mic_silence::alert_title(alert.kind);
+                    let detail = crate::mic_silence::alert_body(
+                        alert.kind,
+                        Some(current_device_name.as_str()),
+                    );
+                    tracing::warn!(
+                        kind = alert.kind.as_str(),
+                        silent_secs = alert.silent_secs,
+                        "{title}: {detail}"
+                    );
+                    crate::mic_silence::set_live_mic_silence(Some(
+                        crate::mic_silence::LiveMicSilenceAlert {
+                            kind: alert.kind.as_str().to_string(),
+                            title: title.to_string(),
+                            detail: detail.clone(),
+                            silent_secs: alert.silent_secs,
+                            device: Some(current_device_name.clone()),
+                        },
+                    ));
+                    send_silence_notification_msg(&format!("{title}: {detail}"));
+                }
+                crate::mic_silence::MicSilenceEvent::Recovered => {
+                    tracing::info!("microphone audio recovered after silence warning");
+                    crate::mic_silence::set_live_mic_silence(None);
+                }
+            }
+        }
         match safety_guard.check(current_level, call_app_active) {
             SafetyAction::None => {}
             SafetyAction::Nudge(msg) => {

@@ -1244,7 +1244,13 @@ fn run_scoped_room(
     }
 
     let plan = match agent_argv.as_deref() {
-        Some(argv) => Some(room.prepare_launch_for_backend(backend, argv)?),
+        Some(argv) => {
+            let mut p = room.prepare_launch_for_backend(backend, argv)?;
+            for key in ["REX_SESSION", "REX_BLOCK", "REX_SOCKET", "HERDR_ENV"] {
+                p.env_remove.push(key.to_string());
+            }
+            Some(p)
+        }
         None => None,
     };
     let commands = plan

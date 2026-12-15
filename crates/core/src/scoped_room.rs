@@ -566,13 +566,7 @@ impl ScopedRoom {
         }
 
         let env_set = self.sandbox_env();
-        let env_remove = vec![
-            "REX_SESSION".into(),
-            "REX_BLOCK".into(),
-            "REX_SOCKET".into(),
-            "HERDR_ENV".into(),
-            "SSH_AUTH_SOCK".into(),
-        ];
+        let env_remove = vec!["SSH_AUTH_SOCK".into()];
 
         match backend {
             IsolationBackend::MacosSeatbelt => {
@@ -1397,6 +1391,10 @@ fn remove_room_tree(root: &Path) -> Result<(), ScopedRoomError> {
         for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
             if let Ok(meta) = fs::metadata(entry.path()) {
                 let mut perms = meta.permissions();
+                // On non-Unix targets (Windows), `set_readonly(false)` only
+                // clears the FILE_ATTRIBUTE_READONLY bit on owner-private
+                // files we are immediately deleting.
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(entry.path(), perms);
             }

@@ -626,17 +626,22 @@ impl DecodedCall {
         }
     }
 
-    /// True when an emitted line either starts in `stretch` or overlaps a
-    /// meaningful portion of it on the planned clock. Checking coverage (not
-    /// only `line.stretch == Some(index)`) avoids falsely retrying a chunk
-    /// whose speech was already transcribed as part of a multi-stretch or
-    /// cross-chunk segment.
+    /// True when an emitted line containing actual spoken words either starts in
+    /// `stretch` or overlaps a meaningful portion of it on the planned clock.
+    /// Checking coverage (not only `line.stretch == Some(index)`) avoids falsely
+    /// retrying a chunk whose speech was already transcribed as part of a
+    /// multi-stretch or cross-chunk segment, while ignoring tag-only non-speech
+    /// lines (e.g. `[Laughter]`, `[Multiple voices]`, `[inaudible]`) so a single
+    /// sound tag spanning a 30 s group never suppresses lost-speech retries.
     fn stretch_is_covered(&self, index: usize, stretch: &Stretch) -> bool {
         let stretch_start = stretch.start as f64;
         let stretch_end = stretch.end as f64;
         let stretch_len = (stretch_end - stretch_start).max(0.0);
         let min_overlap = (SPEECH_START_MIN_SAMPLES as f64).min(stretch_len * 0.5);
         self.lines.iter().any(|line| {
+            if !line_has_spoken_words(&line.text) {
+                return false;
+            }
             if line.stretch == Some(index) {
                 return true;
             }
@@ -660,6 +665,31 @@ impl DecodedCall {
         lost.dedup();
         lost
     }
+}
+
+/// True when `text` contains at least one alphanumeric character outside
+/// matched `[...]` or `(...)` non-speech sound tags (e.g. `[Laughter]`,
+/// `[Multiple voices]`, `[inaudible]`, `(music)`). Unclosed delimiters are
+/// treated as literal text so real speech is never discarded.
+fn line_has_spoken_words(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'[' || b == b'(' {
+            let close = if b == b'[' { b']' } else { b')' };
+            if let Some(rel_end) = bytes[idx + 1..].iter().position(|&c| c == close) {
+                idx += 1 + rel_end + 1;
+                continue;
+            }
+        }
+        let ch = text[idx..].chars().next().unwrap();
+        if ch.is_alphanumeric() {
+            return true;
+        }
+        idx += ch.len_utf8();
+    }
+    false
 }
 
 /// One decoder call on `chunks` with the kept pauses between them. `retry`
@@ -1946,6 +1976,82 @@ mod tests {
         assert_eq!(
             out.lines,
             vec!["[0:01] First chunk only.", "[0:07] Recovered second chunk."]
+        );
+    }
+
+    #[test]
+    fn non_speech_sound_tag_helper_distinguishes_tags_from_spoken_words() {
+        assert!(!line_has_spoken_words(""));
+        assert!(!line_has_spoken_words("   ...  "));
+        assert!(!line_has_spoken_words("[Laughter]"));
+        assert!(!line_has_spoken_words("[Multiple voices]"));
+        assert!(!line_has_spoken_words("[inaudible]"));
+        assert!(!line_has_spoken_words("[Sounds of a computer room]"));
+        assert!(!line_has_spoken_words("(music) [laughter] ..."));
+        assert!(!line_has_spoken_words("♪ ♪"));
+
+        assert!(line_has_spoken_words(
+            "[Laughter] I can't remember what I'm supposed to do."
+        ));
+        assert!(line_has_spoken_words("Hello (inaudible) world"));
+        assert!(line_has_spoken_words("[unclosed real speech"));
+        assert!(line_has_spoken_words("小林さんこんにちは"));
+    }
+
+    #[test]
+    fn a_sound_tag_spanning_a_group_does_not_suppress_lost_speech_retry() {
+        // Reproduces Discussion #1375 (@RazorII): Whisper emits a single
+        // `[Laughter]` line spanning a multi-chunk group. Because the line has
+        // no spoken words, neither chunk is covered and both must retry alone
+        // to recover the real speech.
+        let samples = burst_audio(14.0, &[(1.0, 3.0, 1), (7.0, 3.0, 2)]);
+        let plan = DecodePlan::for_source(&samples, 30 * S);
+        assert_eq!(plan.groups().len(), 1);
+        assert_eq!(plan.groups()[0].chunks.len(), 2);
+
+        let mut calls = 0;
+        let mut decoder = |audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+            calls += 1;
+            let dur = audio.len() as f64 / S as f64;
+            if calls == 1 {
+                Ok(Some(DecodedAudio {
+                    segments: vec![TimedText {
+                        start: 0.0,
+                        end: dur,
+                        text: "[Laughter]".into(),
+                        words: Vec::new(),
+                    }],
+                    stats: FilterStats::default(),
+                }))
+            } else {
+                let text = if calls == 2 {
+                    "First chunk recovered."
+                } else {
+                    "Second chunk recovered."
+                };
+                Ok(Some(DecodedAudio {
+                    segments: vec![TimedText {
+                        start: 0.0,
+                        end: dur.min(2.8),
+                        text: text.into(),
+                        words: Vec::new(),
+                    }],
+                    stats: FilterStats::default(),
+                }))
+            }
+        };
+
+        let out = decode_groups(&mut decoder, &samples, plan.groups(), 0).unwrap();
+        assert_eq!(
+            calls, 3,
+            "a tag-only [Laughter] line spanning the group must retry both uncovered chunks"
+        );
+        assert_eq!(
+            out.lines,
+            vec![
+                "[0:01] First chunk recovered.",
+                "[0:07] Second chunk recovered."
+            ]
         );
     }
 }

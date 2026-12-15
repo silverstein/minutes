@@ -29,6 +29,10 @@
 use crate::program_resume;
 use anyhow::{bail, Context, Result};
 use minutes_core::meeting_doc::{build_memory_prep_cards, MeetingDocError, MeetingDocStore};
+use minutes_core::scoped_room::{
+    detect_isolation_backend, IsolationBackend, RoomMode, ScopedRoomExporter, ScopedRoomSpec,
+    TrustMode, DEFAULT_MAX_SCOPED_MEETINGS,
+};
 use minutes_core::workspace::{
     CorrectionConfidence, CorrectionDecision, CorrectionList, HarnessWorkspace, SessionLifecycle,
     WorkspaceError,
@@ -118,6 +122,15 @@ impl HostSelection {
 #[derive(Debug, Clone)]
 pub struct RoomArgs {
     pub host: HostSelection,
+    pub mode: RoomMode,
+    pub scoped: bool,
+    pub allow_network: bool,
+    pub allow_read: Vec<PathBuf>,
+    pub scope_person: Option<String>,
+    pub scope_meeting: Option<String>,
+    pub max_meetings: usize,
+    pub print_profile: bool,
+    pub keep_room: bool,
     pub rex_session: Option<String>,
     pub label: String,
     pub agent: Option<String>,
@@ -145,6 +158,10 @@ pub struct PlannedCommand {
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomResult {
     pub host: WorkspaceHost,
+    pub trust_mode: TrustMode,
+    pub mode: RoomMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation_backend: Option<IsolationBackend>,
     pub capabilities: HostCapabilities,
     pub dry_run: bool,
     pub label: String,
@@ -164,6 +181,10 @@ pub struct RoomResult {
     /// Active live session published in the workspace, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exported_meetings: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded_restricted: Option<usize>,
     pub commands: Vec<PlannedCommand>,
 }
 
@@ -1016,6 +1037,10 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
     }
     let capture_active = capture_is_active();
 
+    if args.scoped {
+        return run_scoped_room(&args, &label, config, &workspace);
+    }
+
     if args.print_path {
         if args.cwd.is_some() {
             bail!(
@@ -1096,7 +1121,12 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
         }
     } else if result.host == WorkspaceHost::Plain {
         if agent_argv.is_none() {
-            print_plain_room_guide(&result.workspace_dir, &workspace.live_dir(), args.with_doc);
+            print_plain_room_guide(
+                &result.workspace_dir,
+                &workspace.live_dir(),
+                args.mode,
+                args.with_doc,
+            );
         }
     } else {
         let panes = if args.with_doc {
@@ -1133,11 +1163,15 @@ pub fn cmd_room(args: RoomArgs, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn print_plain_room_guide(workspace_dir: &str, live_dir: &Path, with_doc: bool) {
-    eprintln!("Minutes workspace ready (plain terminal).");
+fn print_plain_room_guide(workspace_dir: &str, live_dir: &Path, mode: RoomMode, with_doc: bool) {
+    eprintln!(
+        "Minutes workspace ready (plain terminal, Trusted Local, mode: {}).",
+        mode.as_str()
+    );
     eprintln!("  Workspace: {workspace_dir}");
+    eprintln!("  Skill:     {}", mode.skill_path());
     eprintln!("  Open it:   cd \"{workspace_dir}\" && codex   (or claude, opencode, pi, ...)");
-    eprintln!("  Or run:    minutes room --agent codex");
+    eprintln!("  Or run:    minutes room --agent codex   (add --scoped for OS-enforced isolation)");
     eprintln!(
         "  Live:      {} holds transcript.md (read-only) and notes.md (shared) while a call is captured.",
         live_dir.display()
@@ -1146,6 +1180,191 @@ fn print_plain_room_guide(workspace_dir: &str, live_dir: &Path, with_doc: bool) 
     if with_doc {
         eprintln!("  Doc:       minutes doc watch   (plain hosts open no panes)");
     }
+}
+
+/// OS-enforced Scoped Room (`minutes room --scoped`, RFC 0009 v0.44).
+///
+/// Fails closed if OS isolation is unavailable on this host, if a restricted
+/// session is active, or if incompatible host/path options are passed.
+fn run_scoped_room(
+    args: &RoomArgs,
+    label: &str,
+    config: &Config,
+    workspace: &HarnessWorkspace,
+) -> Result<()> {
+    if args.cwd.is_some() {
+        bail!("--scoped cannot be combined with --cwd (Scoped Rooms export an isolated room directory)");
+    }
+    if matches!(args.host, HostSelection::Rex | HostSelection::Herdr) {
+        bail!(
+            "--scoped requires `--host plain` (or `--host auto`) so the harness runs inside the OS sandbox without terminal-host control sockets"
+        );
+    }
+
+    // Fail closed BEFORE exporting anything if OS isolation is unavailable.
+    let backend = detect_isolation_backend()?;
+    let agent_argv = resolve_agent_argv(args, config)?;
+
+    let spec = ScopedRoomSpec {
+        room_id: None,
+        mode: args.mode,
+        max_meetings: if args.max_meetings == 0 {
+            DEFAULT_MAX_SCOPED_MEETINGS
+        } else {
+            args.max_meetings
+        },
+        person_filter: args.scope_person.clone(),
+        meeting_filter: args.scope_meeting.clone(),
+        allow_network: args.allow_network,
+        extra_read_paths: args.allow_read.clone(),
+    };
+
+    let exporter = ScopedRoomExporter::for_config(config).with_workspace(workspace.clone());
+    let room = exporter.export(&spec)?;
+
+    if args.print_path {
+        println!("{}", room.root.display());
+        return Ok(());
+    }
+
+    if args.print_profile {
+        let preview_argv = agent_argv
+            .clone()
+            .unwrap_or_else(|| vec!["/bin/sh".to_string()]);
+        let plan = room.prepare_launch_for_backend(backend, &preview_argv)?;
+        if let Some(profile) = plan.profile_text.as_deref() {
+            print!("{profile}");
+        } else {
+            println!("{} {}", plan.program, plan.args.join(" "));
+        }
+        if !args.keep_room {
+            let _ = room.cleanup();
+        }
+        return Ok(());
+    }
+
+    let plan = match agent_argv.as_deref() {
+        Some(argv) => {
+            let mut p = room.prepare_launch_for_backend(backend, argv)?;
+            for key in ["REX_SESSION", "REX_BLOCK", "REX_SOCKET", "HERDR_ENV"] {
+                p.env_remove.push(key.to_string());
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    let commands = plan
+        .as_ref()
+        .map(|p| {
+            vec![PlannedCommand {
+                program: p.program.clone(),
+                args: p.args.clone(),
+            }]
+        })
+        .unwrap_or_default();
+
+    let result = RoomResult {
+        host: WorkspaceHost::Plain,
+        trust_mode: TrustMode::ScopedRoom,
+        mode: args.mode,
+        isolation_backend: Some(backend),
+        capabilities: WorkspaceHost::Plain.capabilities(),
+        dry_run: args.dry_run,
+        label: label.to_string(),
+        session_id: None,
+        window_id: None,
+        transcript_block_id: None,
+        doc_block_id: None,
+        agent_block_id: None,
+        prep_cards_seeded: None,
+        workspace_dir: room.root.to_string_lossy().into_owned(),
+        live_session_id: room.manifest.live_session_id.clone(),
+        exported_meetings: Some(room.manifest.exported_meetings.len()),
+        excluded_restricted: Some(room.manifest.excluded_restricted_count),
+        commands,
+    };
+
+    if args.dry_run {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            eprintln!(
+                "Minutes scoped room plan ({}, mode: {}):",
+                backend.as_str(),
+                args.mode.as_str()
+            );
+            eprintln!("  Room:      {}", result.workspace_dir);
+            eprintln!(
+                "  Evidence:  {} authorized meeting(s) read-only ({} restricted/excluded)",
+                room.manifest.exported_meetings.len(),
+                room.manifest.excluded_restricted_count
+            );
+            eprintln!(
+                "  Network:   {}",
+                if args.allow_network {
+                    "outbound IP enabled (local Unix control sockets blocked)"
+                } else {
+                    "disabled"
+                }
+            );
+            for cmd in &result.commands {
+                println!("{} {}", cmd.program, cmd.args.join(" "));
+            }
+        }
+        if !args.keep_room {
+            let _ = room.cleanup();
+        }
+        return Ok(());
+    }
+
+    if let Some(plan) = plan {
+        eprintln!(
+            "Starting sandboxed `{}` in Scoped Room `{}` ({}, mode: {}).",
+            agent_argv.as_ref().map(|v| v[0].as_str()).unwrap_or(""),
+            room.room_id,
+            backend.as_str(),
+            args.mode.as_str()
+        );
+        eprintln!("  Room:      {}", room.root.display());
+        eprintln!(
+            "  Evidence:  {} authorized meeting(s) read-only ({} restricted/excluded)",
+            room.manifest.exported_meetings.len(),
+            room.manifest.excluded_restricted_count
+        );
+        eprintln!(
+            "  Writable:  {} (notes.md, artifacts/, corrections/)",
+            room.writable_dir.display()
+        );
+        let status = room.run_plan(&plan)?;
+        eprintln!(
+            "Scoped Room outputs preserved at: {}",
+            room.writable_dir.display()
+        );
+        if !status.success() {
+            bail!("sandboxed agent exited with {status}");
+        }
+    } else if args.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        eprintln!(
+            "Minutes Scoped Room ready ({}, mode: {}).",
+            backend.as_str(),
+            args.mode.as_str()
+        );
+        eprintln!("  Room:      {}", room.root.display());
+        eprintln!(
+            "  Evidence:  {} authorized meeting(s) read-only ({} restricted/excluded)",
+            room.manifest.exported_meetings.len(),
+            room.manifest.excluded_restricted_count
+        );
+        eprintln!(
+            "  Writable:  {} (notes.md, artifacts/, corrections/)",
+            room.writable_dir.display()
+        );
+        eprintln!("  Launch:    minutes room --scoped --agent <cmd> [--allow-network]");
+    }
+
+    Ok(())
 }
 
 /// Plain host: no panes. With an agent, run it in this terminal inside the
@@ -1161,6 +1380,9 @@ fn run_plain_room(
         .unwrap_or_default();
     let result = RoomResult {
         host: WorkspaceHost::Plain,
+        trust_mode: TrustMode::TrustedLocal,
+        mode: args.mode,
+        isolation_backend: None,
         capabilities: WorkspaceHost::Plain.capabilities(),
         dry_run: args.dry_run,
         label: label.to_string(),
@@ -1172,6 +1394,8 @@ fn run_plain_room(
         prep_cards_seeded: None,
         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
         live_session_id: None,
+        exported_meetings: None,
+        excluded_restricted: None,
         commands,
     };
     let Some(argv) = agent_argv else {
@@ -1181,14 +1405,20 @@ fn run_plain_room(
         return Ok(result);
     }
     eprintln!(
-        "Starting `{}` in the Minutes workspace: {}",
+        "Starting `{}` in the Minutes workspace (Trusted Local, mode: {}): {}",
         argv[0],
+        args.mode.as_str(),
         workspace_dir.display()
     );
-    eprintln!("  It reads AGENTS.md / CLAUDE.md; live/transcript.md and live/notes.md appear while a call is captured.");
+    eprintln!(
+        "  It reads AGENTS.md / CLAUDE.md (skill: {}); live/transcript.md and live/notes.md appear while a call is captured.",
+        args.mode.skill_path()
+    );
     let status = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(workspace_dir)
+        .env("MINUTES_TRUST_MODE", TrustMode::TrustedLocal.as_str())
+        .env("MINUTES_ROOM_MODE", args.mode.as_str())
         .status()
         .with_context(|| format!("failed to launch `{}`", argv[0]))?;
     if !status.success() {
@@ -1236,6 +1466,9 @@ fn run_rex_room(
         }
         return Ok(RoomResult {
             host: WorkspaceHost::Rex,
+            trust_mode: TrustMode::TrustedLocal,
+            mode: args.mode,
+            isolation_backend: None,
             capabilities: WorkspaceHost::Rex.capabilities(),
             dry_run: true,
             label: label.to_string(),
@@ -1247,6 +1480,8 @@ fn run_rex_room(
             prep_cards_seeded: None,
             workspace_dir: workspace_dir.to_string_lossy().into_owned(),
             live_session_id: None,
+            exported_meetings: None,
+            excluded_restricted: None,
             commands,
         });
     }
@@ -1297,6 +1532,9 @@ fn run_rex_room(
 
     Ok(RoomResult {
         host: WorkspaceHost::Rex,
+        trust_mode: TrustMode::TrustedLocal,
+        mode: args.mode,
+        isolation_backend: None,
         capabilities: WorkspaceHost::Rex.capabilities(),
         dry_run: false,
         label: label.to_string(),
@@ -1308,6 +1546,8 @@ fn run_rex_room(
         prep_cards_seeded: None,
         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
         live_session_id: None,
+        exported_meetings: None,
+        excluded_restricted: None,
         commands,
     })
 }
@@ -1340,6 +1580,9 @@ fn run_herdr_room(
     if args.dry_run {
         return Ok(RoomResult {
             host: WorkspaceHost::Herdr,
+            trust_mode: TrustMode::TrustedLocal,
+            mode: args.mode,
+            isolation_backend: None,
             capabilities: WorkspaceHost::Herdr.capabilities(),
             dry_run: true,
             label: label.to_string(),
@@ -1351,6 +1594,8 @@ fn run_herdr_room(
             prep_cards_seeded: None,
             workspace_dir: workspace_dir.to_string_lossy().into_owned(),
             live_session_id: None,
+            exported_meetings: None,
+            excluded_restricted: None,
             commands,
         });
     }
@@ -1370,6 +1615,9 @@ fn run_herdr_room(
 
     Ok(RoomResult {
         host: WorkspaceHost::Herdr,
+        trust_mode: TrustMode::TrustedLocal,
+        mode: args.mode,
+        isolation_backend: None,
         capabilities: WorkspaceHost::Herdr.capabilities(),
         dry_run: false,
         label: label.to_string(),
@@ -1381,6 +1629,8 @@ fn run_herdr_room(
         prep_cards_seeded: None,
         workspace_dir: workspace_dir.to_string_lossy().into_owned(),
         live_session_id: None,
+        exported_meetings: None,
+        excluded_restricted: None,
         commands,
     })
 }

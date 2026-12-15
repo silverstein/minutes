@@ -2884,6 +2884,16 @@ fn main() -> Result<()> {
             None => room::cmd_room(
                 room::RoomArgs {
                     host: room::HostSelection::parse(&args.host)?,
+                    mode: minutes_core::scoped_room::RoomMode::parse(&args.mode)
+                        .map_err(|e| anyhow::anyhow!(e))?,
+                    scoped: args.scoped,
+                    allow_network: args.allow_network,
+                    allow_read: args.allow_read,
+                    scope_person: args.scope_person,
+                    scope_meeting: args.scope_meeting,
+                    max_meetings: args.max_meetings,
+                    print_profile: args.print_profile,
+                    keep_room: args.keep_room,
                     rex_session: args.rex_session,
                     label: args.label,
                     agent: args.agent,
@@ -10670,6 +10680,41 @@ mod tests {
             _ => panic!("expected Room command"),
         }
         assert!(parse_cli(["minutes", "room", "--host", "tmux"]).is_err());
+        assert!(parse_cli(["minutes", "room", "--mode", "invalid"]).is_err());
+        assert!(parse_cli(["minutes", "room", "--allow-network"]).is_err());
+        assert!(parse_cli(["minutes", "room", "--scoped", "--cwd", "/tmp"]).is_err());
+
+        let scoped_cli = parse_cli([
+            "minutes",
+            "room",
+            "--mode",
+            "prep",
+            "--scoped",
+            "--allow-network",
+            "--scope-person",
+            "Sarah",
+            "--scope-meeting",
+            "pricing",
+            "--max-meetings",
+            "10",
+            "--print-profile",
+            "--agent",
+            "codex",
+        ])
+        .unwrap();
+        match scoped_cli.command {
+            Commands::Room(args) => {
+                assert_eq!(args.mode, "prep");
+                assert!(args.scoped);
+                assert!(args.allow_network);
+                assert_eq!(args.scope_person.as_deref(), Some("Sarah"));
+                assert_eq!(args.scope_meeting.as_deref(), Some("pricing"));
+                assert_eq!(args.max_meetings, 10);
+                assert!(args.print_profile);
+                assert_eq!(args.agent.as_deref(), Some("codex"));
+            }
+            _ => panic!("expected Room command"),
+        }
 
         let cli = parse_cli([
             "minutes",
@@ -21029,6 +21074,42 @@ struct RoomCliArgs {
     /// Workspace host: auto (Rex/herdr when running inside one, else plain), plain (current terminal), rex, or herdr
     #[arg(long, default_value = "auto", value_parser = ["auto", "plain", "rex", "herdr"])]
     host: String,
+
+    /// Workflow mode focus: prep (pre-call brief), live (active call), or debrief (post-call synthesis)
+    #[arg(long, default_value = "live", value_parser = ["prep", "live", "debrief"])]
+    mode: String,
+
+    /// Launch inside an OS-enforced Scoped Room (read-only capability-exported evidence, dedicated writable/, no ambient $HOME or ~/.minutes; fails closed if isolation is unavailable)
+    #[arg(long, conflicts_with_all = ["cwd", "print_resume_rule"])]
+    scoped: bool,
+
+    /// Allow outbound IP network access inside a `--scoped` room (local Unix control sockets remain blocked)
+    #[arg(long, requires = "scoped")]
+    allow_network: bool,
+
+    /// Extra read-only directory to expose inside a `--scoped` room (repeatable; rejects ~/.minutes, meetings dir, $HOME, and /)
+    #[arg(long, requires = "scoped")]
+    allow_read: Vec<PathBuf>,
+
+    /// Limit exported `--scoped` evidence to meetings involving this person/slug
+    #[arg(long, requires = "scoped")]
+    scope_person: Option<String>,
+
+    /// Limit exported `--scoped` evidence to meetings whose title or filename matches this filter
+    #[arg(long, requires = "scoped")]
+    scope_meeting: Option<String>,
+
+    /// Maximum authorized meetings to export into a `--scoped` room (default 50, max 200)
+    #[arg(long, default_value_t = 50, requires = "scoped")]
+    max_meetings: usize,
+
+    /// Print the generated OS sandbox profile/command for a `--scoped` room and exit
+    #[arg(long, requires = "scoped")]
+    print_profile: bool,
+
+    /// Keep the ephemeral `--scoped` room directory on disk after `--dry-run` or `--print-profile`
+    #[arg(long, requires = "scoped")]
+    keep_room: bool,
 
     /// Target Rex session ID or label (defaults to $REX_SESSION, or creates a new session)
     #[arg(long)]

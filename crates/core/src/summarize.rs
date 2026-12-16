@@ -764,6 +764,11 @@ fn parse_summary_response(response: &str) -> Summary {
         } else if trimmed.starts_with("PARTICIPANTS:") {
             current_section = "participants";
             continue;
+        } else if !trimmed.starts_with("- ") && is_unrecognized_section_header(trimmed) {
+            // Reset so trailing model commentary (e.g. NOTES:, CAVEATS:, ## Limitations, ---)
+            // never bleeds into the preceding section — especially PARTICIPANTS.
+            current_section = "";
+            continue;
         }
 
         if let Some(item) = trimmed.strip_prefix("- ") {
@@ -798,7 +803,7 @@ fn parse_summary_response(response: &str) -> Summary {
                 p.trim().to_string()
             }
         })
-        .filter(|p| !p.is_empty())
+        .filter(|p| is_plausible_participant_name(p))
         .collect();
 
     // One response, one title. Engines that concatenate per-chunk outputs
@@ -826,6 +831,71 @@ fn parse_summary_response(response: &str) -> Summary {
         key_points,
         participants,
     }
+}
+
+/// Recognizes trailing section headings the model may invent after PARTICIPANTS:
+/// (such as `NOTES:`, `CAVEATS:`, `## Limitations`, `**Notes:**`, or `---`).
+fn is_unrecognized_section_header(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('#') || matches!(trimmed, "---" | "***" | "___") {
+        return true;
+    }
+    let clean = trimmed.trim_matches(|c| c == '*' || c == '_').trim();
+    let Some(label) = clean.strip_suffix(':') else {
+        return false;
+    };
+    let label = label.trim();
+    if label.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = label.split_whitespace().collect();
+    (1..=6).contains(&words.len())
+        && label
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '-' | '/' | '&'))
+}
+
+/// Reject prose sentences, timestamps, and caveat notes that occasionally leak
+/// into `PARTICIPANTS:` while accepting international, hyphenated, and titled names.
+fn is_plausible_participant_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 60 {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 7 {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_ascii_digit() || matches!(c, ':' | ';' | '?' | '!' | '"' | '\u{201c}' | '\u{201d}')
+    }) {
+        return false;
+    }
+    // Reject trailing sentence periods unless the final token is a short initial
+    // or title/suffix abbreviation like "J.", "Jr.", "Sr.", "Ph.D.".
+    if let Some(last) = words.last() {
+        if let Some(stem) = last.strip_suffix('.') {
+            let short_abbrev =
+                stem.chars().count() <= 3 && stem.chars().all(|c| c.is_alphabetic() || c == '.');
+            if !short_abbrev {
+                return false;
+            }
+        }
+    }
+    // Reject sentence breaks inside a string unless the token before the space
+    // is a short initial or honorific like "Dr.", "Mr.", "Ms.", "J.".
+    for word in words.iter().take(words.len().saturating_sub(1)) {
+        if let Some(stem) = word.strip_suffix('.') {
+            let short_abbrev =
+                stem.chars().count() <= 4 && stem.chars().all(|c| c.is_alphabetic() || c == '.');
+            if !short_abbrev {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Parse per-chunk outputs that were concatenated without a synthesis call.
@@ -4552,6 +4622,41 @@ PARTICIPANTS:
         assert_eq!(summary.participants[0], "Dan");
         assert_eq!(summary.participants[1], "Catherine");
         assert_eq!(summary.participants[2], "Mat");
+    }
+
+    #[test]
+    fn parse_summary_response_stops_participants_at_trailing_notes_and_drops_prose() {
+        let response = "\
+KEY POINTS:
+- Discussed December slump.
+
+PARTICIPANTS:
+- Liz (MarketWise)
+- Steve Freeland (attorney)
+- Dr. José María de la Cruz Jr.
+- 山田太郎
+- The transcript skips from 4:47 to 10:11.
+- Whether \"John\" is the host.
+
+NOTES:
+- The transcript skips from 4:47 to 10:11 and from 37:26 to 50:30, so this summary covers only part of the call. Steve's legal update starts partway through.
+- The transcript doesn't make clear who said several lines:
+  - Whether Mat or Will gave the December revenue rundown.
+  - A name that sounded like \"fleeper,\" which I took to mean Charles.
+
+## Caveats
+- The only screenshot about the meeting itself is the first one.";
+
+        let summary = parse_summary_response(response);
+        assert_eq!(
+            summary.participants,
+            vec![
+                "Liz",
+                "Steve Freeland",
+                "Dr. José María de la Cruz Jr.",
+                "山田太郎",
+            ]
+        );
     }
 
     #[test]

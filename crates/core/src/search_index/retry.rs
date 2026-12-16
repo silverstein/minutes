@@ -60,10 +60,7 @@ mod tests {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             if n < 2 {
                 Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error {
-                        code: rusqlite::ErrorCode::DatabaseBusy,
-                        extended_code: 5,
-                    },
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                     Some("busy".into()),
                 ))
             } else {
@@ -80,10 +77,7 @@ mod tests {
         let _: Result<(), _> = with_retry_on_busy(|| {
             calls.fetch_add(1, Ordering::SeqCst);
             Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseBusy,
-                    extended_code: 5,
-                },
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some("busy".into()),
             ))
         });

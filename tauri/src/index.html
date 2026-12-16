@@ -19188,19 +19188,25 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           return;
         }
         const isAccountCommand = question.startsWith('/');
-        if (!tab.shell && tab.pending && !isAccountCommand && (question || !tab.reliable)) {
+        if ((!tab.shell || !tab.claudeActive) && tab.pending && !isAccountCommand && (question || !tab.reliable)) {
           // null means "no meeting selected": the backend writes the general
           // meeting-directory context instead, under the same auth gate.
+          // For shell tabs, the backend returns false while the shell itself
+          // is foreground (or Claude's managed hook owns the session) so plain
+          // shell commands pass through untouched until a hand-started agent
+          // like agy or codex takes the foreground.
           const meetingPath = tab.meetingPath;
           try {
-            await invoke('cmd_prepare_recall_terminal_meeting', { meetingPath, sessionId: tab.id });
-            tab.meetingPath = null;
-            tab.pending = false;
-            setRecallProviderNotice(
-              meetingPath
-                ? 'The selected meeting is ready for this question. Terminal chat remains under your agent subscription.'
-                : 'Your meeting directory is ready for this question. Terminal chat remains under your agent subscription.'
-            );
+            const prepared = await invoke('cmd_prepare_recall_terminal_meeting', { meetingPath, sessionId: tab.id });
+            if (prepared !== false) {
+              tab.meetingPath = null;
+              tab.pending = false;
+              setRecallProviderNotice(
+                meetingPath
+                  ? 'The selected meeting is ready for this question. Terminal chat remains under your agent subscription.'
+                  : 'Your meeting directory is ready for this question. Terminal chat remains under your agent subscription.'
+              );
+            }
           } catch (error) {
             // Do not forward Enter: the question remains in the terminal input,
             // and no meeting bytes were read when authentication was absent.

@@ -9381,7 +9381,8 @@ pub fn cmd_recall_context_items(
                         .tabs
                         .tabs
                         .iter()
-                        .any(|tab| tab.id == id && tab.claude_active) =>
+                        .any(|tab| tab.id == id && tab.claude_active)
+                    || !manager.shell_is_foreground(&id) =>
             {
                 manager
                     .session_context_dir(&id)
@@ -13663,18 +13664,48 @@ pub fn cmd_recall_chat_clear(state: tauri::State<'_, AppState>) {
     h.clear();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellContextDecision {
+    DeferAtShellPrompt,
+    DeferToClaudeHook,
+    CheckClaudeAuth,
+    MaterializeNow,
+}
+
+fn decide_shell_tab_context(
+    shell_foreground: bool,
+    claude_active: bool,
+    foreground_command: Option<&str>,
+) -> ShellContextDecision {
+    if shell_foreground {
+        return ShellContextDecision::DeferAtShellPrompt;
+    }
+    if claude_active {
+        return ShellContextDecision::DeferToClaudeHook;
+    }
+    if foreground_command.is_some_and(command_is_claude) {
+        return ShellContextDecision::CheckClaudeAuth;
+    }
+    ShellContextDecision::MaterializeNow
+}
+
 /// Materialize the terminal's context only at its first real user question:
 /// the selected meeting when one was chosen, otherwise the general
 /// meeting-directory context. The PTY must already exist, and Claude
 /// subscription auth is checked before anything under the meeting directory
 /// is read. Slash commands bypass this command in the frontend, so `/login`
 /// never causes meeting context to be collected.
+///
+/// Returns `Ok(true)` when context was materialized for this prompt, or
+/// `Ok(false)` when a shell tab is still at its shell prompt (or deferred to
+/// Claude's managed prompt hook) so the frontend forwards Enter and keeps
+/// preparation pending for the next prompt.
 fn prepare_recall_terminal_meeting(
     pty_manager: &Arc<Mutex<crate::pty::PtyManager>>,
     meeting_path: Option<String>,
     session_id: Option<String>,
-) -> Result<(), String> {
-    let (agent_command, agent_cwd) = {
+) -> Result<bool, String> {
+    let (agent_command, agent_cwd, shell_foreground, claude_active, foreground_command) = {
         let manager = pty_manager
             .lock()
             .map_err(|_| "Recall terminal state is unavailable.".to_string())?;
@@ -13696,13 +13727,43 @@ fn prepare_recall_terminal_meeting(
                 "Recall could not verify the running assistant environment. No meeting context was read."
                     .to_string()
             })?;
-        (command, cwd)
+        let shell_foreground = manager.shell_is_foreground(&id);
+        let claude_active = manager
+            .tabs
+            .tabs
+            .iter()
+            .any(|tab| tab.id == id && tab.claude_active);
+        let foreground_command = manager.foreground_process_command(&id);
+        (
+            command,
+            cwd,
+            shell_foreground,
+            claude_active,
+            foreground_command,
+        )
     };
 
     if is_shell_command(&agent_command) {
-        return Err("Shell tabs share meeting context only at Claude’s next prompt.".into());
-    }
-    if command_is_claude(&agent_command)
+        match decide_shell_tab_context(
+            shell_foreground,
+            claude_active,
+            foreground_command.as_deref(),
+        ) {
+            ShellContextDecision::DeferAtShellPrompt | ShellContextDecision::DeferToClaudeHook => {
+                return Ok(false);
+            }
+            ShellContextDecision::CheckClaudeAuth => {
+                let claude_cmd = foreground_command.as_deref().unwrap_or("claude");
+                if !claude_terminal_is_authenticated(claude_cmd, Some(&agent_cwd)) {
+                    return Err(
+                        "Sign in with /login in Terminal chat, then submit your question again. Minutes has not read or shared the selected meeting."
+                            .into(),
+                    );
+                }
+            }
+            ShellContextDecision::MaterializeNow => {}
+        }
+    } else if command_is_claude(&agent_command)
         && !claude_terminal_is_authenticated(&agent_command, Some(&agent_cwd))
     {
         return Err(
@@ -13714,7 +13775,8 @@ fn prepare_recall_terminal_meeting(
     let config = Config::load_strict()?;
     let workspace = agent_cwd;
     materialize_recall_terminal_context(&workspace, &config, meeting_path.as_deref())?;
-    crate::recall_tabs::mark_context_ready(&workspace)
+    crate::recall_tabs::mark_context_ready(&workspace)?;
+    Ok(true)
 }
 
 /// Write exactly one of the two Terminal context files and clear the other, so
@@ -13759,14 +13821,16 @@ pub async fn cmd_prepare_recall_terminal_meeting(
     state: tauri::State<'_, AppState>,
     meeting_path: Option<String>,
     session_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let pty_manager = state.pty_manager.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         prepare_recall_terminal_meeting(&pty_manager, meeting_path, session_id)
     })
     .await
     .map_err(|_| "Recall provider verification stopped unexpectedly.".to_string())?;
-    emit_recall_context_changed(&app);
+    if matches!(result, Ok(true)) {
+        emit_recall_context_changed(&app);
+    }
     result
 }
 
@@ -15827,6 +15891,38 @@ mod tests {
             html.contains("await invoke('cmd_prepare_recall_terminal_meeting', { meetingPath, sessionId: tab.id });")
         );
         assert!(html.contains("No meeting context was read"));
+    }
+
+    #[test]
+    fn shell_tab_context_defers_for_shell_and_claude_but_materializes_for_other_agents() {
+        assert_eq!(
+            decide_shell_tab_context(true, false, None),
+            ShellContextDecision::DeferAtShellPrompt
+        );
+        assert_eq!(
+            decide_shell_tab_context(true, false, Some("/usr/local/bin/agy")),
+            ShellContextDecision::DeferAtShellPrompt
+        );
+        assert_eq!(
+            decide_shell_tab_context(false, true, Some("/usr/local/bin/claude")),
+            ShellContextDecision::DeferToClaudeHook
+        );
+        assert_eq!(
+            decide_shell_tab_context(false, false, Some("/usr/local/bin/claude")),
+            ShellContextDecision::CheckClaudeAuth
+        );
+        assert_eq!(
+            decide_shell_tab_context(false, false, Some("/usr/local/bin/agy")),
+            ShellContextDecision::MaterializeNow
+        );
+        assert_eq!(
+            decide_shell_tab_context(false, false, Some("/opt/homebrew/bin/codex")),
+            ShellContextDecision::MaterializeNow
+        );
+        assert_eq!(
+            decide_shell_tab_context(false, false, None),
+            ShellContextDecision::MaterializeNow
+        );
     }
 
     #[test]

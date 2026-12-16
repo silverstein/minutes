@@ -185,6 +185,14 @@ impl PtyManager {
         })
     }
 
+    /// Best-effort executable/name of the foreground process running inside a
+    /// shell tab when the shell itself is no longer foreground.
+    pub fn foreground_process_command(&self, session_id: &str) -> Option<String> {
+        self.sessions.get(session_id).and_then(|session| {
+            crate::pty_foreground::foreground_process_command(&*session.master, &*session.child)
+        })
+    }
+
     /// Whether the session's agent reads focus changes through Minutes'
     /// prompt hook rather than typed notices.
     pub fn session_focus_hook(&self, session_id: &str) -> bool {

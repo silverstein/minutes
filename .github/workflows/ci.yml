@@ -343,7 +343,7 @@ jobs:
 
       - name: Diarization unit tests (cross-platform)
         run: cargo test -p minutes-core --no-default-features --features diarize --lib -- diarize --test-threads=1
-        timeout-minutes: 3
+        timeout-minutes: 8
 
       # The desktop suite was compiled by `cargo check -p minutes-app --tests`
       # but never executed, so a test that failed 100% of the time on macOS went

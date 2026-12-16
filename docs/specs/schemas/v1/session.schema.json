@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://useminutes.app/specs/workspace/v1/session.schema.json",
+  "title": "Minutes Workspace Live Session Metadata (v1)",
+  "description": "Schema for live/session.json inside a Minutes Harness Workspace (RFC 0009).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session_id",
+    "capture_mode",
+    "recording_health",
+    "lifecycle",
+    "started_at",
+    "updated_at",
+    "files"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "capture_mode": {
+      "type": "string",
+      "enum": ["meeting", "quick-thought", "dictation", "live-transcript"]
+    },
+    "language": {
+      "type": ["string", "null"]
+    },
+    "recording_health": {
+      "type": "string",
+      "enum": ["healthy", "degraded", "unknown"]
+    },
+    "lifecycle": {
+      "type": "string",
+      "enum": ["active", "stopped"]
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "title": {
+      "type": ["string", "null"]
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transcript_jsonl",
+        "transcript_md",
+        "speakers",
+        "notes"
+      ],
+      "properties": {
+        "transcript_jsonl": { "type": "string", "minLength": 1 },
+        "transcript_md": { "type": "string", "minLength": 1 },
+        "speakers": { "type": "string", "minLength": 1 },
+        "notes": { "type": "string", "minLength": 1 },
+        "agenda": { "type": "string", "minLength": 1 },
+        "context": { "type": "string", "minLength": 1 },
+        "corrections": { "type": "string", "minLength": 1 },
+        "artifacts": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

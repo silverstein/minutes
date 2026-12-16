@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://useminutes.app/specs/workspace/v1/transcript-utterance.schema.json",
+  "title": "Minutes Workspace Finalized Transcript Utterance (v1)",
+  "description": "Schema for each NDJSON line in live/transcript.jsonl (RFC 0009).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session_id",
+    "utterance_id",
+    "seq",
+    "ts",
+    "offset_ms",
+    "duration_ms",
+    "speaker",
+    "text"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "utterance_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "offset_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "speaker": {
+      "type": ["string", "null"]
+    },
+    "text": {
+      "type": "string"
+    }
+  }
+}

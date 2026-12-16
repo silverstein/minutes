@@ -513,6 +513,12 @@ jobs:
           cargo test -p minutes-cli --no-default-features --test model_setup_preferences -- --test-threads=1
         timeout-minutes: 4
 
+      - name: Workspace spec and harness compatibility contracts (RFC 0009)
+        run: |
+          cargo test -p minutes-cli --no-default-features --test room_workspace -- --test-threads=1
+          cargo test -p minutes-cli --no-default-features --test harness_compatibility -- --test-threads=1
+        timeout-minutes: 4
+
       - name: Upload executed feature-test inventory
         if: always()
         uses: actions/upload-artifact@v7

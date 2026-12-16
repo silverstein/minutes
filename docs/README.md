@@ -36,6 +36,11 @@ Agent integration guides and agent-specific documentation.
 - When to add: Integration with a new agent system, agent capability documentation
 - Examples: `agent-integrations.md`, `pi-agent.md`, `post-dictation-hook.md`
 
+### `docs/specs/`
+Versioned open specifications and machine-readable JSON Schemas for Minutes' external contracts.
+- When to add: Normative protocol/file-format specs and versioned schemas (`docs/specs/schemas/v1/`)
+- Examples: [`workspace-v1.md`](specs/workspace-v1.md) (RFC 0009 Harness-First Workspace specification)
+
 ### `docs/plans/`, `docs/designs/`, `docs/rfcs/`, `docs/eval/`
 Already organized by type — keep as-is. Plans are forward-looking implementation plans, designs are spike results and benchmarks, RFCs are design proposals, and eval contains evaluation results.
 

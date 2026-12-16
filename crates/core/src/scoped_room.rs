@@ -1361,6 +1361,23 @@ fn write_owner_writable_file(path: &Path, bytes: &[u8]) -> Result<(), ScopedRoom
 }
 
 fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), ScopedRoomError> {
+    if path.exists() {
+        #[cfg(not(unix))]
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                // Non-Unix platforms require clearing the read-only attribute
+                // before replacing a previously written read-only room file.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        fs::remove_file(path).map_err(|source| ScopedRoomError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
     fs::write(path, bytes).map_err(|source| ScopedRoomError::Io {
         path: path.to_path_buf(),
         source,

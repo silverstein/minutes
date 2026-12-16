@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://useminutes.app/specs/workspace/v1/room-result.schema.json",
+  "title": "Minutes Room Launch Result (v1)",
+  "description": "Schema for JSON output emitted by `minutes room --json` (RFC 0009).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "host",
+    "trust_mode",
+    "mode",
+    "capabilities",
+    "dry_run",
+    "label",
+    "workspace_dir",
+    "commands"
+  ],
+  "properties": {
+    "host": {
+      "type": "string",
+      "enum": ["plain", "rex", "herdr"]
+    },
+    "trust_mode": {
+      "type": "string",
+      "enum": ["trusted_local", "scoped_room"]
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["prep", "live", "debrief"]
+    },
+    "isolation_backend": {
+      "type": "string",
+      "enum": ["macos-seatbelt", "linux-bwrap"]
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "open_layout",
+        "program_status_osc7501",
+        "program_resume_osc7577",
+        "preemptible_agent_delivery"
+      ],
+      "properties": {
+        "open_layout": { "type": "boolean" },
+        "program_status_osc7501": { "type": "boolean" },
+        "program_resume_osc7577": { "type": "boolean" },
+        "preemptible_agent_delivery": { "type": "boolean", "const": false }
+      }
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": { "type": "string" },
+    "window_id": { "type": "string" },
+    "transcript_block_id": { "type": "string" },
+    "doc_block_id": { "type": "string" },
+    "agent_block_id": { "type": "string" },
+    "prep_cards_seeded": { "type": "integer", "minimum": 0 },
+    "workspace_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "live_session_id": { "type": "string" },
+    "exported_meetings": { "type": "integer", "minimum": 0 },
+    "excluded_restricted": { "type": "integer", "minimum": 0 },
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["program", "args"],
+        "properties": {
+          "program": { "type": "string", "minLength": 1 },
+          "args": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

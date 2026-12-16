@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://useminutes.app/specs/workspace/v1/scoped-room-manifest.schema.json",
+  "title": "Minutes Scoped Room Evidence Manifest (v1)",
+  "description": "Schema for evidence/manifest.json inside an OS-enforced Scoped Room (RFC 0009).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "room_id",
+    "trust_mode",
+    "mode",
+    "exported_at",
+    "allow_network",
+    "exported_meetings",
+    "exported_people_count",
+    "excluded_restricted_count"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "trust_mode": {
+      "type": "string",
+      "const": "scoped_room"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["prep", "live", "debrief"]
+    },
+    "exported_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "live_session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "allow_network": {
+      "type": "boolean"
+    },
+    "exported_meetings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["relative_path", "title", "date", "sha256", "bytes"],
+        "properties": {
+          "relative_path": { "type": "string", "minLength": 1 },
+          "title": { "type": "string" },
+          "date": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+          "bytes": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "exported_people_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "excluded_restricted_count": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

@@ -1,13 +1,15 @@
 # RFC 0009: Harness-First Workspace ("Give Your AI Agent Ears")
 
-Status: accepted — v0.42–v0.44 implemented (Trusted Local + Continuity & Corrections + Enforced Scoped Rooms); v0.45 staged
+Status: accepted — v0.42–v0.45 implemented (Trusted Local + Continuity & Corrections + Enforced Scoped Rooms + Open Workspace Spec & 4-Harness Compatibility Suite)
 
 Date: 2026-12-13
 
-Related: Supersedes RFC 0008's JSON-canonical store model (preserves RFC 0008's
-capture failure-isolation and terminal host adapters); RFC 0003 (agent event bus);
-RFC 0004 (copilot stream and failure isolation); `docs/architecture/consent-enforcement.md`;
-`docs/design/feature-intuitiveness-matrix.md`; `docs/live-assistance.md`.
+Related: Normative specification in [`docs/specs/workspace-v1.md`](../specs/workspace-v1.md)
+(JSON Schemas in [`docs/specs/schemas/v1/`](../specs/schemas/v1/)); supersedes RFC 0008's
+JSON-canonical store model (preserves RFC 0008's capture failure-isolation and terminal host
+adapters); RFC 0003 (agent event bus); RFC 0004 (copilot stream and failure isolation);
+`docs/architecture/consent-enforcement.md`; `docs/design/feature-intuitiveness-matrix.md`;
+`docs/live-assistance.md`.
 
 ## Summary
 

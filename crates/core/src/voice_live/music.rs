@@ -29,8 +29,11 @@ const B64: base64::engine::general_purpose::GeneralPurpose =
 /// Enough lyrics for the assistant to quote a line without eating the budget.
 const MAX_LYRIC_CHARS: usize = 1_200;
 
-/// Generation is slow; this is well above what it has taken in practice.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default Gemini music generation model (v1beta `generateContent`).
+pub const DEFAULT_MUSIC_MODEL: &str = "lyria-4";
+
+/// Full-length Lyria 4 tracks (up to 5 min) can take a few minutes to render.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One rendered piece.
 pub struct Music {
@@ -69,7 +72,11 @@ pub fn compose(config: &Config, description: &str) -> Result<Music, String> {
     }
     let api_key = super::api_key(config).map_err(|e| e.to_string())?;
     let model = config.voice_live.music_model.trim();
-    let model = if model.is_empty() { "lyria-3.5" } else { model };
+    let model = if model.is_empty() {
+        DEFAULT_MUSIC_MODEL
+    } else {
+        model
+    };
 
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
@@ -104,39 +111,12 @@ pub fn compose(config: &Config, description: &str) -> Result<Music, String> {
         return Err(format!("the music model refused: {message}"));
     }
 
-    let parts = body
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)
-        .ok_or("the music model returned no content")?;
-    let encoded = parts
-        .iter()
-        .find_map(|p| p.pointer("/inlineData/data").and_then(Value::as_str))
-        .ok_or("the music model returned no audio")?;
-    // The model writes words for a sung piece and a section sketch otherwise.
-    // Capped so a long set of lyrics cannot crowd out the rest of the result.
-    let lyrics = parts
-        .iter()
-        .find_map(|p| p.get("text").and_then(Value::as_str))
-        .map(|t| {
-            let cleaned = t.replace("[:]", " ").replace('\n', " ");
-            let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-            if cleaned.chars().count() > MAX_LYRIC_CHARS {
-                let kept: String = cleaned.chars().take(MAX_LYRIC_CHARS).collect();
-                format!("{kept}…")
-            } else {
-                cleaned
-            }
-        })
-        .filter(|t| !t.is_empty());
-    let mime = parts
-        .iter()
-        .find_map(|p| p.pointer("/inlineData/mimeType").and_then(Value::as_str))
-        .unwrap_or("audio/mpeg");
+    let (encoded, mime, lyrics) = parse_music_response(&body)?;
     let bytes = B64
-        .decode(encoded)
+        .decode(&encoded)
         .map_err(|e| format!("the music was not valid base64: {e}"))?;
 
-    let path = write_source(&bytes, mime)?;
+    let path = write_source(&bytes, &mime)?;
     // 0 plays the whole piece; anything else is a ceiling.
     let max_secs = match config.voice_live.music_max_secs {
         0 => None,
@@ -153,6 +133,51 @@ pub fn compose(config: &Config, description: &str) -> Result<Music, String> {
         path,
         lyrics,
     })
+}
+
+fn parse_music_response(body: &Value) -> Result<(String, String, Option<String>), String> {
+    let parts = body
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .ok_or("the music model returned no content")?;
+    let (encoded, mime) = parts
+        .iter()
+        .find_map(|p| {
+            let data = p.pointer("/inlineData/data").and_then(Value::as_str)?;
+            let mime = p
+                .pointer("/inlineData/mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("audio/mpeg");
+            Some((data.to_string(), mime.to_string()))
+        })
+        .ok_or("the music model returned no audio")?;
+
+    // Lyria 4 can return a `thought: true` song-plan part alongside regular
+    // lyrics/section text and `thoughtSignature` metadata. Prefer non-thought
+    // text when present, falling back to any text part if only thought text exists.
+    let clean_text = |t: &str| {
+        let cleaned = t.replace("[:]", " ").replace('\n', " ");
+        let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            None
+        } else if cleaned.chars().count() > MAX_LYRIC_CHARS {
+            let kept: String = cleaned.chars().take(MAX_LYRIC_CHARS).collect();
+            Some(format!("{kept}…"))
+        } else {
+            Some(cleaned)
+        }
+    };
+    let lyrics = parts
+        .iter()
+        .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+        .find_map(|p| p.get("text").and_then(Value::as_str).and_then(clean_text))
+        .or_else(|| {
+            parts
+                .iter()
+                .find_map(|p| p.get("text").and_then(Value::as_str).and_then(clean_text))
+        });
+
+    Ok((encoded, mime, lyrics))
 }
 
 fn redact(message: &str, key: &str) -> String {
@@ -294,5 +319,71 @@ mod tests {
     #[test]
     fn pieces_are_kept_under_the_minutes_directory() {
         assert!(music_dir().ends_with("music"));
+    }
+
+    #[test]
+    fn default_music_model_is_lyria_4() {
+        assert_eq!(DEFAULT_MUSIC_MODEL, "lyria-4");
+        assert_eq!(Config::default().voice_live.music_model, "lyria-4");
+    }
+
+    #[test]
+    fn parse_music_response_handles_lyria_4_multipart_with_thought_signature() {
+        let body = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {
+                            "text": "Internal song plan: 112 BPM G major",
+                            "thought": true
+                        },
+                        {
+                            "text": "[Verse 1]\nShipping on Friday[:]\nClean green builds",
+                            "thoughtSignature": "opaque-sig-1"
+                        },
+                        {
+                            "inlineData": {
+                                "mimeType": "audio/mpeg",
+                                "data": "SUQzAw=="
+                            },
+                            "thoughtSignature": "opaque-sig-2"
+                        }
+                    ]
+                }
+            }]
+        });
+        let (encoded, mime, lyrics) = parse_music_response(&body).unwrap();
+        assert_eq!(encoded, "SUQzAw==");
+        assert_eq!(mime, "audio/mpeg");
+        assert_eq!(
+            lyrics.as_deref(),
+            Some("[Verse 1] Shipping on Friday Clean green builds")
+        );
+    }
+
+    #[test]
+    fn parse_music_response_falls_back_to_thought_text_and_handles_wav() {
+        let body = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {
+                            "text": "Instrumental warm Rhodes loop",
+                            "thought": true
+                        },
+                        {
+                            "inlineData": {
+                                "mimeType": "audio/wav",
+                                "data": "UklGRg=="
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let (encoded, mime, lyrics) = parse_music_response(&body).unwrap();
+        assert_eq!(encoded, "UklGRg==");
+        assert_eq!(mime, "audio/wav");
+        assert_eq!(lyrics.as_deref(), Some("Instrumental warm Rhodes loop"));
     }
 }

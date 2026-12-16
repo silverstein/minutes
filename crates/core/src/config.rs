@@ -1425,7 +1425,7 @@ impl Default for VoiceLiveConfig {
             desktop_control: false,
             desktop_outward: false,
             music: false,
-            music_model: "lyria-3.5".into(),
+            music_model: "lyria-4".into(),
             music_max_secs: 0,
             mcp_servers: Vec::new(),
             screen_settle_ms: 150,

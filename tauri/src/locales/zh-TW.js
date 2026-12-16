@@ -1241,7 +1241,7 @@ window.__MINUTES_I18N['zh-TW'] = {
     "Clipboard on request": "依要求使用剪貼簿",
     "Read or copy clipboard text when you explicitly ask.": "在你明確要求時讀取或複製剪貼簿文字。",
     "Labs: Lyria music": "實驗功能：Lyria 音樂",
-    "Generate hold music or tracks steered by your meetings (Lyria 3.5).": "依你的會議產生等候音樂或曲目（Lyria 3.5）。",
+    "Generate hold music or tracks steered by your meetings (Lyria 4).": "依你的會議產生等候音樂或曲目（Lyria 4）。",
     "Meeting memory, calendar, preps, and live meeting doc reads are always available. Meeting doc edits and agent delegation require your click to approve in the Voice HUD.": "會議記憶、行事曆、會前準備與即時會議文件的讀取隨時可用。編輯會議文件與委派代理程式，需要你在語音 HUD 中點選核准。",
     "Turn on Voice (Experimental)?": "要開啟語音功能（實驗性）嗎？",
     "Voice is an early experimental preview and may have rough edges. Your microphone audio and the answers Minutes looks up go to": "語音功能是早期的實驗性預覽，可能還不夠完善。在語音工作階段中，你的麥克風音訊與 Minutes 查到的答案會傳送給",

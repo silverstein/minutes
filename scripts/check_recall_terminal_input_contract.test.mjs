@@ -21,20 +21,27 @@ function extractFunction(name) {
   throw new Error(`unterminated ${name} in ${PANEL}`);
 }
 
-function createHarness({ meetingPath = "/meetings/private.md", shell = false } = {}) {
+function createHarness({
+  meetingPath = "/meetings/private.md",
+  shell = false,
+  claudeActive = false,
+  prepareResult = true,
+} = {}) {
   const source = `
     (() => {
-      const tab = { shell: ${JSON.stringify(shell)}, id: 'recall', meetingPath: ${JSON.stringify(meetingPath)}, pending: true, draft: '', reliable: true };
+      const tab = { shell: ${JSON.stringify(shell)}, claudeActive: ${JSON.stringify(claudeActive)}, id: 'recall', meetingPath: ${JSON.stringify(meetingPath)}, pending: true, draft: '', reliable: true };
       let active = tab;
       const activeRecallState = () => active;
       const calls = [];
       const notices = [];
       let prepareError = null;
+      let nextPrepareResult = ${JSON.stringify(prepareResult)};
 
       async function invoke(command, args) {
         calls.push({ command, args });
-        if (command === 'cmd_prepare_recall_terminal_meeting' && prepareError) {
-          throw new Error(prepareError);
+        if (command === 'cmd_prepare_recall_terminal_meeting') {
+          if (prepareError) throw new Error(prepareError);
+          return nextPrepareResult;
         }
       }
 
@@ -59,6 +66,7 @@ function createHarness({ meetingPath = "/meetings/private.md", shell = false } =
           notices: structuredClone(notices),
         }),
         setPrepareError: (message) => { prepareError = message; },
+        setPrepareResult: (value) => { nextPrepareResult = value; },
       };
     })()
   `;
@@ -386,12 +394,33 @@ test("queued input must never read another tab's selected meeting", async () => 
   assert.equal(b.pending, true);
 });
 
-test("shell commands and manual Claude questions never invoke the frontend context gate", async () => {
-  const harness = createHarness({ shell: true });
+test("manual Claude in a shell tab never invokes the frontend context gate", async () => {
+  const harness = createHarness({ shell: true, claudeActive: true });
   for (const input of ['claude\r', '\r', '/login\r', 'What did we decide?\r']) await harness.send(input, true);
   assert.equal(commands(harness, 'cmd_prepare_recall_terminal_meeting').length, 0);
   assert.equal(commands(harness, 'cmd_pty_input').filter(call => call.args.data === '\r').length, 4);
   assert.equal(harness.state().contextPending, true);
+});
+
+test("idle shell commands stay deferred while a foreground non-Claude agent materializes context", async () => {
+  const harness = createHarness({ shell: true, prepareResult: false });
+  // Empty Enter and slash commands bypass the backend check; shell commands
+  // get false from the backend so Enter passes through and context stays pending.
+  for (const input of ['\r', '/login\r', 'agy\r']) await harness.send(input, true);
+  assert.equal(commands(harness, 'cmd_prepare_recall_terminal_meeting').length, 1);
+  assert.equal(commands(harness, 'cmd_pty_input').filter(call => call.args.data === '\r').length, 3);
+  assert.equal(harness.state().contextPending, true);
+  assert.equal(harness.state().pending, "/meetings/private.md");
+  assert.equal(harness.state().notices.length, 0);
+
+  // Once the foreground non-Claude agent owns the PTY, the first question
+  // materializes the selected meeting and clears pending state.
+  harness.setPrepareResult(true);
+  await harness.send('What did we decide?\r', true);
+  assert.equal(commands(harness, 'cmd_prepare_recall_terminal_meeting').length, 2);
+  assert.equal(harness.state().contextPending, false);
+  assert.equal(harness.state().pending, null);
+  assert.equal(harness.state().notices.length, 1);
 });
 
 test("shell resume requires explicit action and an empty reliable inactive line", async () => {

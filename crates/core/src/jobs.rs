@@ -1218,6 +1218,32 @@ pub fn list_jobs() -> Vec<ProcessingJob> {
     }
 }
 
+/// Strictly read-only snapshot of all job records in `jobs/` and `jobs/archive/`.
+///
+/// Unlike [`display_jobs`], this never creates directories, runs archive migration,
+/// or mutates stale-worker jobs on disk — making it safe for preview-only callers
+/// such as [`crate::retention::preview_audio_retention`].
+pub(crate) fn snapshot_all_jobs_readonly() -> Vec<ProcessingJob> {
+    let mut jobs = Vec::new();
+    for dir in [jobs_dir(), archive_dir()] {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(job) = serde_json::from_str::<ProcessingJob>(&text) {
+                    jobs.push(job);
+                }
+            }
+        }
+    }
+    jobs
+}
+
 pub fn display_jobs(limit: Option<usize>, include_terminal: bool) -> Vec<ProcessingJob> {
     let mut jobs = list_jobs();
     if include_terminal {

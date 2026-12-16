@@ -43,10 +43,13 @@ fn exercise_foreground() {
         let _ = std::io::copy(&mut reader, &mut std::io::sink());
     });
     let idle_before = wait_for(|| foreground::shell_is_foreground(&*pair.master, &*child));
+    let cmd_before = foreground::foreground_process_command(&*pair.master, &*child);
     writer.write_all(b"sleep 1\n").unwrap();
     writer.flush().unwrap();
     let child_owns_terminal = wait_for(|| !foreground::shell_is_foreground(&*pair.master, &*child));
+    let cmd_during = foreground::foreground_process_command(&*pair.master, &*child);
     let idle_after = wait_for(|| foreground::shell_is_foreground(&*pair.master, &*child));
+    let cmd_after = foreground::foreground_process_command(&*pair.master, &*child);
     eprintln!("PTY fixture: terminating shell after foreground checks");
     let _ = child.kill();
     let _ = child.wait();
@@ -54,10 +57,21 @@ fn exercise_foreground() {
     drop(pair.master);
     drain.join().unwrap();
     assert!(idle_before, "initial shell must own terminal");
+    assert_eq!(cmd_before, None, "idle shell has no foreground child");
     assert!(child_owns_terminal, "resume must refuse a foreground child");
+    assert!(
+        cmd_during
+            .as_deref()
+            .is_some_and(|cmd| cmd.ends_with("sleep")),
+        "foreground child command should resolve to sleep, got {cmd_during:?}"
+    );
     assert!(
         idle_after,
         "resume becomes available when shell regains foreground"
+    );
+    assert_eq!(
+        cmd_after, None,
+        "returned shell has no foreground child command"
     );
 }
 

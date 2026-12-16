@@ -51,6 +51,8 @@ pub struct ResummarizeOptions {
     /// invoked** (cost/privacy: on cloud engines the transcript and notes
     /// leave the machine), only the write is skipped.
     pub apply: bool,
+    /// Opt in to waiting for the saved quota reset before starting this run.
+    pub wait_for_reset: bool,
     /// Explicit template slug override. `None` uses the template recorded in
     /// the artifact's frontmatter; if that recorded template no longer
     /// resolves, the run fails visibly rather than silently switching shape.
@@ -739,6 +741,42 @@ where
     })
 }
 
+// Wait only on an explicit recovery request. Never sleep in the capture or
+// post-recording worker. A saved meeting is untrusted, so bound its delay.
+fn wait_for_reset(
+    fm: &Frontmatter,
+    path: &Path,
+    original: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    sleep: impl FnOnce(std::time::Duration),
+) -> Result<(), ResummarizeError> {
+    let reset = fm
+        .processing_warnings
+        .iter()
+        .find(|w| w.step == "summarize" && w.reason == "summarize_rate_limited")
+        .and_then(|w| w.retry_at)
+        .ok_or_else(|| {
+            ResummarizeError::Unsupported(
+                "No summary reset time is saved. Omit --wait-for-reset to run now.".into(),
+            )
+        })?;
+    let delay = reset.signed_duration_since(now);
+    if delay > chrono::Duration::hours(5) {
+        return Err(ResummarizeError::Unsupported(
+            "The saved reset is more than five hours away. Try again later.".into(),
+        ));
+    }
+    if let Ok(duration) = delay.to_std() {
+        sleep(duration);
+    }
+    // Check before disclosing the old transcript to the model. The usual
+    // guarded rewrite also protects edits made during inference.
+    if std::fs::read_to_string(path)? != original {
+        return Err(ResummarizeError::ConcurrentEdit);
+    }
+    Ok(())
+}
+
 fn resummarize_meeting_with_report<F>(
     path: &Path,
     config: &Config,
@@ -789,6 +827,10 @@ where
         .as_ref()
         .map(|t| t.slug().to_string())
         .or_else(|| opts.template_override.clone());
+
+    if opts.wait_for_reset {
+        wait_for_reset(&fm, path, &original, chrono::Utc::now(), std::thread::sleep)?;
+    }
 
     // The summarize stage — the only model invocation, preview included.
     let started = Instant::now();
@@ -1325,6 +1367,78 @@ mod tests {
         config
     }
 
+    #[test]
+    fn usage_limit_wait_rejects_missing_or_distant_resets_and_detects_edits() {
+        let dir = TempDir::new().unwrap();
+        let path = write_meeting(&dir);
+        let now: chrono::DateTime<chrono::Utc> = "2026-12-01T12:00:00Z".parse().unwrap();
+        let mut fm: Frontmatter =
+            serde_yaml::from_str(markdown::split_frontmatter(MEETING).0).unwrap();
+        assert!(wait_for_reset(&fm, &path, MEETING, now, |_| panic!()).is_err());
+        fm.processing_warnings.push(markdown::ProcessingWarning {
+            step: "summarize".into(),
+            reason: "summarize_rate_limited".into(),
+            timeout_secs: None,
+            retry_at: Some((now + chrono::Duration::hours(6)).fixed_offset()),
+            message: None,
+        });
+        assert!(wait_for_reset(&fm, &path, MEETING, now, |_| panic!()).is_err());
+        fm.processing_warnings[0].retry_at =
+            Some((now + chrono::Duration::seconds(20)).fixed_offset());
+        let err = wait_for_reset(&fm, &path, MEETING, now, |delay| {
+            assert_eq!(delay.as_secs(), 20);
+            fs::write(&path, "edited while waiting").unwrap();
+        })
+        .unwrap_err();
+        assert!(matches!(err, ResummarizeError::ConcurrentEdit));
+        assert_eq!(fs::read_to_string(path).unwrap(), "edited while waiting");
+    }
+
+    #[test]
+    fn usage_limit_retry_after_reset_runs_once_and_clears_only_summary_warnings() {
+        let dir = TempDir::new().unwrap();
+        let path = write_meeting(&dir);
+        let original = MEETING.replace(
+            "action_items:",
+            "status: degraded
+processing_warnings:
+  - step: summarize
+    reason: summarize_rate_limited
+    retry_at: 2024-01-01T00:00:00Z
+  - step: summarize
+    reason: summary_coverage_incomplete
+  - step: capture
+    reason: remote_audio_partially_captured
+action_items:",
+        );
+        fs::write(&path, &original).unwrap();
+        let opts = ResummarizeOptions {
+            apply: true,
+            wait_for_reset: true,
+            ..Default::default()
+        };
+        let failure = resummarize_meeting_with(&path, &test_config(), &opts, |_, _, _| None);
+        assert!(failure.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let mut calls = 0;
+        let report = resummarize_meeting_with(&path, &test_config(), &opts, |_, _, _| {
+            calls += 1;
+            Some(good_summary())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(report.applied);
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(!updated.contains("summarize_rate_limited"));
+        assert!(!updated.contains("summary_coverage_incomplete"));
+        assert!(updated.contains("remote_audio_partially_captured"));
+        assert!(updated.contains("## Transcript\n\n[SPEAKER_00 0:00] edited hello"));
+        assert_eq!(
+            fs::read_to_string(report.backup.unwrap()).unwrap(),
+            original
+        );
+    }
+
     fn good_summary() -> Summary {
         summary(
             &["fresh point"],
@@ -1387,6 +1501,7 @@ mod tests {
                 |_, _, _| summarize::SummaryReport {
                     summary: Some(good_summary()),
                     coverage: Some(summarize::SummaryCoverage {
+                        usage_limit: None,
                         complete: true,
                         transcript_bytes: 120_000,
                         notes_bytes: 40,
@@ -1425,6 +1540,7 @@ mod tests {
                 |_, _, _| summarize::SummaryReport {
                     summary: partial_output,
                     coverage: Some(summarize::SummaryCoverage {
+                        usage_limit: None,
                         complete: false,
                         transcript_bytes: 120_000,
                         notes_bytes: 40,

@@ -637,6 +637,14 @@ expression: schema
           "description": "Machine-readable failure reason (e.g. `agent_timeout`, `empty_output`).",
           "type": "string"
         },
+        "retry_at": {
+          "description": "Explicit provider reset instant for an optional summary retry.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
         "step": {
           "description": "The pipeline step that produced the warning.",
           "type": "string"

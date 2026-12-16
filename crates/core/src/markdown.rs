@@ -1064,6 +1064,9 @@ pub struct ProcessingWarning {
     /// For timeout reasons, the budget that was exceeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Explicit provider reset instant for an optional summary retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// Optional human-readable detail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

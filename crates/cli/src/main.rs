@@ -797,6 +797,10 @@ enum Commands {
         #[arg(long)]
         apply: bool,
 
+        /// Wait in this process for a saved quota reset (up to five hours), then run once
+        #[arg(long)]
+        wait_for_reset: bool,
+
         /// Override the summarization engine for this run (e.g. "agent", "ollama", "apple")
         #[arg(long)]
         engine: Option<String>,
@@ -2462,12 +2466,26 @@ fn main() -> Result<()> {
         } => cmd_redo_speaker_mapping(&meeting, apply, engine, json, &config),
         Commands::Resummarize {
             meeting,
+            wait_for_reset,
             apply,
             engine,
             template,
             ingest,
             json,
-        } => cmd_resummarize(&meeting, apply, engine, template, ingest, json, &config),
+        } => cmd_resummarize(
+            &meeting,
+            engine,
+            minutes_core::resummarize::ResummarizeOptions {
+                apply,
+                wait_for_reset,
+                template_override: template,
+                refresh: minutes_core::derived::RefreshOptions {
+                    ingest_knowledge: ingest,
+                },
+            },
+            json,
+            &config,
+        ),
         Commands::Process(args) => {
             let ProcessArgs {
                 path,
@@ -7106,10 +7124,8 @@ fn describe_merge_disposition(d: &minutes_core::resummarize::MergeDisposition) -
 
 fn cmd_resummarize(
     meeting: &str,
-    apply: bool,
     engine: Option<String>,
-    template: Option<String>,
-    ingest: bool,
+    opts: minutes_core::resummarize::ResummarizeOptions,
     json: bool,
     config: &Config,
 ) -> Result<()> {
@@ -7122,10 +7138,9 @@ fn cmd_resummarize(
                 "stage": stage,
                 "error": error.to_string(),
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json_envelope("resummarize", payload))?
-            );
+            let mut envelope = json_envelope("resummarize", payload);
+            envelope.ok = false;
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
         }
         Ok(())
     };
@@ -7146,7 +7161,8 @@ fn cmd_resummarize(
         cfg.summarization.engine = e.clone();
     }
 
-    if ingest && !apply && !json {
+    let apply = opts.apply;
+    if opts.refresh.ingest_knowledge && !apply && !json {
         // A refresh only ever follows a real write, so --ingest is inert in
         // preview mode. Say so rather than letting it look like it ran.
         eprintln!("Note: --ingest has no effect without --apply (preview writes nothing).");
@@ -7155,23 +7171,21 @@ fn cmd_resummarize(
     if !json {
         // Cost/privacy transparency: preview still runs the model (M3).
         eprintln!(
-            "Running the summarization model (engine: {}){}...",
+            "{} (engine: {}){}...",
+            if opts.wait_for_reset {
+                "Waiting for the saved usage reset before summarizing once. Press Ctrl-C to cancel"
+            } else {
+                "Running the summarization model"
+            },
             cfg.summarization.engine,
             if apply {
                 ""
             } else {
-                " — preview: no changes written without --apply"
+                " (preview only, use --apply to save)"
             }
         );
     }
 
-    let opts = minutes_core::resummarize::ResummarizeOptions {
-        apply,
-        template_override: template,
-        refresh: minutes_core::derived::RefreshOptions {
-            ingest_knowledge: ingest,
-        },
-    };
     let report = match minutes_core::resummarize::resummarize_meeting(&path, &cfg, &opts) {
         Ok(report) => report,
         Err(e) => {
@@ -7298,7 +7312,7 @@ fn cmd_resummarize(
                     eprintln!("    - {warning}");
                 }
             }
-            if !ingest && config.knowledge.enabled {
+            if !opts.refresh.ingest_knowledge && config.knowledge.enabled {
                 println!("  knowledge base not re-ingested — pass --ingest to include it.");
             }
         }
@@ -12332,6 +12346,13 @@ life (qmd://life/)
         for args in [
             vec!["minutes", "resummarize", "weekly sync"],
             vec!["minutes", "resummarize", "/tmp/m.md", "--apply"],
+            vec![
+                "minutes",
+                "resummarize",
+                "m.md",
+                "--wait-for-reset",
+                "--apply",
+            ],
             vec![
                 "minutes",
                 "resummarize",

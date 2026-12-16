@@ -1,3 +1,6 @@
+mod usage_limit;
+pub use usage_limit::AgentUsageLimit;
+
 use crate::config::Config;
 use crate::logging;
 use crate::template::{compose_additional_instructions, Template};
@@ -49,6 +52,8 @@ pub struct SummaryCoverage {
     pub source_chunks: usize,
     pub completed_chunks: usize,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<AgentUsageLimit>,
 }
 
 impl SummaryCoverage {
@@ -328,7 +333,11 @@ pub fn summarize_with_template_report(
                     file,
                     step_started,
                     LlmLogFields {
-                        outcome: llm_error_outcome(&*e),
+                        outcome: if coverage.as_ref().is_some_and(|c| c.usage_limit.is_some()) {
+                            "rate_limited"
+                        } else {
+                            llm_error_outcome(&*e)
+                        },
                         model: model.clone(),
                         input_chars,
                         output_chars: 0,
@@ -2074,6 +2083,7 @@ where
         source_chunks: chunks.len(),
         completed_chunks: 0,
         detail: String::new(),
+        usage_limit: None,
     };
     let started = Instant::now();
     let mut calls = 0;
@@ -2088,7 +2098,10 @@ where
             .filter(|remaining| !remaining.is_zero())
             .ok_or("agent summary job timed out; no partial summary published")?;
         calls += 1;
-        let response = runner(prompt, screens, remaining)?;
+        let response = runner(prompt, screens, remaining).inspect_err(|err| {
+            // Preserve the typed failure before map/reduce adds chunk context.
+            coverage.usage_limit = err.downcast_ref::<AgentUsageLimit>().copied();
+        })?;
         if started.elapsed() > timeout {
             return Err("agent summary job timed out; no partial summary published".into());
         }
@@ -2295,10 +2308,11 @@ fn run_summary_agent_call(
                 }
 
                 if !status.success() {
-                    let stderr = String::from_utf8_lossy(&stderr);
-                    return Err(
-                        format!("Agent '{}' exited with error: {}", agent_cmd, stderr).into(),
-                    );
+                    if let Some(limit) = usage_limit::detect(&stdout, &stderr, chrono::Utc::now()) {
+                        return Err(Box::new(limit));
+                    }
+                    // Both streams may contain private transcript or tool output.
+                    return Err(format!("Summary agent exited with {status}").into());
                 }
 
                 if let Some(receiver) = write_result {

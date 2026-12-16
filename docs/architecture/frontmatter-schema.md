@@ -123,7 +123,7 @@ processing_warnings:
   - step: summarize
     reason: summarize_failed
     timeout_secs: 300
-    message: Summarization produced no output; see audio.log for the precise reason.
+    message: Summarization produced no output. See the summarize event in Minutes logs.
 ```
 
 | Field | Type | Required | Notes |
@@ -131,7 +131,26 @@ processing_warnings:
 | `step` | string | ✓ | Pipeline step that produced the warning, e.g. `summarize`. |
 | `reason` | string | ✓ | Machine-readable reason, e.g. `summarize_failed`. |
 | `timeout_secs` | integer | | Timeout budget in seconds, when supplied; its presence alone does not prove a timeout. |
+| `retry_at` | date-time | | Earliest known reset for `summarize_rate_limited`, with an explicit UTC offset. |
 | `message` | string | | Human-readable detail. Do not parse for logic. |
+
+When the summary agent hits a usage limit, Minutes keeps the transcript and records
+`summarize_rate_limited` alongside the incomplete coverage warning. A recognized
+five-hour limit with an unambiguous clock and time zone also supplies `retry_at`.
+The recording worker finishes without waiting or making another summary attempt.
+
+To wait for that reset and run the summary once, keep this command open in a terminal.
+
+```sh
+minutes resummarize "meeting.md" --wait-for-reset --apply
+```
+
+The wait is limited to five hours. A past reset runs immediately. Ctrl-C cancels
+the wait. If the file changes while waiting, the command stops before sending the
+transcript. Without `--apply`, this previews the result and still invokes the model.
+For older artifacts or an unknown reset time, omit `--wait-for-reset` and run the
+command once usage is available. A successful apply keeps a backup and clears
+summary warnings. Other processing warnings remain.
 
 ### ActionItem
 

@@ -125,13 +125,6 @@ fn should_suppress_transcript(
 /// [`Frontmatter::processing_warnings`] so the file itself is honest
 /// about which sections are missing or fell back to defaults.
 ///
-/// Today this detects the most user-visible failure mode: the
-/// summarization engine returned `None` despite being configured to run
-/// (typically an agent-CLI timeout or unexpected error). Follow-up
-/// PRs can plumb richer per-step warnings through the LLM call sites
-/// to populate the `reason`, `timeout_secs`, and `message` fields with
-/// precise context.
-///
 /// **Single source of truth** for the suppression rule shared by both
 /// `write_transcript_artifact` and `process_with_progress_and_sidecar`.
 /// Keeping the detection here (rather than at each call site) prevents
@@ -143,6 +136,7 @@ fn detect_summarization_warnings(
     agent_command: &str,
     agent_timeout_secs: u64,
     summarization_attempted: bool,
+    usage_limit: Option<summarize::AgentUsageLimit>,
 ) -> Vec<ProcessingWarning> {
     let mut warnings = Vec::new();
     if engine == "none" {
@@ -156,17 +150,26 @@ fn detect_summarization_warnings(
         return warnings;
     }
     if summary.is_none() {
-        // We know the engine ran and produced nothing. The specific reason
-        // (timeout vs error vs network failure) lives in audio.log; this is
-        // a coarser file-level signal so users see something is missing
-        // without grepping logs. Follow-up: plumb the precise reason
-        // through summarize::run_summarization's return type.
+        if let Some(limit) = usage_limit {
+            let retry = if limit.retry_at.is_some() {
+                "To wait and retry once, run `minutes resummarize <meeting> --wait-for-reset --apply`."
+            } else {
+                "When usage is available, run `minutes resummarize <meeting> --apply`."
+            };
+            return vec![ProcessingWarning {
+                step: "summarize".into(),
+                reason: "summarize_rate_limited".into(),
+                retry_at: limit.retry_at,
+                timeout_secs: None,
+                message: Some(format!("{limit} The transcript is saved. {retry}")),
+            }];
+        }
         let (reason, timeout_secs, message) = match engine {
             "agent" => (
                 "summarize_failed".to_string(),
                 Some(agent_timeout_secs),
                 Some(format!(
-                    "Summarization via agent `{}` produced no output (timeout budget {}s, or agent error); see audio.log for the precise reason.",
+                    "Summarization via agent `{}` produced no output (timeout budget {}s, or agent error). See the summarize event in `minutes logs`.",
                     agent_command, agent_timeout_secs
                 )),
             ),
@@ -174,7 +177,7 @@ fn detect_summarization_warnings(
                 "summarize_failed".to_string(),
                 Some(agent_timeout_secs),
                 Some(format!(
-                    "Summarization with `engine = \"auto\"` produced no output (auto-detect picks the first available agent CLI then runs under the {}s budget); see audio.log for which agent was selected and the precise failure.",
+                    "Summarization with `engine = \"auto\"` produced no output (auto-detect picks the first available agent CLI then runs under the {}s budget). See the summarize event in `minutes logs`.",
                     agent_timeout_secs
                 )),
             ),
@@ -182,12 +185,13 @@ fn detect_summarization_warnings(
                 "summarize_failed".to_string(),
                 None,
                 Some(format!(
-                    "Summarization via engine `{}` produced no output; see audio.log for the precise reason.",
+                    "Summarization via engine `{}` produced no output. See the summarize event in `minutes logs`.",
                     other
                 )),
             ),
         };
         warnings.push(ProcessingWarning {
+            retry_at: None,
             step: "summarize".to_string(),
             reason,
             timeout_secs,
@@ -218,6 +222,7 @@ fn detect_summary_coverage_warning(
     coverage
         .filter(|coverage| !coverage.complete)
         .map(|coverage| ProcessingWarning {
+            retry_at: None,
             step: "summarize".into(),
             reason: "summary_coverage_incomplete".into(),
             timeout_secs: None,
@@ -240,6 +245,7 @@ fn detect_engine_fallback_warning(
     if sherpa_fell_back_to_whisper {
         let model = whisper_model_suffix(config);
         return Some(ProcessingWarning {
+            retry_at: None,
             step: "transcribe".to_string(),
             reason: "engine_fallback".to_string(),
             timeout_secs: None,
@@ -301,6 +307,7 @@ fn detect_engine_fallback_warning_with(
         String::new()
     };
     Some(ProcessingWarning {
+        retry_at: None,
         step: "transcribe".to_string(),
         reason: "engine_fallback".to_string(),
         timeout_secs: None,
@@ -350,6 +357,7 @@ fn detect_diarization_warning(
         return None;
     }
     Some(ProcessingWarning {
+        retry_at: None,
         step: "diarize".to_string(),
         reason: reason.reason_code().to_string(),
         timeout_secs: None,
@@ -406,6 +414,7 @@ fn detect_silent_remote_stem_warning(
             if code == MIXED_WAV_RECOVERY_CODE)
     }) {
         return Some(ProcessingWarning {
+            retry_at: None,
             step: "capture".to_string(),
             reason: "source_tracks_unusable".to_string(),
             timeout_secs: None,
@@ -418,6 +427,7 @@ fn detect_silent_remote_stem_warning(
         .any(warning_is_native_call_microphone_stem_recovery)
     {
         return Some(ProcessingWarning {
+            retry_at: None,
             step: "capture".to_string(),
             reason: "microphone_audio_not_captured".to_string(),
             timeout_secs: None,
@@ -431,6 +441,7 @@ fn detect_silent_remote_stem_warning(
         .any(warning_is_native_call_system_stem_recovery)
     {
         return Some(ProcessingWarning {
+            retry_at: None,
             step: "capture".to_string(),
             reason: "remote_audio_not_captured".to_string(),
             timeout_secs: None,
@@ -443,12 +454,14 @@ fn detect_silent_remote_stem_warning(
     // silent), so it never fires for in-person meetings (#412/#413).
     match health.remote_audio? {
         markdown::RemoteAudioStatus::Missing => Some(ProcessingWarning {
+            retry_at: None,
             step: "capture".to_string(),
             reason: "remote_audio_not_captured".to_string(),
             timeout_secs: None,
             message: Some(SILENT_REMOTE_WARNING_MESSAGE.to_string()),
         }),
         markdown::RemoteAudioStatus::Partial => Some(ProcessingWarning {
+            retry_at: None,
             step: "capture".to_string(),
             reason: "remote_audio_partially_captured".to_string(),
             timeout_secs: None,
@@ -6074,6 +6087,7 @@ where
         &config.summarization.agent_command,
         config.summarization.agent_timeout_secs,
         summarization_attempted,
+        summary_coverage.as_ref().and_then(|c| c.usage_limit),
     );
     if let Some(warning) = detect_summary_coverage_warning(summary_coverage.as_ref()) {
         summarization_warnings.push(warning);
@@ -6880,6 +6894,7 @@ where
         &config.summarization.agent_command,
         config.summarization.agent_timeout_secs,
         summarization_attempted,
+        summary_coverage.as_ref().and_then(|c| c.usage_limit),
     );
     if let Some(warning) = detect_summary_coverage_warning(summary_coverage.as_ref()) {
         summarization_warnings.push(warning);
@@ -8619,6 +8634,7 @@ fn withhold_assignees_on_collapse(
     }
 
     Some(markdown::ProcessingWarning {
+        retry_at: None,
         step: "attribution".to_string(),
         reason: "diarization_collapsed".to_string(),
         timeout_secs: None,
@@ -9900,6 +9916,7 @@ mod tests {
     #[test]
     fn summary_coverage_persists_and_marks_incomplete_work() {
         let mut coverage = summarize::SummaryCoverage {
+            usage_limit: None,
             complete: true,
             transcript_bytes: 120_000,
             notes_bytes: 2_000,
@@ -10115,18 +10132,111 @@ mod tests {
 
     // ── Summarization-degradation detection (issue #243) ──
 
+    #[cfg(unix)]
+    #[test]
+    fn usage_limit_stdout_preserves_transcript_and_redacts_agent_output() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("memo.wav");
+        fs::write(&audio, []).unwrap();
+        let agent = dir.path().join("claude");
+        let clock = (chrono::Utc::now() + chrono::Duration::hours(1)).format("%I:%M%p");
+        fs::write(
+            &agent,
+            format!(
+                r#"#!/bin/sh
+cat >/dev/null
+echo "You've hit your 5-hour limit · resets {clock} (UTC) · out of usage credits"
+echo private-stdout
+echo private-stderr >&2
+exit 1
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut cfg = Config {
+            output_dir: dir.path().join("out"),
+            ..Config::default()
+        };
+        cfg.transcription.min_words = 1;
+        cfg.summarization.engine = "agent".into();
+        cfg.summarization.agent_command = agent.display().to_string();
+        let ctx = BackgroundPipelineContext::default();
+        let artifact = write_transcript_artifact(
+            &audio,
+            ContentType::Memo,
+            Some("Synthetic meeting"),
+            &cfg,
+            &ctx,
+            None,
+            "[0:00] We agreed to deliver the report on Friday.\n".into(),
+            Default::default(),
+            0,
+        )
+        .unwrap();
+        let result = enrich_transcript_artifact(&audio, &artifact, &cfg, &ctx, |_| {}).unwrap();
+        let saved = fs::read_to_string(result.path).unwrap();
+        assert!(saved.contains("status: degraded"));
+        assert!(saved.contains("reason: summarize_rate_limited"));
+        assert!(saved.contains("retry_at:"));
+        assert!(saved.contains("--wait-for-reset"));
+        assert!(saved.contains("0/1 source chunks"));
+        assert!(saved.contains("We agreed to deliver the report"));
+        for excluded in [
+            "private-stdout",
+            "private-stderr",
+            "summarize_failed",
+            "## Summary",
+        ] {
+            assert!(!saved.contains(excluded), "{excluded}");
+        }
+    }
+
+    #[test]
+    fn usage_limit_replaces_generic_failure_for_both_agent_paths() {
+        let retry_at = Some("2030-01-02T09:00:00+00:00".parse().unwrap());
+        for engine in ["agent", "auto"] {
+            for at in [retry_at, None] {
+                let limit = summarize::AgentUsageLimit { retry_at: at };
+                let warnings =
+                    detect_summarization_warnings(None, engine, "claude", 300, true, Some(limit));
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].reason, "summarize_rate_limited");
+                assert_eq!(warnings[0].timeout_secs, None);
+                assert_eq!(warnings[0].retry_at, at);
+                let message = warnings[0].message.as_ref().unwrap();
+                assert_eq!(message.contains("--wait-for-reset"), at.is_some());
+                assert!(!message.contains("timeout"));
+                assert!(detect_summarization_warnings(
+                    None,
+                    engine,
+                    "claude",
+                    300,
+                    false,
+                    Some(limit)
+                )
+                .is_empty());
+            }
+        }
+    }
+
     #[test]
     fn detect_summarization_warnings_returns_empty_when_engine_none() {
         // When summarization is disabled by config, an absent summary is
         // expected behavior, not a degradation.
-        let warnings = detect_summarization_warnings(None, "none", "claude", 300, false);
+        let warnings = detect_summarization_warnings(None, "none", "claude", 300, false, None);
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn detect_summarization_warnings_returns_empty_when_summary_present() {
         let summary = "Some real summary content";
-        let warnings = detect_summarization_warnings(Some(summary), "agent", "opencode", 300, true);
+        let warnings =
+            detect_summarization_warnings(Some(summary), "agent", "opencode", 300, true, None);
         assert!(warnings.is_empty());
     }
 
@@ -10136,7 +10246,7 @@ mod tests {
         // all-noise gate prevents summarization from running, summary is
         // None but that is expected, not a degradation. The helper must
         // not emit a bogus `summarize_failed` warning in that case.
-        let warnings = detect_summarization_warnings(None, "agent", "opencode", 300, false);
+        let warnings = detect_summarization_warnings(None, "agent", "opencode", 300, false, None);
         assert!(warnings.is_empty());
     }
 
@@ -10156,7 +10266,7 @@ mod tests {
             ("auto", "claude"),
             ("claude", "claude"),
         ] {
-            let warnings = detect_summarization_warnings(None, engine, agent_cmd, 300, false);
+            let warnings = detect_summarization_warnings(None, engine, agent_cmd, 300, false, None);
             assert!(
                 warnings.is_empty(),
                 "engine={} produced warnings when not attempted: {:?}",
@@ -10170,7 +10280,7 @@ mod tests {
     fn detect_summarization_warnings_flags_agent_failure_with_timeout_context() {
         // The #243 failure shape: engine = "agent", summary is None,
         // summarization was actually attempted.
-        let warnings = detect_summarization_warnings(None, "agent", "opencode", 300, true);
+        let warnings = detect_summarization_warnings(None, "agent", "opencode", 300, true, None);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].step, "summarize");
         assert_eq!(warnings[0].reason, "summarize_failed");
@@ -10185,14 +10295,14 @@ mod tests {
         // Codex review of v1 (PR #249) caught this: when engine = "auto",
         // the warning previously printed `agent_command` even though auto
         // detects a CLI at runtime. The message must surface the auto
-        // indirection and tell the user to check audio.log for which
+        // indirection and tell the user to check `minutes logs` for which
         // agent was selected.
-        let warnings = detect_summarization_warnings(None, "auto", "claude", 600, true);
+        let warnings = detect_summarization_warnings(None, "auto", "claude", 600, true, None);
         assert_eq!(warnings.len(), 1);
         let msg = warnings[0].message.as_ref().unwrap();
         assert!(msg.contains("auto"));
         assert!(msg.contains("600s"));
-        assert!(msg.contains("audio.log"));
+        assert!(msg.contains("minutes logs"));
         assert_eq!(warnings[0].timeout_secs, Some(600));
     }
 
@@ -10201,7 +10311,7 @@ mod tests {
         // Non-agent engines (claude, ollama, mistral, etc.) don't have a
         // single agent_timeout_secs knob, so the warning carries no
         // timeout_secs field but still flags the degradation.
-        let warnings = detect_summarization_warnings(None, "claude", "claude", 300, true);
+        let warnings = detect_summarization_warnings(None, "claude", "claude", 300, true, None);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].step, "summarize");
         assert_eq!(warnings[0].timeout_secs, None);
@@ -11577,6 +11687,7 @@ mod tests {
             participants: vec![],
         };
         let warning = markdown::ProcessingWarning {
+            retry_at: None,
             step: "attribution".into(),
             reason: "diarization_collapsed".into(),
             timeout_secs: None,

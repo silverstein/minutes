@@ -3989,17 +3989,39 @@ fn start_native_call_recording(
         requested_title.clone(),
     );
     if let Some(process_name) = automatic_app {
+        let notification_permitted = notification_permission_allows_banner(app_handle);
+        let notification_sent = if notification_permitted {
+            show_user_notification_nonmodal_checked(
+                app_handle,
+                "Automatic call recording started",
+                &format!(
+                    "Recording {process_name} with microphone and Mac audio. Stop at any time in Minutes."
+                ),
+            )
+        } else {
+            false
+        };
+        let notification_visible = notification_permitted && notification_sent;
+        let show_window = should_show_window_on_auto_record(
+            config.call_detection.show_window_on_auto_record,
+            notification_visible,
+        );
         minutes_core::logging::log_step(
             "call_detect",
             "",
             0,
             serde_json::json!({
-                "action": "auto_record_started", "process_name": process_name,
-                "source": "native_app_input", "path": output_path,
+                "action": "auto_record_started",
+                "process_name": process_name,
+                "source": "native_app_input",
+                "path": output_path,
+                "window_shown": show_window,
+                "notification_visible": notification_visible,
             }),
         );
-        show_user_notification(app_handle, "Automatic call recording started", &format!("Recording {process_name} with microphone and Mac audio. Stop at any time in Minutes."));
-        crate::show_main_window(app_handle);
+        if show_window {
+            crate::show_main_window(app_handle);
+        }
     }
     // Native capture writes audio to per-source stems instead of handing samples
     // to the recording path, so the live sidecar had no source and live
@@ -5079,7 +5101,32 @@ fn desktop_recording_consent_required(
     }
 }
 
+/// Decide whether to raise the main Minutes window when an automatic call
+/// recording starts. Always raises when configured on, or as a consent-safety
+/// fallback whenever OS notifications are denied or failed to send.
+fn should_show_window_on_auto_record(
+    configured_show_window: bool,
+    notification_visible: bool,
+) -> bool {
+    configured_show_window || !notification_visible
+}
+
+fn notification_permission_allows_banner(app_handle: &tauri::AppHandle) -> bool {
+    !matches!(
+        app_handle.notification().permission_state(),
+        Ok(tauri_plugin_notification::PermissionState::Denied)
+    )
+}
+
 fn show_user_notification_nonmodal(app_handle: &tauri::AppHandle, title: &str, body: &str) {
+    let _ = show_user_notification_nonmodal_checked(app_handle, title, body);
+}
+
+fn show_user_notification_nonmodal_checked(
+    app_handle: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+) -> bool {
     // Localize once here so every call site gets translated titles/bodies for
     // free. Dynamic/interpolated bodies simply fall back to English (no entry).
     let title = minutes_core::i18n::tr(title);
@@ -5098,7 +5145,7 @@ fn show_user_notification_nonmodal(app_handle: &tauri::AppHandle, title: &str, b
         notification.auto_icon();
 
         if notification.show().is_ok() {
-            return;
+            return true;
         }
     }
 
@@ -5110,10 +5157,11 @@ fn show_user_notification_nonmodal(app_handle: &tauri::AppHandle, title: &str, b
         .show()
         .is_ok()
     {
-        return;
+        return true;
     }
 
     tracing::warn!(title, "non-modal notification unavailable");
+    false
 }
 
 fn maybe_save_and_show_recording_consent(
@@ -14464,6 +14512,7 @@ pub fn cmd_get_settings() -> serde_json::Value {
             "google_meet_enabled": call_detection_has_sentinel(&config, "google-meet"),
             "teams_web_enabled": call_detection_has_sentinel(&config, "teams-web"),
             "auto_record": config.call_detection.auto_record,
+            "show_window_on_auto_record": config.call_detection.show_window_on_auto_record,
             "auto_record_apps": config.call_detection.auto_record_apps,
             "stop_when_call_ends": config.call_detection.stop_when_call_ends,
             "call_end_stop_countdown_secs": config.call_detection.call_end_stop_countdown_secs,
@@ -14930,6 +14979,11 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
             config.call_detection.auto_record = value
                 .parse::<bool>()
                 .map_err(|_| "auto_record must be true or false")?;
+        }
+        ("call_detection", "show_window_on_auto_record") => {
+            config.call_detection.show_window_on_auto_record = value
+                .parse::<bool>()
+                .map_err(|_| "show_window_on_auto_record must be true or false")?;
         }
         ("calendar", "require_attendees_or_url") => {
             config.calendar.require_attendees_or_url = value
@@ -26978,5 +27032,16 @@ mod voice_list_tests {
         assert_eq!(profiles[0].person_slug, "mat-silverstein");
         assert_eq!(profiles[0].name, "Mat Silverstein");
         assert_eq!(profiles[0].sample_count, 1);
+    }
+
+    #[test]
+    fn auto_record_window_visibility_respects_setting_and_notification_fallback() {
+        // Default on: raises window regardless of notification state.
+        assert!(should_show_window_on_auto_record(true, true));
+        assert!(should_show_window_on_auto_record(true, false));
+        // Notify-only: stays hidden when OS notification is visible, falls back
+        // to raising the window when notifications are denied or fail.
+        assert!(!should_show_window_on_auto_record(false, true));
+        assert!(should_show_window_on_auto_record(false, false));
     }
 }

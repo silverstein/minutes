@@ -9629,6 +9629,13 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         </div>
         <div class="about-controls">
           <div class="about-controls-group">
+            <div class="about-controls-copy">Show window on automatic recording</div>
+            <div class="about-controls-meta">Bring Minutes to the front when a detected call starts recording automatically. Turn off to announce with the notification and menu bar only (still raises the window if OS notifications are disabled).</div>
+          </div>
+          <button class="btn btn-secondary btn-sm toggle-btn" id="settings-call-auto-show-window">On</button>
+        </div>
+        <div class="about-controls">
+          <div class="about-controls-group">
             <div class="about-controls-copy">Apps to record automatically</div>
             <div class="about-controls-meta">Other apps and browser calls keep their manual start.</div>
             <div class="about-controls-copy"><label><input type="checkbox" id="settings-call-auto-teams"> Microsoft Teams desktop</label></div>
@@ -16192,6 +16199,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           setSettingsToggle('settings-call-detection-teams-web', Boolean(s.call_detection.teams_web_enabled));
           setSettingsToggle('settings-call-detection-stop-when-call-ends', Boolean(s.call_detection.stop_when_call_ends));
           setSettingsToggle('settings-call-auto-record', Boolean(s.call_detection.auto_record));
+          setSettingsToggle('settings-call-auto-show-window', s.call_detection.show_window_on_auto_record !== false);
           const automaticApps = s.call_detection.auto_record_apps || [];
           document.getElementById('settings-call-auto-teams').checked = automaticApps.some(name => ['msteams', 'microsoft teams', 'microsoft teams (work or school)'].includes(name.toLowerCase()));
           document.getElementById('settings-call-auto-zoom').checked = automaticApps.some(name => name.toLowerCase() === 'zoom.us');
@@ -17313,6 +17321,17 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         await invoke('cmd_set_setting', { section: 'call_detection', key: 'auto_record', value: String(!s.call_detection.auto_record) });
         setSettingsToggle('settings-call-auto-record', !s.call_detection.auto_record);
         await loadSettings();
+      } catch (e) {
+        document.getElementById('settings-call-auto-status').textContent = String(e);
+      }
+    });
+    document.getElementById('settings-call-auto-show-window').addEventListener('click', async () => {
+      try {
+        const s = await invoke('cmd_get_settings');
+        const current = s.call_detection.show_window_on_auto_record !== false;
+        const next = !current;
+        await invoke('cmd_set_setting', { section: 'call_detection', key: 'show_window_on_auto_record', value: String(next) });
+        setSettingsToggle('settings-call-auto-show-window', next);
       } catch (e) {
         document.getElementById('settings-call-auto-status').textContent = String(e);
       }

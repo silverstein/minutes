@@ -24129,10 +24129,11 @@ fn try_acquire_voice(state: &AppState) -> Result<(), String> {
 
 /// Try to acquire the dictation state. Mirrors `try_acquire_live`: gates
 /// against recording / live / dictation / voice, uses `compare_exchange` to
-/// close the load→store TOCTOU window in the old code (`load` at the top of
-/// `start_dictation_session`, `store` after overlay setup), and rolls back
-/// the flag on subsequent failure cases.
-fn try_acquire_dictation(state: &AppState) -> Result<(), String> {
+/// close the in-process load→store TOCTOU window, and atomically acquires the
+/// cross-process `dictation.pid` flock (`PidGuard`) BEFORE any overlay or focus
+/// side effects so two Minutes processes (e.g. `Minutes.app` + `Minutes Dev.app`)
+/// catching the same global hotkey cannot both enter dictation setup.
+fn try_acquire_dictation(state: &AppState) -> Result<minutes_core::pid::PidGuard, String> {
     minutes_core::sensitive::ensure_inactive_for_recording().map_err(|error| error.to_string())?;
     if recording_active(&state.recording) {
         return Err("Recording in progress — stop recording before dictating".into());
@@ -24153,11 +24154,19 @@ fn try_acquire_dictation(state: &AppState) -> Result<(), String> {
     {
         return Err("Dictation is already in progress.".into());
     }
-    if dictation_pid_active() {
-        state.dictation_active.store(false, Ordering::SeqCst);
-        return Err("Dictation is running in another Minutes process.".into());
+    match minutes_core::dictation::acquire_pid_guard() {
+        Ok(guard) => Ok(guard),
+        Err(minutes_core::MinutesError::Dictation(
+            minutes_core::error::DictationError::AlreadyActive(_),
+        )) => {
+            state.dictation_active.store(false, Ordering::SeqCst);
+            Err("Dictation is running in another Minutes process.".into())
+        }
+        Err(error) => {
+            state.dictation_active.store(false, Ordering::SeqCst);
+            Err(error.to_string())
+        }
     }
-    Ok(())
 }
 
 fn try_acquire_live(state: &AppState) -> Result<(), String> {
@@ -24756,10 +24765,7 @@ fn update_assistant_live_context(workspace: &std::path::Path, live_active: bool)
 }
 
 pub(crate) fn dictation_pid_active() -> bool {
-    minutes_core::pid::check_pid_file(&minutes_core::pid::dictation_pid_path())
-        .ok()
-        .flatten()
-        .is_some()
+    minutes_core::pid::pid_file_is_active(&minutes_core::pid::dictation_pid_path())
 }
 
 pub fn capture_pending_dictation_target(app: &tauri::AppHandle) {
@@ -25452,8 +25458,9 @@ fn start_dictation_session(
     // Acquire BEFORE any side effects (overlay, focus capture, emits). The
     // previous load→store gap could let two starts race past the load and
     // both fall into overlay setup. `try_acquire_dictation` uses
-    // compare_exchange and also gates against recording / live transcript.
-    try_acquire_dictation(&state)?;
+    // compare_exchange, acquires the cross-process `dictation.pid` flock, and
+    // gates against recording / live transcript.
+    let dictation_pid_guard = try_acquire_dictation(&state)?;
     // From here on, any early exit must drop `tray_guard` so the flag
     // resets and the tray re-syncs. The guard is moved into the spawned
     // thread once we get there; if any panic happens between here and the
@@ -25584,7 +25591,7 @@ fn start_dictation_session(
         let recovery_audio_for_results = Arc::clone(&recovery_audio_path);
         let stop_requested_for_events = Arc::clone(&stop_flag);
 
-        let result = minutes_core::dictation::run_with_options(
+        let result = minutes_core::dictation::run_with_options_and_guard(
             stop_flag,
             &config,
             minutes_core::dictation::DictationRunOptions {
@@ -25596,6 +25603,7 @@ fn start_dictation_session(
                 recovery_audio_path: Some(recovery_audio_for_run),
                 text_mode: dictation_text_mode,
             },
+            Some(dictation_pid_guard),
             move |event| {
                 use minutes_core::dictation::DictationEvent;
                 mark_dictation_latency_event(&latency_trace_for_events, &event);

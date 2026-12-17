@@ -388,10 +388,44 @@ impl Default for DictationRunOptions {
     }
 }
 
+/// Acquire the cross-process dictation PID guard (exclusive flock held until
+/// dropped). Desktop callers can acquire this BEFORE showing the dictation
+/// overlay or capturing target focus so two Minutes processes (e.g.
+/// `Minutes.app` and `Minutes Dev.app`) catching the same global hotkey cannot
+/// both enter overlay setup or race on insertion.
+pub fn acquire_pid_guard() -> Result<pid::PidGuard, MinutesError> {
+    let dict_pid = pid::dictation_pid_path();
+    pid::create_pid_guard(&dict_pid).map_err(|err| match err {
+        crate::error::PidError::AlreadyRecording(existing) => {
+            DictationError::AlreadyActive(existing).into()
+        }
+        other => other.into(),
+    })
+}
+
 pub fn run_with_options<F, G>(
     stop_flag: Arc<AtomicBool>,
     config: &Config,
     options: DictationRunOptions,
+    on_event: F,
+    on_result: G,
+) -> Result<(), MinutesError>
+where
+    F: FnMut(DictationEvent),
+    G: FnMut(DictationResult),
+{
+    run_with_options_and_guard(stop_flag, config, options, None, on_event, on_result)
+}
+
+/// Same as [`run_with_options`], accepting an optional pre-acquired
+/// [`pid::PidGuard`] from [`acquire_pid_guard`]. The guard (whether caller-
+/// supplied or acquired here) holds the exclusive flock for the entire session
+/// and releases/unlinks `dictation.pid` automatically on every exit path.
+pub fn run_with_options_and_guard<F, G>(
+    stop_flag: Arc<AtomicBool>,
+    config: &Config,
+    options: DictationRunOptions,
+    preacquired_guard: Option<pid::PidGuard>,
     mut on_event: F,
     mut on_result: G,
 ) -> Result<(), MinutesError>
@@ -399,6 +433,10 @@ where
     F: FnMut(DictationEvent),
     G: FnMut(DictationResult),
 {
+    // Keep any caller-supplied PID guard alive for the whole function so even
+    // early returns (sensitive meeting, model missing, conflict) release it.
+    let mut _pid_guard = preacquired_guard;
+
     warn_ignored_destination_settings_once(config);
 
     crate::sensitive::ensure_inactive_for_recording()
@@ -427,26 +465,17 @@ where
         return Err(DictationError::VoiceActive.into());
     }
 
-    // Check for conflicts: another dictation must not be active
-    let dict_pid = pid::dictation_pid_path();
-    if let Ok(Some(existing)) = pid::check_pid_file(&dict_pid) {
-        return Err(DictationError::AlreadyActive(existing).into());
+    // Acquire exclusive dictation PID guard if the caller did not already hold it.
+    if _pid_guard.is_none() {
+        _pid_guard = Some(acquire_pid_guard()?);
     }
-
-    // Acquire dictation PID
-    pid::create_pid_file(&dict_pid)?;
     if let Err(error) = crate::sensitive::ensure_inactive_for_recording() {
-        pid::remove_pid_file(&dict_pid).ok();
         return Err(DictationError::SensitiveMeeting(error.to_string()).into());
     }
 
-    // Ensure cleanup on all exit paths
-    let result = run_inner(stop_flag, config, &options, &mut on_event, &mut on_result);
-
-    // Release PID
-    pid::remove_pid_file(&dict_pid).ok();
-
-    result
+    // Ensure cleanup on all exit paths (dropping `_pid_guard` releases the flock
+    // and unlinks `dictation.pid` even on panic).
+    run_inner(stop_flag, config, &options, &mut on_event, &mut on_result)
 }
 
 fn run_inner<F, G>(
@@ -3392,5 +3421,54 @@ mod tests {
             );
         }
         assert_eq!(streamed, 1, "stdout still streams per-utterance");
+    }
+
+    #[test]
+    fn acquire_pid_guard_blocks_second_acquirer_until_dropped() {
+        let _lock = crate::test_support::home_env_lock();
+        let dir = TempDir::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_userprofile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("USERPROFILE", dir.path());
+
+        let guard = acquire_pid_guard().expect("first dictation guard should succeed");
+        assert!(
+            pid::pid_file_is_active(&pid::dictation_pid_path()),
+            "dictation PID file must report active while guard is held"
+        );
+
+        let second = acquire_pid_guard();
+        assert!(
+            matches!(
+                second,
+                Err(MinutesError::Dictation(DictationError::AlreadyActive(_)))
+            ),
+            "second dictation acquirer must be rejected with AlreadyActive while guard is held"
+        );
+
+        drop(guard);
+        assert!(
+            !pid::pid_file_is_active(&pid::dictation_pid_path()),
+            "dropping dictation PidGuard must release the PID file"
+        );
+
+        let third = acquire_pid_guard();
+        assert!(
+            third.is_ok(),
+            "a new dictation session must succeed after the prior guard drops"
+        );
+        drop(third);
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_userprofile {
+            std::env::set_var("USERPROFILE", v);
+        } else {
+            std::env::remove_var("USERPROFILE");
+        }
     }
 }

@@ -11,9 +11,14 @@
 // stderr to the host log. Synchronous file writes sidestep whatever is
 // eating stderr.
 
-import { appendFileSync, mkdirSync } from "fs";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join, dirname } from "path";
+
+/// Rotate `mcp-crash.log` to `mcp-crash.log.1` once it reaches 5 MiB so
+/// repeated MCP server launches and test runs never accumulate unbounded logs
+/// (max total footprint ~10 MiB across active + single backup).
+export const MAX_CRASH_LOG_BYTES = 5 * 1024 * 1024;
 
 export const CRASH_LOG_PATH: string = (() => {
   const preferred = join(homedir(), ".minutes", "logs", "mcp-crash.log");
@@ -25,8 +30,29 @@ export const CRASH_LOG_PATH: string = (() => {
   }
 })();
 
+export function rotateCrashLogIfOversized(
+  logPath: string = CRASH_LOG_PATH,
+  maxBytes: number = MAX_CRASH_LOG_BYTES,
+): boolean {
+  try {
+    const { size } = statSync(logPath);
+    if (size < maxBytes) return false;
+    renameSync(logPath, `${logPath}.1`);
+    return true;
+  } catch {
+    // Missing file or concurrent rotation by another process — harmless.
+    return false;
+  }
+}
+
+let rotationCheckedThisProcess = false;
+
 export function crashTrace(event: string, detail?: unknown): void {
   try {
+    if (!rotationCheckedThisProcess) {
+      rotationCheckedThisProcess = true;
+      rotateCrashLogIfOversized(CRASH_LOG_PATH, MAX_CRASH_LOG_BYTES);
+    }
     const line =
       JSON.stringify({
         ts: new Date().toISOString(),

@@ -17,6 +17,12 @@ const SOLO_WINDOW_SECONDS: f64 = 3.0;
 const SOLO_WINDOW_HOP_SECONDS: f64 = 1.5;
 #[cfg(any(feature = "diarize", test))]
 const SOLO_MIN_SPEECH_SECONDS: f64 = 5.0;
+/// Shorter active-speech floor for read-only voice verification ("Test my voice"
+/// / `minutes voice test`), which records a 5-8 s probe and never writes to
+/// `voices.db`. Matches `MIN_VOICED_MS_TEST` (2500 ms) in Voice Studio while
+/// still ensuring enough speech across overlapping 3 s windows.
+#[cfg(any(feature = "diarize", test))]
+const SOLO_TEST_MIN_SPEECH_SECONDS: f64 = 2.5;
 #[cfg(any(feature = "diarize", test))]
 const SOLO_MIN_WINDOW_CONSISTENCY: f32 = 0.70;
 /// Community-1 (WeSpeaker ResNet34) embeddings have wider angular spread than
@@ -296,6 +302,15 @@ fn l2_normalize(embedding: &[f32]) -> Result<Vec<f32>, VoiceError> {
 }
 
 #[cfg(any(feature = "diarize", test))]
+fn format_min_speech_seconds(seconds: f64) -> String {
+    if (seconds.fract()).abs() < 1e-6 {
+        format!("{seconds:.0}s")
+    } else {
+        format!("{seconds:.1}s")
+    }
+}
+
+#[cfg(test)]
 fn aggregate_solo_embeddings(
     window_embeddings: &[Vec<f32>],
     model_id: &str,
@@ -303,10 +318,30 @@ fn aggregate_solo_embeddings(
     snr: f32,
     clipping: f32,
 ) -> Result<SoloEmbedding, VoiceError> {
-    if speech_seconds < SOLO_MIN_SPEECH_SECONDS {
+    aggregate_solo_embeddings_with_min_speech(
+        window_embeddings,
+        model_id,
+        speech_seconds,
+        snr,
+        clipping,
+        SOLO_MIN_SPEECH_SECONDS,
+    )
+}
+
+#[cfg(any(feature = "diarize", test))]
+fn aggregate_solo_embeddings_with_min_speech(
+    window_embeddings: &[Vec<f32>],
+    model_id: &str,
+    speech_seconds: f64,
+    snr: f32,
+    clipping: f32,
+    min_speech_seconds: f64,
+) -> Result<SoloEmbedding, VoiceError> {
+    if speech_seconds < min_speech_seconds {
+        let min_label = format_min_speech_seconds(min_speech_seconds);
         return Err(VoiceError::LowQuality {
             reason: format!(
-                "only {speech_seconds:.1}s of speech was detected; speak for at least {SOLO_MIN_SPEECH_SECONDS:.0}s"
+                "only {speech_seconds:.1}s of speech was detected; speak for at least {min_label}"
             ),
         });
     }
@@ -501,7 +536,10 @@ fn solo_frame_rms_and_floor(samples: &[f32]) -> (Vec<f32>, f32, f32, f32) {
     }
     frame_rms.sort_by(f32::total_cmp);
     let peak_rms = *frame_rms.last().unwrap_or(&0.0);
-    let mut noise_rms = frame_rms[frame_rms.len() / 10].max(0.0001);
+    // Estimate room noise from the 5th percentile rather than the 10th so
+    // short 5-8 s clips with steady speech (~0.35-0.6 s of micro-pauses) do
+    // not push `noise_rms` up into quiet syllables and inflate `speech_floor`.
+    let mut noise_rms = frame_rms[frame_rms.len() / 20].max(0.0001);
     if noise_rms >= peak_rms * 0.8 {
         noise_rms = 0.0001;
     }
@@ -593,32 +631,43 @@ fn solo_embedding_windows(samples: &[f32]) -> Vec<Vec<i16>> {
     }
 }
 
-/// Embed an in-memory 16 kHz mono single-speaker clip using overlapping,
-/// independently normalized windows and reject clips that cannot safely form
-/// a voiceprint. Works with zero raw audio files on disk.
 #[cfg(feature = "diarize")]
-pub fn embed_solo_samples(samples: &[f32], config: &Config) -> Result<SoloEmbedding, VoiceError> {
+fn embed_solo_samples_with_min_speech(
+    samples: &[f32],
+    config: &Config,
+    min_speech_seconds: f64,
+) -> Result<SoloEmbedding, VoiceError> {
     let (speech_seconds, snr, clipping, peak_rms) = solo_audio_quality(samples);
     ensure_usable_microphone_signal(peak_rms)?;
-    if speech_seconds < SOLO_MIN_SPEECH_SECONDS {
-        return aggregate_solo_embeddings(
+    if speech_seconds < min_speech_seconds {
+        return aggregate_solo_embeddings_with_min_speech(
             &[],
             model_version(config),
             speech_seconds,
             snr,
             clipping,
+            min_speech_seconds,
         );
     }
     let windows = solo_embedding_windows(samples);
     let embeddings = crate::diarize::extract_speaker_embeddings(&windows, config)
         .map_err(|error| VoiceError::Other(format!("voice embedding failed: {error}")))?;
-    aggregate_solo_embeddings(
+    aggregate_solo_embeddings_with_min_speech(
         &embeddings,
         model_version(config),
         speech_seconds,
         snr,
         clipping,
+        min_speech_seconds,
     )
+}
+
+/// Embed an in-memory 16 kHz mono single-speaker clip using overlapping,
+/// independently normalized windows and reject clips that cannot safely form
+/// a voiceprint. Works with zero raw audio files on disk.
+#[cfg(feature = "diarize")]
+pub fn embed_solo_samples(samples: &[f32], config: &Config) -> Result<SoloEmbedding, VoiceError> {
+    embed_solo_samples_with_min_speech(samples, config, SOLO_MIN_SPEECH_SECONDS)
 }
 
 /// Compile-safe enrollment stub for builds without the local diarization model.
@@ -626,6 +675,30 @@ pub fn embed_solo_samples(samples: &[f32], config: &Config) -> Result<SoloEmbedd
 pub fn embed_solo_samples(_samples: &[f32], _config: &Config) -> Result<SoloEmbedding, VoiceError> {
     Err(VoiceError::Other(
         "voice enrollment requires the `diarize` feature; reinstall Minutes with diarization enabled"
+            .to_string(),
+    ))
+}
+
+/// Embed an in-memory 16 kHz mono single-speaker clip for read-only voice
+/// verification ("Test my voice"). Uses a shorter active-speech floor
+/// (`SOLO_TEST_MIN_SPEECH_SECONDS`) appropriate for 5-8 s test clips while
+/// keeping SNR, clipping, and window-consistency checks intact.
+#[cfg(feature = "diarize")]
+pub fn embed_solo_probe_samples(
+    samples: &[f32],
+    config: &Config,
+) -> Result<SoloEmbedding, VoiceError> {
+    embed_solo_samples_with_min_speech(samples, config, SOLO_TEST_MIN_SPEECH_SECONDS)
+}
+
+/// Compile-safe verification stub for builds without the local diarization model.
+#[cfg(not(feature = "diarize"))]
+pub fn embed_solo_probe_samples(
+    _samples: &[f32],
+    _config: &Config,
+) -> Result<SoloEmbedding, VoiceError> {
+    Err(VoiceError::Other(
+        "voice verification requires the `diarize` feature; reinstall Minutes with diarization enabled"
             .to_string(),
     ))
 }
@@ -643,6 +716,29 @@ pub fn embed_solo_clip(wav_path: &Path, config: &Config) -> Result<SoloEmbedding
 pub fn embed_solo_clip(_wav_path: &Path, _config: &Config) -> Result<SoloEmbedding, VoiceError> {
     Err(VoiceError::Other(
         "voice enrollment requires the `diarize` feature; reinstall Minutes with diarization enabled"
+            .to_string(),
+    ))
+}
+
+/// Embed a known-single-speaker WAV for read-only voice verification
+/// (`minutes voice test`).
+#[cfg(feature = "diarize")]
+pub fn embed_solo_probe_clip(
+    wav_path: &Path,
+    config: &Config,
+) -> Result<SoloEmbedding, VoiceError> {
+    let samples = decode_wav_mono_16khz(wav_path)?;
+    embed_solo_probe_samples(&samples, config)
+}
+
+/// Compile-safe verification stub for builds without the local diarization model.
+#[cfg(not(feature = "diarize"))]
+pub fn embed_solo_probe_clip(
+    _wav_path: &Path,
+    _config: &Config,
+) -> Result<SoloEmbedding, VoiceError> {
+    Err(VoiceError::Other(
+        "voice verification requires the `diarize` feature; reinstall Minutes with diarization enabled"
             .to_string(),
     ))
 }
@@ -2931,6 +3027,90 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(error, VoiceError::LowQuality { .. }));
         assert!(error.to_string().contains("at least 5s"));
+    }
+
+    #[test]
+    fn voice_embed_solo_probe_accepts_short_test_clip_while_enrollment_stays_strict() {
+        let windows = [vec![1.0, 0.02, 0.0], vec![0.99, 0.03, 0.01]];
+
+        // A 4.6 s active-speech take inside a 7 s voice test passes the read-only probe gate.
+        let probe_ok = aggregate_solo_embeddings_with_min_speech(
+            &windows,
+            "model-a",
+            4.6,
+            20.0,
+            0.0,
+            SOLO_TEST_MIN_SPEECH_SECONDS,
+        )
+        .expect("4.6 s active speech should pass read-only test verification");
+        assert_eq!(probe_ok.speech_seconds, 4.6);
+
+        // Enrollment still enforces the strict 5 s bar on the exact same clip.
+        let enroll_err = aggregate_solo_embeddings(&windows, "model-a", 4.6, 20.0, 0.0)
+            .expect_err("enrollment must keep the 5 s speech bar");
+        assert!(enroll_err.to_string().contains("at least 5s"));
+
+        // Probes below 2.5 s active speech are still rejected with a clean 2.5s message.
+        let probe_err = aggregate_solo_embeddings_with_min_speech(
+            &windows,
+            "model-a",
+            2.0,
+            20.0,
+            0.0,
+            SOLO_TEST_MIN_SPEECH_SECONDS,
+        )
+        .expect_err("probe under 2.5 s must be rejected");
+        assert!(probe_err.to_string().contains("at least 2.5s"));
+    }
+
+    #[test]
+    fn solo_audio_quality_continuous_short_speech_does_not_inflate_noise_floor() {
+        let sr = SOLO_SAMPLE_RATE as usize;
+        // 7 s clip with 0.45 s of quiet room pauses (0.001) + 6.55 s of speech
+        // alternating between softer syllables (0.015) and louder vowels (0.08).
+        // With the old 10th-percentile noise floor (0.7 s), noise_rms landed inside
+        // the softer syllables (0.015), setting speech_floor = 0.045 and dropping
+        // half the spoken clip. At p5 (0.35 s), noise_rms stays at room noise.
+        let mut samples = Vec::with_capacity(sr * 7);
+        for i in 0..(sr * 7) {
+            let t = i as f64 / sr as f64;
+            let phase = i as f32 * 220.0 * std::f32::consts::TAU / SOLO_SAMPLE_RATE as f32;
+            let amp = if t < 0.25 || (3.40..3.60).contains(&t) {
+                0.001
+            } else if ((t * 5.0) as usize).is_multiple_of(2) {
+                0.015
+            } else {
+                0.08
+            };
+            samples.push(phase.sin() * amp);
+        }
+        let (speech_seconds, snr, _clipping, _peak_rms) = solo_audio_quality(&samples);
+        assert!(
+            speech_seconds >= 6.0,
+            "expected >= 6.0 s detected speech on continuous 7 s clip, got {speech_seconds:.2} s"
+        );
+        assert!(
+            snr >= SOLO_MIN_SNR_DB,
+            "expected clean SNR, got {snr:.1} dB"
+        );
+    }
+
+    #[test]
+    fn solo_audio_quality_still_detects_steady_background_noise_at_p5() {
+        let sr = SOLO_SAMPLE_RATE as usize;
+        // 7 s clip with steady 0.04 fan noise and 0.06 speech (~3.5 dB SNR).
+        let mut samples = Vec::with_capacity(sr * 7);
+        for i in 0..(sr * 7) {
+            let t = i as f64 / sr as f64;
+            let phase = i as f32 * 220.0 * std::f32::consts::TAU / SOLO_SAMPLE_RATE as f32;
+            let amp = if !(1.0..6.0).contains(&t) { 0.04 } else { 0.06 };
+            samples.push(phase.sin() * amp);
+        }
+        let (_speech_seconds, snr, _clipping, _peak_rms) = solo_audio_quality(&samples);
+        assert!(
+            snr < SOLO_MIN_SNR_DB,
+            "steady loud background noise must still fail SNR gate, got {snr:.1} dB"
+        );
     }
 
     #[test]

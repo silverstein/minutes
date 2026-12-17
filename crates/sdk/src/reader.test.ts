@@ -352,6 +352,24 @@ REQUIRED_FIELD_CANARY
     }
   });
 
+  it("preserves cross-device capture metadata", () => {
+    const content = `---
+title: Voice Memo
+type: memo
+date: "2026-03-18T09:00:00Z"
+duration: 2m
+device: iPhone
+captured_at: 2026-03-18T08:59:41-05:00
+---
+
+A voice memo synced from a phone.
+`;
+    const result = parseFrontmatter(content, "/test/voice-memo.md");
+    expect(result).not.toBeNull();
+    expect(result!.frontmatter.device).toBe("iPhone");
+    expect(result!.frontmatter.captured_at).toBe("2026-03-18T08:59:41-05:00");
+  });
+
   it("preserves sensitive no-capture frontmatter", () => {
     const content = `---
 title: Board Sync

@@ -597,7 +597,12 @@ pub async fn cmd_start_voice_capture(
             },
         );
 
-        let solo = match voice::embed_solo_samples(&samples, &config) {
+        let embed_result = if mode_for_worker == "test" {
+            voice::embed_solo_probe_samples(&samples, &config)
+        } else {
+            voice::embed_solo_samples(&samples, &config)
+        };
+        let solo = match embed_result {
             Ok(solo) => solo,
             Err(VoiceError::LowQuality { reason }) => {
                 let _ = minutes_core::logging::append_log(&serde_json::json!({

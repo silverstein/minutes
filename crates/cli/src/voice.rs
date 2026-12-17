@@ -242,7 +242,7 @@ fn test_voice(config: &Config) -> Result<()> {
     }
     eprintln!("Speak naturally for {TEST_SECONDS} seconds to test voice matching.");
     let clip = capture_clip(TEST_SECONDS, config)?;
-    let probe = voice::embed_solo_clip(clip.path(), config).map_err(|error| {
+    let probe = voice::embed_solo_probe_clip(clip.path(), config).map_err(|error| {
         if let VoiceError::LowQuality { reason } = &error {
             eprintln!("Voice test rejected: {reason}");
         }

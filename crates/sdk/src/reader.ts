@@ -420,6 +420,12 @@ export function parseFrontmatter(
         parsed.debrief === "not-applicable"
         ? parsed.debrief
         : undefined,
+      device: parsed.device ? String(parsed.device) : undefined,
+      captured_at: parsed.captured_at instanceof Date
+        ? parsed.captured_at.toISOString()
+        : parsed.captured_at
+          ? String(parsed.captured_at)
+          : undefined,
       tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
       attendees: Array.isArray(parsed.attendees)
         ? parsed.attendees.map(String)

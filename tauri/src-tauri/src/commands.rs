@@ -10356,6 +10356,7 @@ pub async fn cmd_resummarize_meeting(
     let report = tauri::async_runtime::spawn_blocking(move || {
         let opts = minutes_core::resummarize::ResummarizeOptions {
             apply: true,
+            wait_for_reset: false,
             template_override: None,
             refresh: Default::default(),
         };

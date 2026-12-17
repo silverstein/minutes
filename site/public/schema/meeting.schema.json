@@ -276,6 +276,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "retry_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
         "message": {
           "type": [
             "string",

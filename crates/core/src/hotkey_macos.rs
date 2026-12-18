@@ -52,6 +52,8 @@ mod ffi {
     pub const kCGEventKeyUp: u32 = 11;
     pub const kCGEventFlagsChanged: u32 = 12;
     pub const kCGKeyboardEventKeycode: u32 = 9;
+    pub const kCGEventSourceUnixProcessID: u32 = 41;
+    pub const kCGEventFlagMaskSecondaryFn: u64 = 0x0080_0000;
 
     // CFRunLoop result codes
     pub const kCFRunLoopRunFinished: i32 = 1;
@@ -100,6 +102,7 @@ mod ffi {
         ) -> CFRunLoopSourceRef;
 
         pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        pub fn CGEventGetFlags(event: CGEventRef) -> u64;
 
         pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         pub fn CFRunLoopAddSource(
@@ -364,6 +367,7 @@ struct TapContext {
     callback: Box<dyn Fn(HotkeyEvent) + Send>,
     stop: Arc<AtomicBool>,
     key_is_down: AtomicBool,
+    chord_cancelled: AtomicBool,
     consume_matched_events: bool,
 }
 
@@ -399,6 +403,7 @@ fn run_event_tap(
         callback,
         stop: Arc::clone(&stop),
         key_is_down: AtomicBool::new(false),
+        chord_cancelled: AtomicBool::new(false),
         consume_matched_events,
     });
     let context_ptr = Box::into_raw(context) as *mut std::ffi::c_void;
@@ -493,8 +498,10 @@ unsafe extern "C" fn event_tap_callback(
 ) -> ffi::CGEventRef {
     let context = &*(user_info as *const TapContext);
     let keycode = ffi::CGEventGetIntegerValueField(event, ffi::kCGKeyboardEventKeycode);
+    let flags = ffi::CGEventGetFlags(event);
+    let source_pid = ffi::CGEventGetIntegerValueField(event, ffi::kCGEventSourceUnixProcessID);
 
-    if dispatch_hotkey_event(context, event_type, keycode) {
+    if dispatch_hotkey_event(context, event_type, keycode, flags, source_pid) {
         std::ptr::null_mut()
     } else {
         event
@@ -503,8 +510,30 @@ unsafe extern "C" fn event_tap_callback(
 
 /// Dispatch one decoded event-tap input. Returns whether the matched event
 /// should be consumed rather than passed through to the foreground app.
-fn dispatch_hotkey_event(context: &TapContext, event_type: ffi::CGEventType, keycode: i64) -> bool {
+fn dispatch_hotkey_event(
+    context: &TapContext,
+    event_type: ffi::CGEventType,
+    keycode: i64,
+    flags: u64,
+    source_pid: i64,
+) -> bool {
     if context.stop.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    // Ignore software-injected CGEvents posted by computer-use or automation
+    // agents (CGEventPost stamps the calling process PID; physical HID devices
+    // and kernel/DriverKit remappers report 0).
+    if source_pid != 0 {
+        if keycode == context.target_keycode {
+            tracing::debug!(
+                keycode,
+                event_type,
+                flags,
+                source_pid,
+                "ignoring synthetic CGEvent for native hotkey"
+            );
+        }
         return false;
     }
 
@@ -512,36 +541,70 @@ fn dispatch_hotkey_event(context: &TapContext, event_type: ffi::CGEventType, key
     // registration on macOS. Observe it through the already-authorized HID
     // event tap instead and leave the event untouched for the foreground app.
     if is_cancel_key_down(keycode, event_type) {
+        if context.target_keycode == KEYCODE_FN && context.key_is_down.load(Ordering::Relaxed) {
+            context.chord_cancelled.store(true, Ordering::Relaxed);
+        }
         (context.callback)(HotkeyEvent::Cancel);
         return false;
     }
 
     if keycode != context.target_keycode {
+        // If another physical key is pressed while fn is held (e.g. fn+Delete,
+        // fn+Arrow, fn+F-key), treat it as a keyboard chord rather than a lone
+        // dictation tap so releasing fn does not latch dictation open.
+        if context.target_keycode == KEYCODE_FN
+            && event_type == ffi::kCGEventKeyDown
+            && context.key_is_down.load(Ordering::Relaxed)
+            && !context.chord_cancelled.swap(true, Ordering::Relaxed)
+        {
+            (context.callback)(HotkeyEvent::Cancel);
+        }
         return false; // Not our key — pass through
     }
 
     match event_type {
         ffi::kCGEventKeyDown => {
             if !context.key_is_down.swap(true, Ordering::Relaxed) {
+                context.chord_cancelled.store(false, Ordering::Relaxed);
                 (context.callback)(HotkeyEvent::Press);
             }
             context.consume_matched_events
         }
         ffi::kCGEventKeyUp => {
             context.key_is_down.store(false, Ordering::Relaxed);
-            (context.callback)(HotkeyEvent::Release);
+            if !context.chord_cancelled.swap(false, Ordering::Relaxed) {
+                (context.callback)(HotkeyEvent::Release);
+            }
             context.consume_matched_events
         }
         ffi::kCGEventFlagsChanged => {
-            // Modifier keys (Caps Lock, fn) use FlagsChanged instead of keyDown/keyUp.
-            // We track press state ourselves since FlagsChanged toggles.
-            let was_down = context.key_is_down.load(Ordering::Relaxed);
-            if was_down {
-                context.key_is_down.store(false, Ordering::Relaxed);
-                (context.callback)(HotkeyEvent::Release);
+            if context.target_keycode == KEYCODE_FN {
+                // `fn`/Globe is observed listen-only, so macOS reports its true
+                // momentary press state in kCGEventFlagMaskSecondaryFn. Reading
+                // the flag bit directly prevents modifier-clear events (flags=0)
+                // from firing Press or inverting state.
+                let fn_is_down = (flags & ffi::kCGEventFlagMaskSecondaryFn) != 0;
+                if fn_is_down {
+                    if !context.key_is_down.swap(true, Ordering::Relaxed) {
+                        context.chord_cancelled.store(false, Ordering::Relaxed);
+                        (context.callback)(HotkeyEvent::Press);
+                    }
+                } else if context.key_is_down.swap(false, Ordering::Relaxed)
+                    && !context.chord_cancelled.swap(false, Ordering::Relaxed)
+                {
+                    (context.callback)(HotkeyEvent::Release);
+                }
             } else {
-                context.key_is_down.store(true, Ordering::Relaxed);
-                (context.callback)(HotkeyEvent::Press);
+                // Consumed modifier keys (Caps Lock) suppress the OS flag
+                // transition, so track press/release by toggling.
+                let was_down = context.key_is_down.load(Ordering::Relaxed);
+                if was_down {
+                    context.key_is_down.store(false, Ordering::Relaxed);
+                    (context.callback)(HotkeyEvent::Release);
+                } else {
+                    context.key_is_down.store(true, Ordering::Relaxed);
+                    (context.callback)(HotkeyEvent::Press);
+                }
             }
             context.consume_matched_events // Consume Caps Lock; observe Fn.
         }
@@ -607,13 +670,224 @@ mod tests {
             }),
             stop: Arc::new(AtomicBool::new(false)),
             key_is_down: AtomicBool::new(false),
+            chord_cancelled: AtomicBool::new(false),
             consume_matched_events: false,
         };
 
-        assert!(!dispatch_hotkey_event(&context, ffi::kCGEventKeyDown, 53));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventKeyDown,
+            53,
+            0,
+            0
+        ));
         assert_eq!(
             *observed.lock().expect("event lock"),
             vec![HotkeyEvent::Cancel]
+        );
+    }
+
+    #[test]
+    fn synthetic_cgevent_from_another_process_is_ignored() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_observed = Arc::clone(&observed);
+        let context = TapContext {
+            target_keycode: KEYCODE_FN,
+            callback: Box::new(move |event| {
+                callback_observed.lock().expect("event lock").push(event);
+            }),
+            stop: Arc::new(AtomicBool::new(false)),
+            key_is_down: AtomicBool::new(false),
+            chord_cancelled: AtomicBool::new(false),
+            consume_matched_events: false,
+        };
+
+        // Synthetic fn press, fn clear, and Escape posted by a computer-use agent (PID > 0)
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            ffi::kCGEventFlagMaskSecondaryFn,
+            4242
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            0,
+            4242
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventKeyDown,
+            53,
+            0,
+            4242
+        ));
+        assert!(observed.lock().expect("event lock").is_empty());
+        assert!(!context.key_is_down.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn fn_flags_changed_uses_secondary_fn_bit_and_ignores_modifier_clear() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_observed = Arc::clone(&observed);
+        let context = TapContext {
+            target_keycode: KEYCODE_FN,
+            callback: Box::new(move |event| {
+                callback_observed.lock().expect("event lock").push(event);
+            }),
+            stop: Arc::new(AtomicBool::new(false)),
+            key_is_down: AtomicBool::new(false),
+            chord_cancelled: AtomicBool::new(false),
+            consume_matched_events: false,
+        };
+
+        // A stray modifier-clear (flags=0) while fn is up must NOT fire Press or invert state.
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            0,
+            0
+        ));
+        assert!(observed.lock().expect("event lock").is_empty());
+
+        // Real physical fn press (SecondaryFn bit set) fires Press once.
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            ffi::kCGEventFlagMaskSecondaryFn,
+            0
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            ffi::kCGEventFlagMaskSecondaryFn,
+            0
+        ));
+
+        // Real physical fn release (SecondaryFn bit cleared) fires Release once.
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            0,
+            0
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            0,
+            0
+        ));
+
+        assert_eq!(
+            *observed.lock().expect("event lock"),
+            vec![HotkeyEvent::Press, HotkeyEvent::Release]
+        );
+    }
+
+    #[test]
+    fn fn_chord_with_another_key_cancels_and_suppresses_release() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_observed = Arc::clone(&observed);
+        let context = TapContext {
+            target_keycode: KEYCODE_FN,
+            callback: Box::new(move |event| {
+                callback_observed.lock().expect("event lock").push(event);
+            }),
+            stop: Arc::new(AtomicBool::new(false)),
+            key_is_down: AtomicBool::new(false),
+            chord_cancelled: AtomicBool::new(false),
+            consume_matched_events: false,
+        };
+
+        // Press fn, then Backspace (keycode 51) for Forward Delete, then release fn.
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            ffi::kCGEventFlagMaskSecondaryFn,
+            0
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventKeyDown,
+            51,
+            ffi::kCGEventFlagMaskSecondaryFn,
+            0
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            0,
+            0
+        ));
+
+        // Next lone fn press/release must still work normally.
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            ffi::kCGEventFlagMaskSecondaryFn,
+            0
+        ));
+        assert!(!dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_FN,
+            0,
+            0
+        ));
+
+        assert_eq!(
+            *observed.lock().expect("event lock"),
+            vec![
+                HotkeyEvent::Press,
+                HotkeyEvent::Cancel,
+                HotkeyEvent::Press,
+                HotkeyEvent::Release,
+            ]
+        );
+    }
+
+    #[test]
+    fn caps_lock_still_toggles_and_consumes_on_flags_changed() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_observed = Arc::clone(&observed);
+        let context = TapContext {
+            target_keycode: KEYCODE_CAPS_LOCK,
+            callback: Box::new(move |event| {
+                callback_observed.lock().expect("event lock").push(event);
+            }),
+            stop: Arc::new(AtomicBool::new(false)),
+            key_is_down: AtomicBool::new(false),
+            chord_cancelled: AtomicBool::new(false),
+            consume_matched_events: true,
+        };
+
+        assert!(dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_CAPS_LOCK,
+            0,
+            0
+        ));
+        assert!(dispatch_hotkey_event(
+            &context,
+            ffi::kCGEventFlagsChanged,
+            KEYCODE_CAPS_LOCK,
+            0,
+            0
+        ));
+        assert_eq!(
+            *observed.lock().expect("event lock"),
+            vec![HotkeyEvent::Press, HotkeyEvent::Release]
         );
     }
 

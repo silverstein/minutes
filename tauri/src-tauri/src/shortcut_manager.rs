@@ -724,6 +724,21 @@ pub fn execute_action(app: &tauri::AppHandle, slot: ShortcutSlot, action: StateM
             }
         }
         StateMachineAction::StartHold => {
+            if slot == ShortcutSlot::Dictation {
+                let still_pending = app
+                    .try_state::<Arc<Mutex<ShortcutManager>>>()
+                    .and_then(|mgr_state| {
+                        mgr_state.lock().ok().map(|mgr| {
+                            mgr.slots
+                                .get(&slot)
+                                .is_some_and(|active| active.state_machine.active_capture.is_some())
+                        })
+                    })
+                    .unwrap_or(true);
+                if !still_pending {
+                    return;
+                }
+            }
             if let Err(e) = start_slot_session(app, slot, CaptureStyle::Hold) {
                 // Revert the mark on failure
                 if let Some(mgr_state) = app.try_state::<Arc<Mutex<ShortcutManager>>>() {
@@ -884,6 +899,11 @@ fn handle_native_event_callback(
 
     match event {
         minutes_core::hotkey_macos::HotkeyEvent::Cancel => {
+            if let Ok(mut mgr) = mgr_state.lock() {
+                if let Some(active) = mgr.slots.get_mut(&slot) {
+                    active.state_machine.clear();
+                }
+            }
             if slot == ShortcutSlot::Dictation {
                 if let Some(state) = app.try_state::<crate::commands::AppState>() {
                     if state.dictation_active.load(Ordering::Relaxed) {

@@ -1116,8 +1116,12 @@ impl Runner {
             if last_microphone_chunk.elapsed() > Duration::from_secs(5)
                 && self.audio.receiver().is_empty()
             {
+                let reason = "Microphone stopped delivering audio for 5 seconds. This is an audio-device stall, not a slow model reply; restart the voice session.".to_string();
                 self.log_line(serde_json::json!({"event":"microphone_stalled","gap_ms":last_microphone_chunk.elapsed().as_millis(),"echo_cancellation":self.audio.cancels_echo()}).to_string());
-                self.emit(VoiceLiveEvent::Closed { reason: "Microphone stopped delivering audio for 5 seconds. This is an audio-device stall, not a slow model reply; restart the voice session.".into() });
+                self.log_line(
+                    serde_json::json!({"event":"session_closed","reason":&reason}).to_string(),
+                );
+                self.emit(VoiceLiveEvent::Closed { reason });
                 break;
             }
             // Speaking and working are independent. TurnComplete does not
@@ -1148,7 +1152,12 @@ impl Runner {
             }
             select! {
                 recv(inbox) -> msg => {
-                    let Ok(ev) = msg else { self.emit(VoiceLiveEvent::Closed { reason: "io thread ended".into() }); break; };
+                    let Ok(ev) = msg else {
+                        let reason = "io thread ended".to_string();
+                        self.log_line(serde_json::json!({"event":"session_closed","reason":&reason}).to_string());
+                        self.emit(VoiceLiveEvent::Closed { reason });
+                        break;
+                    };
                     match ev {
                         ServerEvent::SetupComplete => {
                             if resumes == 0 { activity.provider_status(ProviderActivity::Idle); }
@@ -1311,7 +1320,10 @@ impl Runner {
                         }
                         ServerEvent::GoAway(t) => self.emit(VoiceLiveEvent::Status { text: format!("server ending session in {t}") }),
                         ServerEvent::ResumptionHandle(h) => resume_handle = Some(h),
-                        ServerEvent::Error(e) => self.emit(VoiceLiveEvent::Status { text: format!("provider: {e}") }),
+                        ServerEvent::Error(e) => {
+                            self.log_line(serde_json::json!({"event":"provider_error","error":&e}).to_string());
+                            self.emit(VoiceLiveEvent::Status { text: format!("provider: {e}") });
+                        }
                         ServerEvent::Other(keys) => self.emit(VoiceLiveEvent::Status { text: format!("unhandled server message: {}", keys.join(",")) }),
                         ServerEvent::Closed(reason) => {
                             self.flush_transcripts(&mut you, &mut me);
@@ -1335,13 +1347,20 @@ impl Runner {
                                     continue;
                                 }
                             }
+                            self.log_line(serde_json::json!({"event":"session_closed","reason":&reason}).to_string());
+                            tracing::warn!(reason = %reason, "voice live session closed");
                             self.emit(VoiceLiveEvent::Closed { reason });
                             break;
                         }
                     }
                 }
                 recv(self.audio.receiver()) -> chunk => {
-                    let Ok(chunk) = chunk else { self.emit(VoiceLiveEvent::Closed { reason: "microphone stream ended".into() }); break; };
+                    let Ok(chunk) = chunk else {
+                        let reason = "microphone stream ended".to_string();
+                        self.log_line(serde_json::json!({"event":"session_closed","reason":&reason}).to_string());
+                        self.emit(VoiceLiveEvent::Closed { reason });
+                        break;
+                    };
                     last_microphone_chunk = chunk.timestamp;
                     let pcm: Vec<u8> = chunk.samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
                     let send = match self.mode {

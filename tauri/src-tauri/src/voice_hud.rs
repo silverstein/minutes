@@ -144,7 +144,7 @@ pub(crate) fn event(
     if session.generation != generation {
         return false;
     }
-    if session.snapshot.state == "closed" {
+    if matches!(session.snapshot.state, "closed" | "error") {
         return true;
     }
     match event {
@@ -165,6 +165,23 @@ pub(crate) fn event(
             state: State::Closed,
         }
         | Event::Closed { .. } => {
+            if let Event::Closed { reason } = event {
+                if is_error_close_reason(session.snapshot.state, reason) {
+                    let detail = if reason.trim().is_empty() {
+                        "Voice connection closed before becoming ready.".to_string()
+                    } else {
+                        reason.chars().take(240).collect()
+                    };
+                    session.snapshot = Snapshot {
+                        state: "error",
+                        detail,
+                        revision: session.snapshot.revision,
+                        ..Snapshot::default()
+                    };
+                    publish(app, &mut session.snapshot);
+                    return true;
+                }
+            }
             let detail = match event {
                 Event::Closed { reason } => reason.chars().take(160).collect(),
                 _ => "Voice ended".into(),
@@ -232,6 +249,22 @@ pub(crate) fn event(
     }
     publish(app, &mut session.snapshot);
     true
+}
+
+#[cfg(feature = "voice-live")]
+fn is_error_close_reason(current_state: &str, reason: &str) -> bool {
+    let trimmed = reason.trim();
+    let is_clean_close = trimmed.eq_ignore_ascii_case("closed by client")
+        || trimmed.eq_ignore_ascii_case("voice ended")
+        || trimmed == "1000"
+        || trimmed.starts_with("1000 ");
+    if is_clean_close {
+        return false;
+    }
+    if current_state == "connecting" {
+        return true;
+    }
+    !trimmed.is_empty()
 }
 
 #[cfg(feature = "voice-live")]
@@ -482,6 +515,22 @@ mod tests {
         assert!(is_virtual_output("BlackHole 2ch"));
         assert!(!is_virtual_output("MacBook Pro Speakers"));
         assert!(!is_virtual_output("AirPods Pro"));
+    }
+
+    #[test]
+    fn provider_or_connecting_closes_persist_as_hud_errors() {
+        assert!(is_error_close_reason(
+            "connecting",
+            "1011 Your prepayment credits are depleted. Please go to AI Studio"
+        ));
+        assert!(is_error_close_reason("connecting", ""));
+        assert!(is_error_close_reason("ready", "1008 Policy violation"));
+        assert!(is_error_close_reason("ready", "microphone stream ended"));
+        assert!(!is_error_close_reason("ready", "closed by client"));
+        assert!(!is_error_close_reason("connecting", "closed by client"));
+        assert!(!is_error_close_reason("ready", "1000 Normal closure"));
+        assert!(!is_error_close_reason("ready", "Voice ended"));
+        assert!(!is_error_close_reason("ready", ""));
     }
 
     #[test]

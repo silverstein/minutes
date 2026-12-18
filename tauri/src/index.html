@@ -18208,7 +18208,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     const recallTabStates = new Map();
     let recallTabsModel = { tabs: [], active: null };
     function recallStateFor(id) {
-      if (!recallTabStates.has(id)) recallTabStates.set(id, { id, terminal: null, fit: null, alive: false, dark: null, initialized: false, resize: null, ptySize: null, resizeQueue: Promise.resolve(), untouched: false, themeHandler: null, themeObserver: null, pending: true, shell: false, claudeActive: false, resuming: false, draft: '', reliable: true, queue: Promise.resolve(), hasSignal: false, nextUser: false, meetingPath: null, listeners: [], container: null });
+      if (!recallTabStates.has(id)) recallTabStates.set(id, { id, terminal: null, fit: null, alive: false, dark: null, initialized: false, resize: null, ptySize: null, resizeQueue: Promise.resolve(), untouched: false, themeHandler: null, themeObserver: null, pending: true, shell: false, claudeActive: false, resuming: false, draft: '', reliable: true, inBracketedPaste: false, queue: Promise.resolve(), hasSignal: false, nextUser: false, meetingPath: null, listeners: [], container: null });
       return recallTabStates.get(id);
     }
     function activeRecallState() { return recallStateFor(SESSION_ID); }
@@ -18245,6 +18245,9 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
 
     function markRecallPtyEnded(tab = activeRecallState()) {
       tab.alive = false; tab.exited = true;
+      tab.draft = '';
+      tab.reliable = true;
+      tab.inBracketedPaste = false;
       tab.ptySize = null;
       tab.dark = null;
       applyRecallTerminalTheme(tab);
@@ -18454,10 +18457,16 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       recallDevMode = nextDevMode;
       recallModePreferenceExplicit = true;
       localStorage.setItem('minutes.recallModePreferenceExplicit', 'true');
-      activeRecallState().meetingPath = recallDevMode ? recallSelectedMeetingPath : null;
-      activeRecallState().pending = recallDevMode;
-      activeRecallState().draft = '';
-      activeRecallState().reliable = true;
+      const tab = activeRecallState();
+      tab.meetingPath = recallDevMode ? recallSelectedMeetingPath : null;
+      tab.pending = recallDevMode;
+      // The PTY stays alive across Chat <-> Terminal switches, so only reset
+      // the shadow line when no live child holds an unsubmitted draft.
+      if (!tab.alive) {
+        tab.draft = '';
+        tab.reliable = true;
+        tab.inBracketedPaste = false;
+      }
       syncRecallModeControls();
       setRecallProviderNotice(
         recallDevMode && readiness
@@ -19126,25 +19135,30 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           }
           return '';
         });
-      const csiSequences = data.match(/\x1b\[[0-9;?]*[ -/]*[@-~]/g) || [];
+      const csiSequences = data.match(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g) || [];
       if (csiSequences.some((sequence) => sequence !== '\x1b[200~' && sequence !== '\x1b[201~')) {
         tab.reliable = false;
       }
-      const plain = data.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+      const plain = data.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
       for (const char of plain) {
         if (char === '\x7f' || char === '\b') {
           tab.draft = tab.draft.slice(0, -1);
-        } else if (char === '\x03' || char === '\x15') {
-          // Ctrl-C and Ctrl-U both restore a known-empty interactive line.
+        } else if (char === '\x03') {
+          // Ctrl-C cancels the interactive prompt, restoring a known-empty line.
+          // Ctrl-U is intentionally not trusted here: in multiline inputs it
+          // only kills the current logical line and bindings vary by assistant.
           tab.draft = '';
           tab.reliable = true;
+          tab.inBracketedPaste = false;
         } else if (char === '\x17') {
           // Ctrl-W removes the word immediately before the cursor. This is
           // exact while the shadow line is still known to be linear.
           if (tab.reliable) {
             tab.draft = tab.draft.replace(/\s*\S+\s*$/, '');
           }
-        } else if (char < ' ' && char !== '\n') {
+        } else if (char === '\n' || char === '\r') {
+          tab.draft += '\n';
+        } else if (char < ' ') {
           tab.reliable = false;
         } else if (char >= ' ' && char !== '\x7f') {
           tab.draft += char;
@@ -19155,10 +19169,20 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     async function forwardRecallTerminalInput(data, tab = activeRecallState()) {
       let cursor = 0;
       for (let index = 0; index < data.length; index += 1) {
+        if (data.startsWith('\x1b[200~', index)) {
+          tab.inBracketedPaste = true;
+          index += 5;
+          continue;
+        }
+        if (data.startsWith('\x1b[201~', index)) {
+          tab.inBracketedPaste = false;
+          index += 5;
+          continue;
+        }
         const char = data[index];
-        // xterm sends Return as CR. LF can be part of bracketed paste or a
-        // multiline edit and must not be mistaken for question submission.
-        if (char !== '\r') continue;
+        // xterm sends Return as CR. LF, or CR inside a bracketed paste, is
+        // part of a multiline edit and must not be mistaken for submission.
+        if (char !== '\r' || tab.inBracketedPaste) continue;
 
         const beforeEnter = data.slice(cursor, index);
         if (beforeEnter) {

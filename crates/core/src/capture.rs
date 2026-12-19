@@ -2627,7 +2627,7 @@ fn emit_recording_started(started_context: Option<RecordingStartedContext>) {
 /// Start screen-context capture for a recording when enabled in config.
 /// Returns None (and reports the failure) when the Screen Recording
 /// permission probe fails; recording continues without screenshots.
-fn start_screen_capture_if_enabled(
+pub fn start_screen_capture_if_enabled(
     config: &crate::config::Config,
     output_path: &Path,
     stop_flag: &Arc<AtomicBool>,
@@ -5330,6 +5330,37 @@ mod tests {
             "on-disk config must still reference the original pin so users can reconnect later; runtime heal must NOT touch the file. Got:\n{}",
             disk_after
         );
+    }
+
+    #[test]
+    fn screen_capture_start_initializes_context_state() {
+        crate::test_support::with_temp_home(|home| {
+            let session = crate::context_store::start_capture_session(
+                crate::pid::CaptureMode::Meeting,
+                Some("screen-context".into()),
+                chrono::Local::now(),
+            )
+            .unwrap();
+            let mut config = crate::config::Config::default();
+            config.screen_context.enabled = true;
+            config.screen_context.interval_secs = 3600;
+            let output_path = home.join("native-call.mov");
+            let stop_flag = Arc::new(AtomicBool::new(false));
+
+            let handle = start_screen_capture_if_enabled(
+                &config,
+                &output_path,
+                &stop_flag,
+                Some(&session.id),
+            );
+
+            let status = crate::context_store::screen_context_status_for_session(&session.id)
+                .unwrap()
+                .unwrap();
+            assert_ne!(status.state, crate::context_store::ScreenContextState::Off);
+            assert_eq!(status.configured_interval_secs, Some(3600));
+            drop(handle);
+        });
     }
 }
 

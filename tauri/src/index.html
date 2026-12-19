@@ -1542,7 +1542,21 @@
       justify-content: flex-end;
       margin-left: auto;
       min-width: 0;
+      overflow: hidden;
       -webkit-app-region: no-drag;
+    }
+
+    .header-status-strip {
+      display: none;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 0 12px 8px;
+      flex-shrink: 0;
+    }
+
+    .header-status-strip:has(.header-chip.active) {
+      display: flex;
     }
 
     .header-chip {
@@ -7695,14 +7709,16 @@
         </div>
       </div>
       <div class="header-actions">
-        <button class="header-chip" id="btn-dictation" type="button">Dictation</button>
         <button class="btn header-chip voice-entry" id="btn-voice" type="button" aria-pressed="false" hidden>Voice</button>
         <button class="btn btn-icon" id="btn-settings">⚙</button>
-        <button class="header-chip readiness" id="btn-readiness">Readiness</button>
-        <button class="header-chip" id="btn-jobs">Jobs <span id="jobs-count">0</span></button>
-        <button class="header-chip" id="btn-recovery">Recovery <span id="recovery-count">0</span></button>
         <span class="status-pill" id="status-pill">idle</span>
       </div>
+    </div>
+    <div class="header-status-strip" id="header-status-strip">
+      <button class="header-chip" id="btn-dictation" type="button">Dictation</button>
+      <button class="header-chip readiness" id="btn-readiness">Readiness</button>
+      <button class="header-chip" id="btn-jobs">Jobs <span id="jobs-count">0</span></button>
+      <button class="header-chip" id="btn-recovery">Recovery <span id="recovery-count">0</span></button>
     </div>
 
     <!-- Recording bar (hidden when not recording) -->

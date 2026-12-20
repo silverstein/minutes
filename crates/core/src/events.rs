@@ -350,6 +350,18 @@ pub enum MinutesEvent {
         offset_ms: u64,
         duration_ms: u64,
     },
+    /// Append-only speaker attribution resolved by streaming diarization after
+    /// the corresponding live utterance line was already written.
+    #[serde(rename = "live.speaker.assigned")]
+    LiveSpeakerAssigned {
+        session_id: Option<String>,
+        source: String,
+        transcript_path: String,
+        line: usize,
+        speaker: String,
+        offset_ms: u64,
+        duration_ms: u64,
+    },
     /// A dictation's Markdown file was written. Carries no text fields, so a
     /// subscriber reads the file at `path` for the words. The file name does
     /// hold a slug of the dictation's first words, like every Minutes output.
@@ -2160,6 +2172,47 @@ mod tests {
             MinutesEvent::SensitivityOverride { surface, query } => {
                 assert_eq!(surface, "cli.search");
                 assert_eq!(query.as_deref(), Some("pricing"));
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn live_speaker_assigned_round_trips_with_dotted_name() {
+        let envelope = EventEnvelope {
+            v: EVENT_SCHEMA_VERSION,
+            seq: 10,
+            timestamp: Local::now(),
+            event: MinutesEvent::LiveSpeakerAssigned {
+                session_id: Some("sess-1".into()),
+                source: "recording-sidecar".into(),
+                transcript_path: "/tmp/live-transcript.jsonl".into(),
+                line: 4,
+                speaker: "SPEAKER_2".into(),
+                offset_ms: 4200,
+                duration_ms: 1800,
+            },
+        };
+
+        let value = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(value["event_type"], "live.speaker.assigned");
+        assert_eq!(value["line"], 4);
+        assert_eq!(value["speaker"], "SPEAKER_2");
+
+        let parsed: EventEnvelope =
+            serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+        match parsed.event {
+            MinutesEvent::LiveSpeakerAssigned {
+                line,
+                speaker,
+                offset_ms,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(line, 4);
+                assert_eq!(speaker, "SPEAKER_2");
+                assert_eq!(offset_ms, 4200);
+                assert_eq!(duration_ms, 1800);
             }
             other => panic!("unexpected event: {:?}", other),
         }

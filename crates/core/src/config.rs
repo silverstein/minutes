@@ -1544,6 +1544,19 @@ pub struct LiveTranscriptConfig {
     pub shortcut_enabled: bool,
     /// The keyboard shortcut string (e.g., "CmdOrCtrl+Shift+L").
     pub shortcut: String,
+    /// Enable opt-in live streaming speaker diarization via the external
+    /// `minutes-diarize-sidecar` (NVIDIA Sortformer v2.1-LL, ~1.04 s lag).
+    /// Off by default; fails open to unlabeled live lines if binary or model is absent.
+    pub streaming_diarize: bool,
+    /// Optional explicit path to a Sortformer ONNX model (auto-discovers
+    /// `diar_streaming_sortformer_4spk-v2.1-ll-int8.onnx` / `-ll.onnx` under
+    /// `diarization.model_path` when omitted).
+    pub streaming_diarize_model: Option<PathBuf>,
+    /// Optional explicit path to the `minutes-diarize-sidecar` binary.
+    pub streaming_diarize_bin: Option<PathBuf>,
+    /// Post-processing preset passed to `minutes-diarize-sidecar --config`
+    /// (`"callhome"` default or `"dihard3"`).
+    pub streaming_diarize_config: String,
 }
 
 impl Default for LiveTranscriptConfig {
@@ -1558,6 +1571,10 @@ impl Default for LiveTranscriptConfig {
             promote_on_stop: LiveTranscriptPromoteOnStop::Process,
             shortcut_enabled: false,
             shortcut: "CmdOrCtrl+Shift+L".into(),
+            streaming_diarize: false,
+            streaming_diarize_model: None,
+            streaming_diarize_bin: None,
+            streaming_diarize_config: "callhome".into(),
         }
     }
 }

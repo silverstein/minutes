@@ -18,6 +18,73 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
+# Rewrite Ubuntu archive URLs in apt source files (sources.list, deb822
+# .sources, and mirror+file lists like /etc/apt/apt-mirrors.txt) to the
+# probed working mirror. Covers archive/azure/security.ubuntu.com as well as
+# mirrors.edge.kernel.org/ubuntu so a dead mirror left by an earlier rewrite
+# or the base image never survives fallback selection.
+rewrite_ubuntu_sources() {
+  local target_mirror="$1"
+  shift
+  local ubuntu_rewrite
+  ubuntu_rewrite="s#https?://((azure\\.archive|archive|security)\\.ubuntu\\.com|mirrors\\.edge\\.kernel\\.org)/ubuntu/?([[:space:]]|$)#${target_mirror}\\3#g"
+  local source
+  for source in "$@"; do
+    [ -f "$source" ] || continue
+    if [ "${APT_INSTALL_NO_SUDO:-0}" = "1" ]; then
+      sed -E -i.bak "$ubuntu_rewrite" "$source"
+      rm -f "${source}.bak"
+    else
+      sudo sed -E -i "$ubuntu_rewrite" "$source"
+    fi
+  done
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' EXIT
+  cat > "$tmp_dir/apt-mirrors.txt" <<'EOF'
+https://mirrors.edge.kernel.org/ubuntu
+http://azure.archive.ubuntu.com/ubuntu/
+https://archive.ubuntu.com/ubuntu
+http://security.ubuntu.com/ubuntu
+EOF
+  cat > "$tmp_dir/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: https://mirrors.edge.kernel.org/ubuntu/
+Suites: resolute resolute-updates
+Components: main universe
+EOF
+  cat > "$tmp_dir/microsoft-prod.list" <<'EOF'
+deb [arch=amd64] https://packages.microsoft.com/ubuntu/26.04/prod resolute main
+EOF
+  APT_INSTALL_NO_SUDO=1 rewrite_ubuntu_sources \
+    "https://archive.ubuntu.com/ubuntu" \
+    "$tmp_dir/apt-mirrors.txt" \
+    "$tmp_dir/ubuntu.sources" \
+    "$tmp_dir/microsoft-prod.list"
+  if grep -q "mirrors\.edge\.kernel\.org\|azure\.archive\.ubuntu\.com\|security\.ubuntu\.com" "$tmp_dir/apt-mirrors.txt" "$tmp_dir/ubuntu.sources"; then
+    echo "self-test failed: stale mirror remained after rewrite" >&2
+    exit 1
+  fi
+  if [ "$(grep -c '^https://archive\.ubuntu\.com/ubuntu$' "$tmp_dir/apt-mirrors.txt")" -ne 4 ]; then
+    echo "self-test failed: apt-mirrors.txt not normalized to target mirror" >&2
+    cat "$tmp_dir/apt-mirrors.txt" >&2
+    exit 1
+  fi
+  if ! grep -q '^URIs: https://archive\.ubuntu\.com/ubuntu$' "$tmp_dir/ubuntu.sources"; then
+    echo "self-test failed: ubuntu.sources URI not rewritten" >&2
+    cat "$tmp_dir/ubuntu.sources" >&2
+    exit 1
+  fi
+  if ! grep -q 'https://packages\.microsoft\.com/ubuntu/26\.04/prod' "$tmp_dir/microsoft-prod.list"; then
+    echo "self-test failed: unrelated third-party source was modified" >&2
+    exit 1
+  fi
+  echo "apt-install.sh self-test passed"
+  exit 0
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 
 # GitHub's Ubuntu image ships third-party apt sources (Google Chrome, Microsoft
@@ -37,10 +104,10 @@ sudo rm -f /etc/apt/sources.list.d/google-chrome*.list \
 choose_ubuntu_mirror() {
   local codename="$1" mirror
   for mirror in \
-    https://mirrors.edge.kernel.org/ubuntu \
     https://archive.ubuntu.com/ubuntu \
     http://azure.archive.ubuntu.com/ubuntu \
-    http://archive.ubuntu.com/ubuntu; do
+    http://archive.ubuntu.com/ubuntu \
+    https://mirrors.edge.kernel.org/ubuntu; do
     if curl -4 --fail --silent --show-error --connect-timeout 5 --max-time 10 \
       --output /dev/null "$mirror/dists/$codename/InRelease"; then
       printf '%s\n' "$mirror"
@@ -55,13 +122,12 @@ choose_ubuntu_mirror() {
 ubuntu_codename="$(awk -F= '/^VERSION_CODENAME=/ {gsub(/"/, "", $2); print $2}' /etc/os-release)"
 ubuntu_mirror="$(choose_ubuntu_mirror "$ubuntu_codename")"
 echo "::notice::Using Ubuntu mirror $ubuntu_mirror ($ubuntu_codename), with IPv4"
-ubuntu_rewrite="s#https?://(azure\\.archive|archive|security)\\.ubuntu\\.com/ubuntu([/[:space:]]|$)#${ubuntu_mirror}\\2#g"
 # Recent images use deb822 sources or mirror+file lists instead of sources.list.
-for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list \
-  /etc/apt/sources.list.d/*.sources /etc/apt/apt-mirrors*.txt; do
-  [ -f "$source" ] || continue
-  sudo sed -E -i "$ubuntu_rewrite" "$source"
-done
+rewrite_ubuntu_sources "$ubuntu_mirror" \
+  /etc/apt/sources.list \
+  /etc/apt/sources.list.d/*.list \
+  /etc/apt/sources.list.d/*.sources \
+  /etc/apt/apt-mirrors*.txt
 apt_network=(-o Acquire::ForceIPv4=true -o Acquire::Retries=1 \
   -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
 
@@ -80,6 +146,18 @@ for attempt in $(seq 1 "${attempts}"); do
     pause=$((attempt * 15))
     echo "::warning::apt attempt ${attempt} of ${attempts} failed or timed out, retrying in ${pause}s"
     sleep "${pause}"
+    # Re-probe before retrying in case the selected mirror dropped out mid-run.
+    if fresh_mirror="$(choose_ubuntu_mirror "$ubuntu_codename")"; then
+      if [ "$fresh_mirror" != "$ubuntu_mirror" ]; then
+        ubuntu_mirror="$fresh_mirror"
+        echo "::notice::Switching Ubuntu mirror to $ubuntu_mirror ($ubuntu_codename) before retry"
+        rewrite_ubuntu_sources "$ubuntu_mirror" \
+          /etc/apt/sources.list \
+          /etc/apt/sources.list.d/*.list \
+          /etc/apt/sources.list.d/*.sources \
+          /etc/apt/apt-mirrors*.txt
+      fi
+    fi
   fi
 done
 

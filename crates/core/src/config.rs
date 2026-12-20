@@ -331,9 +331,24 @@ pub struct TranscriptionConfig {
     /// and fall through to `"whisper-silero"` as well. Energy is the
     /// dispatcher's emergency fallback; not a user-selectable engine here.
     pub vad_engine: String,
-    /// Enable noise reduction via nnnoiseless (RNNoise) before transcription.
-    /// Requires the `denoise` feature flag. Default: true.
+    /// Enable noise reduction before transcription. Uses DeepFilterNet3 when
+    /// installed (`denoise_engine = "auto"` or `"deepfilternet3"`), falling
+    /// back to nnnoiseless (RNNoise) when compiled with the `denoise` feature.
+    /// Default: true.
     pub noise_reduction: bool,
+    /// Speech enhancement engine when `noise_reduction = true`:
+    /// - `"auto"` (default): use DeepFilterNet3 (48 kHz ONNX, MIT) if installed,
+    ///   else fall back to `nnnoiseless` (RNNoise) when compiled with `denoise`.
+    /// - `"deepfilternet3"`: use DeepFilterNet3 only (install via `minutes setup --enhance`).
+    /// - `"rnnoise"`: force legacy `nnnoiseless` even if DeepFilterNet3 is installed.
+    /// - `"off"`: disable noise reduction even when `noise_reduction = true`.
+    pub denoise_engine: String,
+    /// Opt-in voiceprint-gated Target Speaker Extraction (`MossFormer2-SS-16K`
+    /// paired with the enrolled `WeSpeaker CAM++` voiceprint) for noisy-room
+    /// dictation and bleed cleanup. Bypasses clean solo speech automatically
+    /// and abstains when voiceprint separation is ambiguous. Install the model
+    /// via `minutes setup --enhance --model mossformer2-tse`. Default: false.
+    pub target_speaker_extraction: bool,
     /// Allow compressed imports (m4a/mp3/ogg and friends) to fall back to the
     /// bounded Symphonia decode worker when ffmpeg is not installed.
     ///
@@ -1879,6 +1894,8 @@ impl Default for TranscriptionConfig {
             vad_model: "silero-v6.2.0".into(),
             vad_engine: "whisper-silero".into(),
             noise_reduction: true,
+            denoise_engine: "auto".into(),
+            target_speaker_extraction: false,
             compressed_decode_fallback: true,
             whisper_threads: None,
             parakeet_binary: "parakeet".into(),

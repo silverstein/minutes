@@ -865,13 +865,15 @@ enum Commands {
     /// Install speech models; --model selects the Whisper model unless --download-only is set
     Setup {
         /// Whisper model to install and select (base, small, medium, large-v3;
-        /// tiny is an explicit low-resource option), or with --diarization:
-        /// legacy or community-1. Omit to keep the configured model.
+        /// tiny is an explicit low-resource option), with --diarization:
+        /// legacy, community-1, or sortformer-ll, or with --enhance:
+        /// deepfilternet3 (default), mossformer2-tse, or all. Omit to keep
+        /// the configured model.
         #[arg(short, long)]
         model: Option<String>,
 
         /// Install --model without changing any saved model or engine selection
-        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "parakeet", "sherpa", "sherpa_model", "demo"])]
+        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "demo"])]
         download_only: bool,
 
         /// Download only the Silero VAD model(s) into the configured model directory; takes precedence over --model
@@ -886,6 +888,10 @@ enum Commands {
         #[arg(long)]
         diarization: bool,
 
+        /// Download neural speech enhancement / target speaker extraction ONNX models
+        #[arg(long)]
+        enhance: bool,
+
         /// Compatibility flag: reports that secure Parakeet transport is unavailable; installs nothing
         #[arg(long)]
         parakeet: bool,
@@ -899,7 +905,7 @@ enum Commands {
         sherpa: bool,
 
         /// Download and select a verified model for the sherpa engine (~672 MB)
-        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "parakeet", "model", "vad", "list", "diarization", "demo"])]
+        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         sherpa_model: Option<String>,
 
         /// Install the bundled 5-meeting fixture corpus for demoing search, graph, and MCP flows
@@ -2627,6 +2633,7 @@ fn main() -> Result<()> {
             vad,
             list,
             diarization,
+            enhance,
             parakeet,
             parakeet_model,
             sherpa,
@@ -2647,6 +2654,8 @@ fn main() -> Result<()> {
                 cmd_setup("small", true, false, false)
             } else if diarization {
                 cmd_setup(model.as_deref().unwrap_or("small"), false, true, false)
+            } else if enhance {
+                cmd_setup_enhance(model.as_deref().unwrap_or("deepfilternet3"))
             } else {
                 let plan = setup_plan(model.as_deref(), &config);
                 eprintln!("Setup selection: {}", plan.reason);
@@ -8919,6 +8928,11 @@ fn cmd_setup(model: &str, list: bool, diarization: bool, select_model: bool) -> 
         eprintln!("  --diarization                       34 MB   (pyannote-rs: offline segmentation + embedding)");
         eprintln!("  --diarization --model sortformer-ll 469 MB  (NVIDIA Sortformer v2.1-LL: live 1.04 s streaming)");
         eprintln!();
+        eprintln!("Neural speech enhancement & target speaker extraction:");
+        eprintln!("  --enhance                           8.6 MB  (DeepFilterNet3-ONNX, MIT: 48 kHz neural denoise)");
+        eprintln!("  --enhance --model mossformer2-tse   91 MB   (MossFormer2-SS-16K INT8, Apache-2.0: voiceprint TSE)");
+        eprintln!("  --enhance --model all              100 MB   (both DeepFilterNet3 + MossFormer2-SS-16K)");
+        eprintln!();
         // #1000: this listing used to recommend sherpa unconditionally, including
         // on builds that cannot run it, which is how a bilingual user on the
         // Homebrew build was sent to `--sherpa`.
@@ -9307,6 +9321,97 @@ fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
         eprintln!("  # embedding_model = \"cam++-lm\"  # or \"cam++\" for the lighter original");
     }
 
+    Ok(())
+}
+
+fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
+    use minutes_core::audio_enhance;
+
+    let normalized = requested_model.trim().to_ascii_lowercase();
+    let install_df = matches!(normalized.as_str(), "deepfilternet3" | "all");
+    let install_tse = matches!(normalized.as_str(), "mossformer2-tse" | "all");
+    if !install_df && !install_tse {
+        anyhow::bail!(
+            "unknown enhancement model: {}. Available: deepfilternet3, mossformer2-tse, all",
+            requested_model
+        );
+    }
+
+    let config = Config::load();
+    let model_dir = audio_enhance::enhance_models_dir(&config);
+    std::fs::create_dir_all(&model_dir)?;
+    let _setup_lock = acquire_model_setup_lock(&model_dir)?;
+
+    let mut files: Vec<(&str, &str, &str, &str)> = Vec::new();
+    if install_df {
+        files.push((
+            audio_enhance::DEEPFILTERNET3_MODEL_FILENAME,
+            audio_enhance::DEEPFILTERNET3_MODEL_URL,
+            audio_enhance::DEEPFILTERNET3_MODEL_SHA256,
+            "DeepFilterNet3-ONNX (~8.6 MB, MIT)",
+        ));
+        files.push((
+            audio_enhance::DEEPFILTERNET3_AUX_FILENAME,
+            audio_enhance::DEEPFILTERNET3_AUX_URL,
+            audio_enhance::DEEPFILTERNET3_AUX_SHA256,
+            "DeepFilterNet3 ERB/Vorbis constants (~127 KB, MIT)",
+        ));
+    }
+    if install_tse {
+        files.push((
+            audio_enhance::MOSSFORMER2_SS_FILENAME,
+            audio_enhance::MOSSFORMER2_SS_URL,
+            audio_enhance::MOSSFORMER2_SS_SHA256,
+            "MossFormer2-SS-16K INT8 (~91 MB, Apache-2.0)",
+        ));
+    }
+
+    for (filename, url, expected_sha256, label) in files {
+        let dest = model_dir.join(filename);
+        let already_valid =
+            dest.is_file() && audio_enhance::verify_sha256(&dest, expected_sha256).unwrap_or(false);
+        if already_valid {
+            let size = std::fs::metadata(&dest)?.len();
+            eprintln!(
+                "Already downloaded and verified: {} ({:.2} MB)",
+                filename,
+                size as f64 / 1_048_576.0
+            );
+            continue;
+        }
+        if dest.exists() {
+            eprintln!(
+                "Existing {} failed checksum verification; removing and re-downloading.",
+                filename
+            );
+            let _ = std::fs::remove_file(&dest);
+        }
+        eprintln!("Downloading {} ...", label);
+        download_file(url, &dest)?;
+        eprintln!("Verifying SHA-256 for {} ...", filename);
+        if !audio_enhance::verify_sha256(&dest, expected_sha256)? {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!(
+                "SHA-256 verification failed for {}; removed partial/corrupted file",
+                dest.display()
+            );
+        }
+        eprintln!("Verified: {}", dest.display());
+    }
+
+    eprintln!("\nEnhancement models ready in {}", model_dir.display());
+    if install_df {
+        eprintln!("\nDeepFilterNet3 is now active automatically whenever");
+        eprintln!(
+            "[transcription].noise_reduction = true and denoise_engine = \"auto\" (default)."
+        );
+    }
+    if install_tse {
+        eprintln!("\nTo enable opt-in voiceprint-gated Target Speaker Extraction,");
+        eprintln!("enroll your voiceprint (`minutes voice enroll`) and add to ~/.config/minutes/config.toml:");
+        eprintln!("  [transcription]");
+        eprintln!("  target_speaker_extraction = true");
+    }
     Ok(())
 }
 
@@ -12082,6 +12187,7 @@ life (qmd://life/)
             "--vad",
             "--list",
             "--diarization",
+            "--enhance",
             "--parakeet",
             "--sherpa",
             "--demo",
@@ -12095,6 +12201,32 @@ life (qmd://life/)
                 mode
             ])
             .is_err());
+        }
+    }
+
+    #[test]
+    fn setup_enhance_flag_parses_default_and_named_models() {
+        let parsed = parse_cli(["minutes", "setup", "--enhance"]).expect("setup --enhance parses");
+        assert!(matches!(
+            parsed.command,
+            Commands::Setup {
+                enhance: true,
+                ref model,
+                ..
+            } if model.is_none()
+        ));
+
+        for model_name in ["deepfilternet3", "mossformer2-tse", "all"] {
+            let parsed = parse_cli(["minutes", "setup", "--enhance", "--model", model_name])
+                .expect("setup --enhance --model parses");
+            assert!(matches!(
+                parsed.command,
+                Commands::Setup {
+                    enhance: true,
+                    ref model,
+                    ..
+                } if model.as_deref() == Some(model_name)
+            ));
         }
     }
 

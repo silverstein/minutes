@@ -75,6 +75,8 @@ struct TranscribeOutput {
     language: String,
     segments: Vec<TranscribeSegmentOutput>,
     duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doubt: Option<minutes_core::acoustic_doubt::DoubtReport>,
 }
 
 #[derive(Serialize)]
@@ -838,6 +840,10 @@ enum Commands {
         /// Run speaker diarization and annotate each segment with a speaker label
         #[arg(long)]
         diarize: bool,
+
+        /// Include acoustic doubt spans + surgical `minutes clip` ranges for high-stakes uncertain moments
+        #[arg(long)]
+        doubt: bool,
     },
 
     /// Manage summarization templates (list, show, validate)
@@ -2580,11 +2586,12 @@ fn main() -> Result<()> {
             json,
             language,
             diarize: do_diarize,
+            doubt: do_doubt,
         } => {
             if let Some(lang) = language {
                 config.transcription.language = Some(lang);
             }
-            cmd_transcribe(&path, json, do_diarize, &config)
+            cmd_transcribe(&path, json, do_diarize, do_doubt, &config)
         }
         Commands::Template { cmd } => cmd_template(cmd),
         Commands::Watch { dir, language } => {
@@ -7523,7 +7530,13 @@ fn cmd_clean(meeting: &str, apply: bool, config: &Config) -> Result<()> {
 
 /// Transcribe an audio file to text and optionally JSON-encode the result.
 /// No meeting files are written, no summarization is performed.
-fn cmd_transcribe(path: &Path, output_json: bool, do_diarize: bool, config: &Config) -> Result<()> {
+fn cmd_transcribe(
+    path: &Path,
+    output_json: bool,
+    do_diarize: bool,
+    do_doubt: bool,
+    config: &Config,
+) -> Result<()> {
     if !path.exists() {
         anyhow::bail!("file not found: {}", path.display());
     }
@@ -7537,9 +7550,21 @@ fn cmd_transcribe(path: &Path, output_json: bool, do_diarize: bool, config: &Con
         eprintln!("No speech found ({})", result.stats.diagnosis());
     }
 
-    let output = format_transcribe_result(&result, output_json, do_diarize, config, || {
-        minutes_core::diarize::diarize(path, config)
-    })?;
+    let wav_for_doubt = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"))
+        .then_some(path);
+    let output = format_transcribe_result_with_doubt(
+        &result,
+        output_json,
+        do_diarize,
+        do_doubt,
+        &path.display().to_string(),
+        wav_for_doubt,
+        config,
+        || minutes_core::diarize::diarize(path, config),
+    )?;
     println!("{output}");
     Ok(())
 }
@@ -7575,6 +7600,7 @@ fn transcribe_interval_speaker(
 /// Keep optional diarization on the shared execution path for both renderers.
 /// The injected operation lets regressions prove text mode actually runs it,
 /// without loading a model or requiring an audio device in the CLI test suite.
+#[cfg(test)]
 fn format_transcribe_result(
     result: &minutes_core::transcribe::TranscribeResult,
     output_json: bool,
@@ -7582,7 +7608,39 @@ fn format_transcribe_result(
     config: &Config,
     diarize: impl FnOnce() -> Option<minutes_core::diarize::DiarizationResult>,
 ) -> Result<String> {
+    format_transcribe_result_with_doubt(
+        result,
+        output_json,
+        do_diarize,
+        false,
+        "audio.wav",
+        None,
+        config,
+        diarize,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_transcribe_result_with_doubt(
+    result: &minutes_core::transcribe::TranscribeResult,
+    output_json: bool,
+    do_diarize: bool,
+    do_doubt: bool,
+    target_label: &str,
+    wav_path: Option<&Path>,
+    config: &Config,
+    diarize: impl FnOnce() -> Option<minutes_core::diarize::DiarizationResult>,
+) -> Result<String> {
     let diarization = if do_diarize { diarize() } else { None };
+    let doubt = do_doubt.then(|| {
+        minutes_core::acoustic_doubt::analyze_transcribe_result(
+            target_label,
+            result,
+            diarization.as_ref(),
+            wav_path,
+            &minutes_core::acoustic_doubt::DoubtOptions::default(),
+        )
+    });
 
     let duration_ms = (result.stats.audio_duration_secs * 1000.0) as u64;
 
@@ -7623,27 +7681,33 @@ fn format_transcribe_result(
     };
 
     if !output_json {
-        if !do_diarize || segments.is_empty() {
-            return Ok(result.text.trim_end().to_owned());
+        let mut rendered = if !do_diarize || segments.is_empty() {
+            result.text.trim_end().to_owned()
+        } else {
+            segments
+                .iter()
+                .map(|segment| {
+                    let seconds = segment.start.max(0.0) as u64;
+                    let prefix = segment
+                        .speaker
+                        .as_ref()
+                        .map(|speaker| format!("{speaker}: "))
+                        .unwrap_or_default();
+                    format!(
+                        "[{}:{:02}] {prefix}{}",
+                        seconds / 60,
+                        seconds % 60,
+                        segment.text.trim()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if let Some(report) = &doubt {
+            rendered.push_str("\n\n");
+            rendered.push_str(&format_doubt_report_text(report));
         }
-        return Ok(segments
-            .iter()
-            .map(|segment| {
-                let seconds = segment.start.max(0.0) as u64;
-                let prefix = segment
-                    .speaker
-                    .as_ref()
-                    .map(|speaker| format!("{speaker}: "))
-                    .unwrap_or_default();
-                format!(
-                    "[{}:{:02}] {prefix}{}",
-                    seconds / 60,
-                    seconds % 60,
-                    segment.text.trim()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"));
+        return Ok(rendered);
     }
 
     // data.text: segment texts joined with newlines (clean, no [m:ss] prefixes).
@@ -7677,6 +7741,7 @@ fn format_transcribe_result(
         language,
         segments,
         duration_ms,
+        doubt,
     };
     let envelope = json_envelope("transcribe", data);
     Ok(serde_json::to_string_pretty(&envelope)?)
@@ -13440,11 +13505,13 @@ life (qmd://life/)
                 json,
                 language,
                 diarize,
+                doubt,
             } => {
                 assert_eq!(path, PathBuf::from("/tmp/audio.wav"));
                 assert!(!json);
                 assert!(language.is_none());
                 assert!(!diarize);
+                assert!(!doubt);
             }
             _ => panic!("expected Transcribe variant"),
         }
@@ -15064,6 +15131,80 @@ life (qmd://life/)
     }
 
     #[test]
+    fn clip_subcommand_parses_doubt_mode_without_range() {
+        let parsed = parse_cli([
+            "minutes",
+            "clip",
+            "2026-12-20-q4-review",
+            "--doubt",
+            "--cut",
+            "--max",
+            "4",
+            "--json",
+        ])
+        .expect("clip --doubt must parse without a manual range");
+        match parsed.command {
+            Commands::Clip(args) => {
+                assert_eq!(args.target, "2026-12-20-q4-review");
+                assert!(args.range.is_none());
+                assert!(args.doubt);
+                assert!(args.cut);
+                assert_eq!(args.max, 4);
+                assert!(args.json);
+            }
+            _ => panic!("expected Clip variant"),
+        }
+    }
+
+    #[test]
+    fn transcribe_doubt_flag_emits_doubt_payload_only_when_requested() {
+        let mut fixture = transcribe_render_fixture();
+        fixture.segments[0].text = "Confirm $42,000 cap with Meridian Labs.".into();
+        fixture.acoustic_confidence = vec![
+            minutes_core::transcribe::SegmentAcousticConfidence {
+                no_speech_prob: Some(0.10),
+                min_word_prob: Some(0.45),
+                low_confidence_words: vec![("Meridian".into(), 0.45)],
+            },
+            Default::default(),
+            Default::default(),
+        ];
+        let config = Config::default();
+
+        let without = format_transcribe_result_with_doubt(
+            &fixture,
+            true,
+            false,
+            false,
+            "call.wav",
+            None,
+            &config,
+            || None,
+        )
+        .unwrap();
+        let v_without: serde_json::Value = serde_json::from_str(&without).unwrap();
+        assert!(v_without["data"].get("doubt").is_none());
+
+        let with = format_transcribe_result_with_doubt(
+            &fixture,
+            true,
+            false,
+            true,
+            "call.wav",
+            None,
+            &config,
+            || None,
+        )
+        .unwrap();
+        let v_with: serde_json::Value = serde_json::from_str(&with).unwrap();
+        assert_eq!(
+            v_with["data"]["doubt"]["spans"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(v_with["data"]["doubt"]["spans"][0]["id"], "doubt-01");
+    }
+
+    #[test]
     fn transcribe_subcommand_parses_all_flags() {
         let parsed = parse_cli([
             "minutes",
@@ -15081,11 +15222,13 @@ life (qmd://life/)
                 json,
                 language,
                 diarize,
+                doubt,
             } => {
                 assert_eq!(path, PathBuf::from("/tmp/audio.wav"));
                 assert!(json);
                 assert_eq!(language.as_deref(), Some("en"));
                 assert!(diarize);
+                assert!(!doubt);
             }
             _ => panic!("expected Transcribe variant"),
         }
@@ -15098,6 +15241,7 @@ life (qmd://life/)
             language: "en".to_string(),
             segments: vec![],
             duration_ms: 1234,
+            doubt: None,
         };
         let json = serde_json::to_string(&output).unwrap();
         assert!(
@@ -15156,6 +15300,7 @@ life (qmd://life/)
                     words: Vec::new(),
                 },
             ],
+            acoustic_confidence: Vec::new(),
             detected_language: Some("en".into()),
         }
     }
@@ -21259,18 +21404,34 @@ struct ClipCliArgs {
     target: String,
 
     /// Time range START-END: `01:25-01:45`, `00:01:25-00:01:45`, or seconds like `85-105`
-    #[arg(required_unless_present = "start")]
+    #[arg(required_unless_present_any = ["start", "doubt"])]
     range: Option<String>,
 
     /// Range start (instead of START-END)
-    #[arg(long, conflicts_with = "range", requires = "end")]
+    #[arg(long, conflicts_with_all = ["range", "doubt"], requires = "end")]
     start: Option<String>,
 
     /// Range end (instead of START-END)
-    #[arg(long, conflicts_with = "range", requires = "start")]
+    #[arg(long, conflicts_with_all = ["range", "doubt"], requires = "start")]
     end: Option<String>,
 
-    /// Output WAV path (default: live/artifacts/ during a live call, else ~/.minutes/clips/). Never overwritten.
+    /// Scan target for high-stakes acoustically doubted spans and suggest (or cut) surgical verification clips
+    #[arg(long, conflicts_with_all = ["range", "start", "end"])]
+    doubt: bool,
+
+    /// Maximum doubted spans to return/cut (only with --doubt)
+    #[arg(long, default_value_t = 8, requires = "doubt")]
+    max: usize,
+
+    /// Cut surgical WAV clips for each doubted span (only with --doubt)
+    #[arg(long, requires = "doubt")]
+    cut: bool,
+
+    /// Include all acoustically doubted spans, not only high-stakes turns (only with --doubt)
+    #[arg(long, requires = "doubt")]
+    all_acoustic: bool,
+
+    /// Output WAV path (or directory when used with `--doubt --cut`). Never overwritten.
     #[arg(long)]
     out: Option<PathBuf>,
 
@@ -21279,10 +21440,75 @@ struct ClipCliArgs {
     json: bool,
 }
 
-/// `minutes clip`: slice a WAV clip. Restricted meetings are refused and
-/// pruned raw audio is reported honestly (see `minutes_core::clip`).
+fn format_doubt_report_text(report: &minutes_core::acoustic_doubt::DoubtReport) -> String {
+    if report.spans.is_empty() {
+        return format!(
+            "No high-stakes acoustic doubts found across {} segment(s).",
+            report.total_segments_scanned
+        );
+    }
+    let mut lines = Vec::new();
+    let ratio = report
+        .estimated_clip_ratio_pct
+        .map(|p| format!(" (~{p:.1}% of audio)"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "Acoustic doubts: {} of {} scanned segment(s){ratio}",
+        report.spans.len(),
+        report.total_segments_scanned
+    ));
+    if !report.audio_available {
+        lines.push(
+            "  Note: raw WAV audio is no longer on disk; transcript-only doubt signals shown."
+                .into(),
+        );
+    }
+    for span in &report.spans {
+        let spk = span
+            .speaker
+            .as_deref()
+            .map(|s| format!("[{s}] "))
+            .unwrap_or_default();
+        let terms = if span.suspect_terms.is_empty() {
+            String::new()
+        } else {
+            format!(" | terms: {}", span.suspect_terms.join(", "))
+        };
+        lines.push(format!(
+            "  {} ({}, score {:.2}) {spk}{}{terms}",
+            span.id, span.clip_range_str, span.score, span.text
+        ));
+        if let Some(wav) = &span.clipped_wav {
+            lines.push(format!("    clip: {}", wav.display()));
+        } else if report.audio_available {
+            lines.push(format!("    verify: {}", span.clip_command));
+        }
+    }
+    lines.join("\n")
+}
+
+/// `minutes clip`: slice a WAV clip, or scan for high-stakes acoustic doubts
+/// (`--doubt`). Restricted meetings are refused and pruned raw audio is
+/// reported honestly (see `minutes_core::clip` and `minutes_core::acoustic_doubt`).
 fn cmd_clip(args: ClipCliArgs, config: &Config) -> Result<()> {
-    use minutes_core::clip;
+    use minutes_core::{acoustic_doubt, clip};
+    if args.doubt {
+        let options = acoustic_doubt::DoubtOptions {
+            max_spans: args.max,
+            all_acoustic: args.all_acoustic,
+            cut_clips: args.cut,
+            out_dir: args.out,
+            ..Default::default()
+        };
+        let report = acoustic_doubt::analyze_target(&args.target, config, &options)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        println!("{}", format_doubt_report_text(&report));
+        return Ok(());
+    }
+
     let range = clip::ClipRange::from_parts(
         args.range.as_deref(),
         args.start.as_deref(),

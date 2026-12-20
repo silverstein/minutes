@@ -37,6 +37,66 @@ pub struct RawToken {
     pub t1: i64,
 }
 
+/// A decoded token paired with its model probability (`0.0..=1.0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredToken {
+    pub bytes: Vec<u8>,
+    pub prob: f32,
+}
+
+/// Group scored tokens into words and return `(min_word_prob, low_confidence_words)`.
+///
+/// Each word's probability is the conservative minimum finite token probability
+/// across its subword pieces (so one garbled syllable inside a proper name flags
+/// the whole word). Pure-punctuation tokens are ignored.
+pub fn segment_word_confidence(
+    tokens: &[ScoredToken],
+    prob_threshold: f32,
+) -> (Option<f32>, Vec<(String, f32)>) {
+    let mut words: Vec<(Vec<u8>, Option<f32>)> = Vec::new();
+    for token in tokens {
+        if token.bytes.is_empty() {
+            continue;
+        }
+        let token_has_alnum = std::str::from_utf8(&token.bytes)
+            .map(|s| s.chars().any(|c| c.is_alphanumeric()))
+            .unwrap_or(true);
+        let prob = (token_has_alnum && token.prob.is_finite() && (0.0..=1.0).contains(&token.prob))
+            .then_some(token.prob);
+        let starts_word = token.bytes[0] == b' ' || words.is_empty();
+        if starts_word {
+            words.push((token.bytes.clone(), prob));
+        } else if let Some(word) = words.last_mut() {
+            word.0.extend_from_slice(&token.bytes);
+            word.1 = match (word.1, prob) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        }
+    }
+
+    let mut min_prob: Option<f32> = None;
+    let mut low_words = Vec::new();
+    for (bytes, prob) in words {
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
+        if text.is_empty() || !text.chars().any(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        if let Some(p) = prob {
+            min_prob = Some(match min_prob {
+                Some(prev) => prev.min(p),
+                None => p,
+            });
+            if p < prob_threshold {
+                low_words.push((text, p));
+            }
+        }
+    }
+    (min_prob, low_words)
+}
+
 /// Group text tokens into words. A token whose text starts with a space
 /// begins a new word. Bytes are joined before decoding, because whisper can
 /// split one UTF-8 character across tokens.
@@ -352,5 +412,56 @@ mod tests {
 
         // Genuine text divergence must fail closed rather than mutating text.
         assert!(reconcile_words_with_text(words, "at $30 now.").is_empty());
+    }
+
+    #[test]
+    fn segment_word_confidence_takes_min_subword_prob_and_ignores_punctuation() {
+        let tokens = vec![
+            ScoredToken {
+                bytes: b" Send".to_vec(),
+                prob: 0.94,
+            },
+            ScoredToken {
+                bytes: b" Meri".to_vec(),
+                prob: 0.82,
+            },
+            ScoredToken {
+                bytes: b"dian".to_vec(),
+                prob: 0.41,
+            },
+            ScoredToken {
+                bytes: b",".to_vec(),
+                prob: 0.12,
+            },
+            ScoredToken {
+                bytes: b" Labs".to_vec(),
+                prob: 0.88,
+            },
+        ];
+        let (min_prob, low) = segment_word_confidence(&tokens, 0.65);
+        // Trailing comma token's low prob (0.12) must not drag down "Meridian" (0.41).
+        assert!((min_prob.unwrap() - 0.41).abs() < 1e-6);
+        assert_eq!(low.len(), 1);
+        assert_eq!(low[0].0, "Meridian,");
+        assert!((low[0].1 - 0.41).abs() < 1e-6);
+
+        // Standalone punctuation token is skipped.
+        let tokens_sep = vec![
+            ScoredToken {
+                bytes: b" Hello".to_vec(),
+                prob: 0.95,
+            },
+            ScoredToken {
+                bytes: b" ...".to_vec(),
+                prob: 0.05,
+            },
+            ScoredToken {
+                bytes: b" Sarah".to_vec(),
+                prob: 0.52,
+            },
+        ];
+        let (min_prob2, low2) = segment_word_confidence(&tokens_sep, 0.65);
+        assert!((min_prob2.unwrap() - 0.52).abs() < 1e-6);
+        assert_eq!(low2, vec![("Sarah".into(), 0.52)]);
     }
 }

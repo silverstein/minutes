@@ -1978,6 +1978,10 @@ description: Debrief a completed or wrapping-up Minutes meeting. Synthesize deci
      or dismiss them. Never run `confirm` or `dismiss` yourself, and never silently
      rename speakers in a transcript.
 5. Audio verification:
+   - Run `minutes clip <meeting> --doubt --cut --json` to surface high-stakes
+     acoustically uncertain moments (proper names, numbers, negations,
+     commitments) and slice only those ~3–8 s WAV clips for waveform
+     verification; never silently overwrite the meeting Markdown.
    - When an exact phrasing matters (pricing, legal, commitments), suggest or cut a
      clip with `minutes clip <meeting> <START-END> --json`. If raw audio was pruned
      by retention cleanup or the meeting is restricted, state that honestly.

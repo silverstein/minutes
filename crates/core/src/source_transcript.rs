@@ -309,6 +309,7 @@ pub(crate) fn merge_sources(
             text,
             stats,
             segments: vec![],
+            acoustic_confidence: Vec::new(),
             detected_language,
         },
         sources,
@@ -428,6 +429,7 @@ mod tests {
                 ..Default::default()
             },
             segments: vec![],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         }
     }

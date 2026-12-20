@@ -174,6 +174,29 @@ pub struct TranscriptSegment {
     pub words: Vec<crate::word_timing::WordTiming>,
 }
 
+/// Acoustic confidence summary for one transcribed segment, parallel to
+/// [`TranscribeResult::segments`]. Populated by engines that expose token-level
+/// probabilities or no-speech scores (Whisper).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SegmentAcousticConfidence {
+    /// Segment-level no-speech probability in `0.0..=1.0`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_speech_prob: Option<f32>,
+    /// Minimum finite word probability across tokens in this segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_word_prob: Option<f32>,
+    /// Alphanumeric words whose minimum token probability fell below
+    /// [`ACOUSTIC_DOUBT_TOKEN_PROB_THRESHOLD`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub low_confidence_words: Vec<(String, f32)>,
+}
+
+/// Default token-probability threshold below which a word is recorded in
+/// [`SegmentAcousticConfidence::low_confidence_words`]. Calibrated on real
+/// Whisper output so routine 0.55-0.65 function-word variance stays quiet while
+/// genuine mishearings (<0.52) are captured.
+pub const ACOUSTIC_DOUBT_TOKEN_PROB_THRESHOLD: f32 = 0.52;
+
 /// Result from the transcription pipeline, including filter diagnostics.
 #[derive(Debug, Clone)]
 pub struct TranscribeResult {
@@ -183,6 +206,9 @@ pub struct TranscribeResult {
     /// word-level timings when the engine supplied them (#1413). Populated by
     /// both single-shot and chunked whisper/sherpa meeting paths.
     pub segments: Vec<TranscriptSegment>,
+    /// Optional per-segment acoustic confidence signals, 1:1 aligned with
+    /// `segments` when populated (empty when the engine did not report them).
+    pub acoustic_confidence: Vec<SegmentAcousticConfidence>,
     /// Language code detected by the ASR engine (e.g. `"en"`, `"es"`).
     /// `None` when the engine did not report a language or when the whisper
     /// feature is disabled.
@@ -1300,6 +1326,7 @@ pub(crate) fn finish_chunk_lines(chunks: ChunkLines) -> Option<TranscribeResult>
         text,
         stats: aggregate,
         segments,
+        acoustic_confidence: Vec::new(),
         detected_language: None,
     })
 }
@@ -1737,6 +1764,7 @@ fn transcribe_whisper_dispatch(
             text,
             stats,
             segments: vec![],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         })
     }
@@ -1977,6 +2005,7 @@ impl BatchTranscriptionSession<'_> {
                 text: transcript,
                 stats,
                 segments: transcript_segments,
+                acoustic_confidence: Vec::new(),
                 detected_language: None, // sherpa does not report detected language
             })
         }
@@ -2032,9 +2061,15 @@ fn correlate_sherpa_segments(
 }
 
 /// One whisper segment before cleanup: `(start_secs, end_secs, clean_text,
-/// words)`.
+/// words, acoustic_confidence)`.
 #[cfg(any(feature = "whisper", test))]
-type WhisperSegData = (f64, f64, String, Vec<crate::word_timing::WordTiming>);
+type WhisperSegData = (
+    f64,
+    f64,
+    String,
+    Vec<crate::word_timing::WordTiming>,
+    SegmentAcousticConfidence,
+);
 
 /// Silero's speech threshold for a second pass when the default (0.5) hears
 /// nothing, so a quiet voice is not lost. Whisper still decodes only what
@@ -2273,17 +2308,25 @@ impl WhisperWordClock {
     /// The words of one segment on the decoded clock, or none when they
     /// cannot be trusted. `start_cs`/`end_cs` are whisper's segment times;
     /// `text` is the trimmed segment text.
-    fn segment_words(
+    fn segment_words_and_confidence(
         &mut self,
         segment: &whisper_rs::WhisperSegment<'_>,
         token_eot: whisper_rs::WhisperTokenId,
         start_cs: i64,
         end_cs: i64,
         text: &str,
-    ) -> Vec<crate::word_timing::WordTiming> {
-        use crate::word_timing::{words_from_tokens, words_match_text, RawToken, WordTiming};
+        no_speech_prob: f32,
+    ) -> (
+        Vec<crate::word_timing::WordTiming>,
+        SegmentAcousticConfidence,
+    ) {
+        use crate::word_timing::{
+            segment_word_confidence, words_from_tokens, words_match_text, RawToken, ScoredToken,
+            WordTiming,
+        };
         self.segments += 1;
         let mut tokens = Vec::new();
+        let mut scored_tokens = Vec::new();
         let mut last_t1 = None;
         for index in 0..segment.n_tokens() {
             let Some(token) = segment.get_token(index) else {
@@ -2297,18 +2340,29 @@ impl WhisperWordClock {
             let Ok(bytes) = token.to_bytes() else {
                 continue;
             };
+            scored_tokens.push(ScoredToken {
+                bytes: bytes.to_vec(),
+                prob: data.p,
+            });
             tokens.push(RawToken {
                 bytes: bytes.to_vec(),
                 t0: data.t0,
                 t1: data.t1,
             });
         }
+        let (min_word_prob, low_confidence_words) =
+            segment_word_confidence(&scored_tokens, ACOUSTIC_DOUBT_TOKEN_PROB_THRESHOLD);
+        let confidence = SegmentAcousticConfidence {
+            no_speech_prob: no_speech_prob.is_finite().then_some(no_speech_prob),
+            min_word_prob,
+            low_confidence_words,
+        };
         let Some(last_t1) = last_t1 else {
-            return Vec::new();
+            return (Vec::new(), confidence);
         };
         if last_t1 != end_cs {
             self.clock_mismatches += 1;
-            return Vec::new();
+            return (Vec::new(), confidence);
         }
         let words: Vec<WordTiming> = words_from_tokens(&tokens)
             .into_iter()
@@ -2324,10 +2378,10 @@ impl WhisperWordClock {
             .collect();
         if !words_match_text(&words, text) {
             self.text_mismatches += 1;
-            return Vec::new();
+            return (Vec::new(), confidence);
         }
         self.with_words += 1;
-        words
+        (words, confidence)
     }
 
     /// Drop every word when any segment failed the clock check, and log
@@ -2366,23 +2420,25 @@ fn correlate_whisper_segments(
     cleanup_lines: &[String],
     all_lines: &[String],
     seg_data: &[WhisperSegData],
-) -> Vec<TranscriptSegment> {
+) -> (Vec<TranscriptSegment>, Vec<SegmentAcousticConfidence>) {
     let mut si = 0usize;
     let mut result = Vec::new();
+    let mut confidences = Vec::new();
     for cleaned in cleanup_lines {
         let Some(found) = all_lines[si..].iter().position(|line| line == cleaned) else {
             continue;
         };
-        let (start, end, text, words) = &seg_data[si + found];
+        let (start, end, text, words, conf) = &seg_data[si + found];
         result.push(TranscriptSegment {
             start: *start,
             end: *end,
             text: text.clone(),
             words: words.clone(),
         });
+        confidences.push(conf.clone());
         si += found + 1;
     }
-    result
+    (result, confidences)
 }
 
 /// Build `WhisperContextParameters` with GPU explicitly enabled when a GPU
@@ -2743,6 +2799,7 @@ fn transcribe_with_whisper(
                     text: String::new(),
                     stats,
                     segments: Vec::new(),
+                    acoustic_confidence: Vec::new(),
                     detected_language: None,
                 });
             }
@@ -2871,18 +2928,24 @@ fn transcribe_with_whisper(
         let secs = (start_ts % 6000) / 100;
         let line = format!("[{}:{:02}] {}", mins, secs, text);
 
-        let mut words =
-            word_clock.segment_words(&segment, token_eot, decoded_start, decoded_end, text);
+        // Layer 3: Capture segment no_speech probability and word token probabilities
+        let no_speech_prob = segment.no_speech_probability();
+        let (mut words, confidence) = word_clock.segment_words_and_confidence(
+            &segment,
+            token_eot,
+            decoded_start,
+            decoded_end,
+            text,
+            no_speech_prob,
+        );
         if let Some(gate) = gate.as_ref() {
             for word in &mut words {
                 (word.start, word.end) =
                     gate.place_word(word.start, word.end, (start_secs, end_secs));
             }
         }
-        let seg_tuple = (start_secs, end_secs, text.to_string(), words);
+        let seg_tuple = (start_secs, end_secs, text.to_string(), words, confidence);
 
-        // Layer 3: Skip segments with high no_speech probability (likely hallucination)
-        let no_speech_prob = segment.no_speech_probability();
         if no_speech_prob > 0.8 {
             skipped_no_speech += 1;
             tracing::debug!(
@@ -2956,8 +3019,9 @@ fn transcribe_with_whisper(
     stats.after_noise_markers = cleanup.after(TranscriptCleanupStage::CollapseNoiseMarkers);
     stats.after_trailing_trim = cleanup.after(TranscriptCleanupStage::TrimTrailingNoise);
 
-    // Correlate surviving lines back to their real timestamps
-    let segments = correlate_whisper_segments(&cleanup.lines, &lines, &seg_data);
+    // Correlate surviving lines back to their real timestamps + acoustic confidence
+    let (segments, acoustic_confidence) =
+        correlate_whisper_segments(&cleanup.lines, &lines, &seg_data);
 
     let surviving_lines = cleanup.lines;
     let transcript = surviving_lines.join("\n");
@@ -2988,6 +3052,7 @@ fn transcribe_with_whisper(
         text: transcript,
         stats,
         segments,
+        acoustic_confidence,
         detected_language,
     })
 }
@@ -4373,6 +4438,7 @@ fn transcribe_result_from_parakeet_parsed(
         text: transcript,
         stats,
         segments: vec![],
+        acoustic_confidence: Vec::new(),
         detected_language: None,
     })
 }
@@ -6279,6 +6345,7 @@ mod tests {
                 text: "yes".into(),
                 words: Vec::new(),
             }],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         };
         result.segments[0].words = vec![crate::word_timing::WordTiming {
@@ -6324,6 +6391,7 @@ mod tests {
                 text: "before after".into(),
                 words: vec![word(0.5, 0.9, "before"), word(1.3, 1.8, "after")],
             }],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         };
         restore_stripped_clock(&mut result, &runs);
@@ -6344,14 +6412,24 @@ mod tests {
             .collect();
         let seg_data: Vec<WhisperSegData> = raw
             .iter()
-            .map(|(start, end, text)| (*start, *end, text.to_string(), Vec::new()))
+            .map(|(start, end, text)| {
+                (
+                    *start,
+                    *end,
+                    text.to_string(),
+                    Vec::new(),
+                    SegmentAcousticConfidence::default(),
+                )
+            })
             .collect();
         let cleanup = run_transcript_cleanup_pipeline(lines.clone());
-        let segments = correlate_whisper_segments(&cleanup.lines, &lines, &seg_data);
+        let (segments, acoustic_confidence) =
+            correlate_whisper_segments(&cleanup.lines, &lines, &seg_data);
         TranscribeResult {
             text: format!("{}\n", cleanup.lines.join("\n")),
             stats: FilterStats::default(),
             segments,
+            acoustic_confidence,
             detected_language: None,
         }
     }
@@ -6433,6 +6511,7 @@ mod tests {
                     words: Vec::new(),
                 },
             ],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         };
         let timed = timed_lines(&result);
@@ -6542,6 +6621,7 @@ mod tests {
                     words: Vec::new(),
                 },
             ],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         };
         restore_stripped_clock(&mut result, &runs);
@@ -7743,6 +7823,7 @@ Hello there.
                     },
                 ],
             }],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         };
 
@@ -7986,6 +8067,7 @@ Hello there.
                 ..Default::default()
             },
             segments: Vec::new(),
+            acoustic_confidence: Vec::new(),
             detected_language: lang.map(str::to_string),
         };
 

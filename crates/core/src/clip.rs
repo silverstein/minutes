@@ -25,7 +25,7 @@
 use crate::config::Config;
 use crate::markdown::split_frontmatter;
 use crate::workspace::{HarnessWorkspace, SessionLifecycle};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -150,7 +150,7 @@ fn wav_err(path: &Path) -> impl FnOnce(hound::Error) -> ClipError + '_ {
 // ── Ranges ────────────────────────────────────────────────────────────────
 
 /// A half-open time range `[start_ms, end_ms)` in milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipRange {
     /// Start, in milliseconds from the beginning of the audio.
     pub start_ms: u64,

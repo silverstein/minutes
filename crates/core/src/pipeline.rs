@@ -2639,6 +2639,7 @@ fn transcribe_independent_stems(
             text: String::new(),
             stats: Default::default(),
             segments: vec![],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         }),
         Err(error) => Err(error),
@@ -13821,6 +13822,7 @@ exit 1
                 text: "Our sok 2 audit.".into(),
                 words: Vec::new(),
             }],
+            acoustic_confidence: Vec::new(),
             detected_language: None,
         };
 
@@ -15142,6 +15144,7 @@ mod prepare_transcription_input_tests {
                 text: text.into(),
                 stats: Default::default(),
                 segments: vec![],
+                acoustic_confidence: Vec::new(),
                 detected_language: None,
             })
         })
@@ -15363,6 +15366,7 @@ mod prepare_transcription_input_tests {
                         ..Default::default()
                     },
                     segments: vec![],
+                    acoustic_confidence: Vec::new(),
                     detected_language: None,
                 })
             })
@@ -15412,6 +15416,7 @@ mod prepare_transcription_input_tests {
                 text: "[0:00] actual system speech".into(),
                 stats: Default::default(),
                 segments: vec![],
+                acoustic_confidence: Vec::new(),
                 detected_language: None,
             })
         })

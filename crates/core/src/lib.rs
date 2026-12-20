@@ -127,6 +127,7 @@ mod exit_teardown_tests {
 }
 pub mod acoustic_doubt;
 pub mod assistant_workspace;
+pub mod audio_enhance;
 #[cfg(any(test, all(feature = "streaming", feature = "whisper")))]
 pub(crate) mod bounded_inference;
 pub mod calendar;

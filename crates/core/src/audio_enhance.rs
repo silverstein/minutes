@@ -1,0 +1,1503 @@
+//! Local neural audio front-end: DeepFilterNet3 (48 kHz speech enhancement,
+//! MIT) and voiceprint-gated MossFormer2-SS-16K target speaker extraction
+//! (16 kHz 2-speaker separation + WeSpeaker CAM++ selector, Apache-2.0).
+//!
+//! Hardware feasibility numbers (Apple M4 Max, real human LibriSpeech speech +
+//! production `minutes transcribe`, see `docs/plans/rd-bets-2026-12.md`):
+//! - **DeepFilterNet3-ONNX** (8.6 MB, MIT, 48 kHz): `nn_RTF ≈ 0.0047` (~200x
+//!   real-time), `+5.8` to `+8.4 dB` SI-SDR noise suppression, `0.00%` clean
+//!   WER regression. Works across both Whisper and Sherpa/Parakeet paths.
+//! - **MossFormer2-SS-16K INT8** (90.9 MB, Apache-2.0, 16 kHz) + Minutes'
+//!   `WeSpeaker CAM++`: `+15` to `+18 dB` SI-SDR, turning `45–100%` WER
+//!   overlapping 2-speaker mixtures into `3.03%` WER (`Δcos = 0.50–0.69`), at
+//!   `RTF ≈ 0.81–0.92` on M4 Max CPU. Therefore **strictly gated / on-demand**
+//!   (never always-on continuous live CPU): bypasses clean solo speech when
+//!   voiceprint similarity is already high, and requires a clear cosine margin
+//!   before replacing audio ("a wrong rewrite is worse than none").
+
+use crate::config::Config;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Subdirectory under `~/.minutes/models/` storing enhancement ONNX models.
+pub const ENHANCE_MODELS_SUBDIR: &str = "enhance";
+
+/// DeepFilterNet3 FP32 ONNX graph (~8.6 MB, MIT license, native 48 kHz).
+pub const DEEPFILTERNET3_MODEL_FILENAME: &str = "deepfilternet3.onnx";
+pub const DEEPFILTERNET3_MODEL_URL: &str =
+    "https://huggingface.co/soniqo/DeepFilterNet3-ONNX/resolve/main/deepfilter.onnx";
+pub const DEEPFILTERNET3_MODEL_SHA256: &str =
+    "e1157049059434ae0d5857e32c812abea227b975e946b2eb64d001abbce156d3";
+
+/// DeepFilterNet3 canonical ERB filterbank matrices + 960-sample Vorbis window (~127 KB, MIT).
+pub const DEEPFILTERNET3_AUX_FILENAME: &str = "deepfilter-auxiliary.bin";
+pub const DEEPFILTERNET3_AUX_URL: &str =
+    "https://huggingface.co/soniqo/DeepFilterNet3-ONNX/resolve/main/deepfilter-auxiliary.bin";
+pub const DEEPFILTERNET3_AUX_SHA256: &str =
+    "47e84480f823ab95bee69d9f8a2344074e3d8e7dbb4370d44785b91698a4dca1";
+
+/// MossFormer2-SS-16K quantized INT8 ONNX model (~90.9 MB, Apache-2.0, native 16 kHz).
+pub const MOSSFORMER2_SS_FILENAME: &str = "mossformer2-ss-16k-int8.onnx";
+pub const MOSSFORMER2_SS_URL: &str =
+    "https://huggingface.co/ipsilondev/MossFormer2-SS-16K-ONNX/resolve/main/model.int8.onnx";
+pub const MOSSFORMER2_SS_SHA256: &str =
+    "1776c854784a2400feb7582ac4e9f922073cd706cb4fd216c98abad937d642b1";
+
+/// Valid values for `[transcription].denoise_engine`.
+pub const VALID_DENOISE_ENGINES: &[&str] = &["auto", "deepfilternet3", "rnnoise", "off"];
+
+// DeepFilterNet3 DSP constants (soniqo/DeepFilterNet3-ONNX verified contract).
+#[cfg(test)]
+const DF_SAMPLE_RATE: usize = 48_000;
+const DF_FFT_SIZE: usize = 960;
+#[cfg(any(feature = "diarize", feature = "vad-ort"))]
+const DF_HOP_SIZE: usize = 480;
+const DF_FREQ_BINS: usize = DF_FFT_SIZE / 2 + 1; // 481
+const DF_ERB_BANDS: usize = 32;
+#[cfg(any(feature = "diarize", feature = "vad-ort"))]
+const DF_NB_DF: usize = 96;
+#[cfg(any(feature = "diarize", feature = "vad-ort"))]
+const DF_ORDER: usize = 5;
+#[cfg(any(feature = "diarize", feature = "vad-ort"))]
+const DF_LOOKAHEAD: usize = 2;
+#[cfg(any(feature = "diarize", feature = "vad-ort"))]
+const DF_NORM_ALPHA: f32 = 0.99;
+const DF_AUX_FLOATS: usize = DF_FREQ_BINS * DF_ERB_BANDS * 2 + DF_FFT_SIZE;
+const DF_AUX_BYTES: usize = DF_AUX_FLOATS * 4;
+
+// MossFormer2-SS-16K chunking & voiceprint gating constants.
+#[cfg(feature = "diarize")]
+const TSE_SAMPLE_RATE: usize = 16_000;
+#[cfg(feature = "diarize")]
+const TSE_CHUNK_SAMPLES: usize = TSE_SAMPLE_RATE * 4; // 4.0 s
+#[cfg(feature = "diarize")]
+const TSE_HOP_SAMPLES: usize = (TSE_SAMPLE_RATE * 7) / 2; // 3.5 s (0.5 s crossfade)
+#[cfg(feature = "diarize")]
+const TSE_MIN_CHUNK_SAMPLES: usize = TSE_SAMPLE_RATE; // 1.0 s minimum pad
+/// If the raw input already exceeds this cosine similarity against the enrolled
+/// voiceprint, treat it as clean solo speech and bypass heavy separation.
+/// Calibrated on real LibriSpeech speakers with WeSpeaker CAM++:
+/// clean solo = 0.83+, 6 dB crosstalk = 0.77, 0 dB crosstalk = 0.09-0.40.
+pub const DEFAULT_TSE_CLEAN_BYPASS_COSINE: f32 = 0.80;
+/// ASR-safe attenuation floor (dB) blended into DeepFilterNet3 output in the
+/// transcription front-end (`y = (1 - lim) * enh + lim * raw`, where
+/// `lim = 10^(-dB / 20)`). Mirrors DeepFilterNet3's `--atten-lim-db 12` flag:
+/// prevents low-SNR over-suppression on band-limited 16 kHz audio from tripping
+/// Whisper / Silero VAD (calibrated on real `-3 dB` speech: cuts raw ASR WER
+/// from 18.2% to 9.1% vs 75.8% unclamped, with 0.0% clean WER regression).
+pub const DEFAULT_ASR_ATTEN_LIM_DB: f32 = 12.0;
+/// Minimum cosine similarity required on the winning separated track before
+/// replacing the original chunk.
+pub const DEFAULT_TSE_MIN_TARGET_COSINE: f32 = 0.35;
+/// Minimum separation margin `|cos(spk0) - cos(spk1)|` required to select a
+/// separated track safely.
+pub const DEFAULT_TSE_MIN_COSINE_MARGIN: f32 = 0.08;
+
+/// Errors from neural audio enhancement or target speaker extraction.
+#[derive(Debug, thiserror::Error)]
+pub enum EnhanceError {
+    #[error("enhancement model not installed: {0}")]
+    ModelMissing(PathBuf),
+    #[error("invalid auxiliary constants at {path}: {reason}")]
+    InvalidAux { path: PathBuf, reason: String },
+    #[error("enhancement runtime unavailable in this build ({0})")]
+    RuntimeUnavailable(&'static str),
+    #[error("ONNX inference failed: {0}")]
+    Inference(String),
+    #[error("voiceprint selection failed: {0}")]
+    Voiceprint(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Default directory where enhancement ONNX models live (`~/.minutes/models/enhance`).
+pub fn enhance_models_dir(config: &Config) -> PathBuf {
+    config.transcription.model_path.join(ENHANCE_MODELS_SUBDIR)
+}
+
+/// Resolve installed DeepFilterNet3 `(model_path, aux_path)` if both files exist.
+pub fn resolve_deepfilternet3_paths(config: &Config) -> Option<(PathBuf, PathBuf)> {
+    let dir = enhance_models_dir(config);
+    let model = dir.join(DEEPFILTERNET3_MODEL_FILENAME);
+    let aux = dir.join(DEEPFILTERNET3_AUX_FILENAME);
+    (model.is_file() && aux.is_file()).then_some((model, aux))
+}
+
+/// Resolve installed MossFormer2-SS-16K ONNX model path if present.
+pub fn resolve_mossformer2_path(config: &Config) -> Option<PathBuf> {
+    let model = enhance_models_dir(config).join(MOSSFORMER2_SS_FILENAME);
+    model.is_file().then_some(model)
+}
+
+/// Verify a downloaded model file against an expected lowercase hex SHA-256
+/// digest using bounded streaming reads.
+pub fn verify_sha256(path: &Path, expected_hex: &str) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected_hex))
+}
+
+/// Parsed DeepFilterNet3 auxiliary matrices and 960-sample Vorbis window.
+#[derive(Debug, Clone)]
+pub struct DeepFilterAux {
+    /// Forward ERB matrix `[481, 32]` row-major.
+    pub erb_fb: Vec<f32>,
+    /// Inverse ERB matrix `[32, 481]` row-major.
+    pub erb_inv: Vec<f32>,
+    /// 960-sample Vorbis analysis/synthesis window.
+    pub vorbis_window: Vec<f32>,
+}
+
+impl DeepFilterAux {
+    pub fn load(path: &Path) -> Result<Self, EnhanceError> {
+        let bytes = std::fs::read(path)?;
+        if bytes.len() != DF_AUX_BYTES {
+            return Err(EnhanceError::InvalidAux {
+                path: path.to_path_buf(),
+                reason: format!("expected {DF_AUX_BYTES} bytes, got {}", bytes.len()),
+            });
+        }
+        let mut floats = Vec::with_capacity(DF_AUX_FLOATS);
+        for chunk in bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !v.is_finite() {
+                return Err(EnhanceError::InvalidAux {
+                    path: path.to_path_buf(),
+                    reason: "non-finite float in auxiliary binary".into(),
+                });
+            }
+            floats.push(v);
+        }
+        let erb_len = DF_FREQ_BINS * DF_ERB_BANDS;
+        let erb_fb = floats[..erb_len].to_vec();
+        let erb_inv = floats[erb_len..2 * erb_len].to_vec();
+        let vorbis_window = floats[2 * erb_len..2 * erb_len + DF_FFT_SIZE].to_vec();
+        Ok(Self {
+            erb_fb,
+            erb_inv,
+            vorbis_window,
+        })
+    }
+}
+
+/// Outcome of voiceprint-gated target speaker extraction.
+#[derive(Debug, Clone)]
+pub struct TseResult {
+    /// Extracted (or bypassed original) 16 kHz mono f32 samples.
+    pub samples: Vec<f32>,
+    /// Number of 4 s windows processed.
+    pub chunks_processed: usize,
+    /// Number of windows where a separated track met the target cosine + margin
+    /// thresholds and replaced the mixture.
+    pub chunks_separated: usize,
+    /// Mean `|cos(spk0) - cos(spk1)|` across processed windows.
+    pub mean_cosine_gap: f32,
+    /// True when the raw clip already matched the enrolled voiceprint cleanly
+    /// above the bypass threshold and separation was skipped.
+    pub bypassed_clean: bool,
+}
+
+/// Options controlling voiceprint-gated target speaker extraction.
+#[derive(Debug, Clone, Copy)]
+pub struct TseOptions {
+    /// Skip separation when raw clip cosine similarity to the target voiceprint
+    /// is at least this high (`None` disables the clean bypass).
+    pub clean_bypass_cosine: Option<f32>,
+    /// Minimum cosine similarity required on the winning separated track.
+    pub min_target_cosine: f32,
+    /// Minimum gap between `spk0` and `spk1` cosine similarities.
+    pub min_cosine_margin: f32,
+}
+
+impl Default for TseOptions {
+    fn default() -> Self {
+        Self {
+            clean_bypass_cosine: Some(DEFAULT_TSE_CLEAN_BYPASS_COSINE),
+            min_target_cosine: DEFAULT_TSE_MIN_TARGET_COSINE,
+            min_cosine_margin: DEFAULT_TSE_MIN_COSINE_MARGIN,
+        }
+    }
+}
+
+/// Enhance 48 kHz mono `f32` audio using DeepFilterNet3 ONNX.
+#[cfg(any(feature = "diarize", feature = "vad-ort"))]
+pub fn enhance_deepfilternet3_48k(
+    samples_48k: &[f32],
+    model_path: &Path,
+    aux_path: &Path,
+) -> Result<Vec<f32>, EnhanceError> {
+    use ndarray::Array4;
+    use ort::session::builder::GraphOptimizationLevel;
+    use ort::session::Session;
+
+    if samples_48k.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !model_path.is_file() {
+        return Err(EnhanceError::ModelMissing(model_path.to_path_buf()));
+    }
+    if !aux_path.is_file() {
+        return Err(EnhanceError::ModelMissing(aux_path.to_path_buf()));
+    }
+
+    let aux = DeepFilterAux::load(aux_path)?;
+    let n_orig = samples_48k.len();
+
+    // Pad 480-sample STFT alignment lead + 960-sample analysis tail.
+    let mut padded = Vec::with_capacity(DF_HOP_SIZE + n_orig + DF_FFT_SIZE);
+    padded.resize(DF_HOP_SIZE, 0.0f32);
+    padded.extend_from_slice(samples_48k);
+    padded.resize(DF_HOP_SIZE + n_orig + DF_FFT_SIZE, 0.0f32);
+
+    let n_frames = 1 + (padded.len() - DF_FFT_SIZE) / DF_HOP_SIZE;
+    let fft_plan = Fft960::new();
+
+    // Forward STFT (unnormalized / 960.0 to match DeepFilterNet3 norm contract).
+    let inv_nfft = 1.0f32 / DF_FFT_SIZE as f32;
+    let mut spec = vec![[Complex::ZERO; DF_FREQ_BINS]; n_frames];
+    let mut frame_buf = [0.0f32; DF_FFT_SIZE];
+    for (t, spec_frame) in spec.iter_mut().enumerate() {
+        let start = t * DF_HOP_SIZE;
+        for i in 0..DF_FFT_SIZE {
+            frame_buf[i] = padded[start + i] * aux.vorbis_window[i];
+        }
+        let mut bins = fft_plan.rfft(&frame_buf);
+        for b in &mut bins {
+            b.re *= inv_nfft;
+            b.im *= inv_nfft;
+        }
+        *spec_frame = bins;
+    }
+
+    // Extract normalized ERB features `[1, 1, T, 32]` and complex features `[1, 2, T, 96]`.
+    let mut feat_erb = Array4::<f32>::zeros((1, 1, n_frames, DF_ERB_BANDS));
+    let mut feat_spec = Array4::<f32>::zeros((1, 2, n_frames, DF_NB_DF));
+
+    let mut state_erb = [0.0f32; DF_ERB_BANDS];
+    for (i, s) in state_erb.iter_mut().enumerate() {
+        *s = -60.0 + (-30.0) * (i as f32 / (DF_ERB_BANDS - 1) as f32);
+    }
+    let mut state_unit = [0.0f32; DF_NB_DF];
+    for (i, s) in state_unit.iter_mut().enumerate() {
+        *s = 0.001 + (-0.0009) * (i as f32 / (DF_NB_DF - 1) as f32);
+    }
+
+    for (t, bins) in spec.iter().enumerate() {
+        for band in 0..DF_ERB_BANDS {
+            let mut energy = 0.0f32;
+            for (k, bin) in bins.iter().enumerate() {
+                let w = aux.erb_fb[k * DF_ERB_BANDS + band];
+                if w != 0.0 {
+                    energy += (bin.re * bin.re + bin.im * bin.im) * w;
+                }
+            }
+            let db = 10.0 * energy.max(1e-10).log10();
+            state_erb[band] = db * (1.0 - DF_NORM_ALPHA) + state_erb[band] * DF_NORM_ALPHA;
+            feat_erb[[0, 0, t, band]] = (db - state_erb[band]) / 40.0;
+        }
+        for (k, bin) in bins.iter().take(DF_NB_DF).enumerate() {
+            let mag = (bin.re * bin.re + bin.im * bin.im).sqrt();
+            state_unit[k] = mag * (1.0 - DF_NORM_ALPHA) + state_unit[k] * DF_NORM_ALPHA;
+            let denom = state_unit[k].max(1e-10).sqrt();
+            feat_spec[[0, 0, t, k]] = bin.re / denom;
+            feat_spec[[0, 1, t, k]] = bin.im / denom;
+        }
+    }
+
+    let mut session = Session::builder()
+        .map_err(|e| EnhanceError::Inference(format!("session builder: {e}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| EnhanceError::Inference(format!("opt level: {e}")))?
+        .commit_from_file(model_path)
+        .map_err(|e| EnhanceError::Inference(format!("load deepfilternet3: {e}")))?;
+
+    let outputs = {
+        let inputs = ort::inputs! {
+            "feat_erb" => ort::value::TensorRef::from_array_view(feat_erb.view().into_dyn())
+                .map_err(|e| EnhanceError::Inference(format!("feat_erb tensor: {e}")))?,
+            "feat_spec" => ort::value::TensorRef::from_array_view(feat_spec.view().into_dyn())
+                .map_err(|e| EnhanceError::Inference(format!("feat_spec tensor: {e}")))?,
+        };
+        session
+            .run(inputs)
+            .map_err(|e| EnhanceError::Inference(format!("deepfilternet3 run: {e}")))?
+    };
+
+    let (_, erb_mask_data) = outputs
+        .get("erb_mask")
+        .ok_or_else(|| EnhanceError::Inference("missing erb_mask output".into()))?
+        .try_extract_tensor::<f32>()
+        .map_err(|e| EnhanceError::Inference(format!("extract erb_mask: {e}")))?;
+    let (_, df_coefs_data) = outputs
+        .get("df_coefs")
+        .ok_or_else(|| EnhanceError::Inference("missing df_coefs output".into()))?
+        .try_extract_tensor::<f32>()
+        .map_err(|e| EnhanceError::Inference(format!("extract df_coefs: {e}")))?;
+
+    let expected_mask_len = n_frames * DF_ERB_BANDS;
+    let expected_df_len = DF_ORDER * n_frames * DF_NB_DF * 2;
+    if erb_mask_data.len() < expected_mask_len || df_coefs_data.len() < expected_df_len {
+        return Err(EnhanceError::Inference(format!(
+            "unexpected DeepFilterNet3 output sizes: erb_mask={}, df_coefs={}",
+            erb_mask_data.len(),
+            df_coefs_data.len()
+        )));
+    }
+
+    // Apply ERB gain mask across 481 bins + order-5 lookahead-2 complex deep
+    // filter on the first 96 bins (using immutable copy of noisy spectrum).
+    let mut out_buf = vec![0.0f32; padded.len()];
+    let mut enh_frame = [Complex::ZERO; DF_FREQ_BINS];
+    for t in 0..n_frames {
+        let mask_row = &erb_mask_data[t * DF_ERB_BANDS..(t + 1) * DF_ERB_BANDS];
+        for (k, enh_bin) in enh_frame.iter_mut().enumerate().skip(DF_NB_DF) {
+            let mut gain = 0.0f32;
+            for (band, &m) in mask_row.iter().enumerate() {
+                let w = aux.erb_inv[band * DF_FREQ_BINS + k];
+                if w != 0.0 {
+                    gain += m * w;
+                }
+            }
+            let noisy = spec[t][k];
+            *enh_bin = Complex::new(noisy.re * gain, noisy.im * gain);
+        }
+
+        for (k, enh_bin) in enh_frame.iter_mut().enumerate().take(DF_NB_DF) {
+            let mut acc = Complex::ZERO;
+            for tap in 0..DF_ORDER {
+                // tap 0..4 aligns with frame t - 2 + tap (lookahead = 2).
+                let src_t = (t as isize) - (DF_LOOKAHEAD as isize) + (tap as isize);
+                if src_t >= 0 && (src_t as usize) < n_frames {
+                    let noisy = spec[src_t as usize][k];
+                    // df_coefs layout: [1, 5, T, 96, 2]
+                    let base = ((tap * n_frames + t) * DF_NB_DF + k) * 2;
+                    let c = Complex::new(df_coefs_data[base], df_coefs_data[base + 1]);
+                    acc = acc + noisy * c;
+                }
+            }
+            *enh_bin = acc;
+        }
+
+        for b in &mut enh_frame {
+            b.re *= DF_FFT_SIZE as f32;
+            b.im *= DF_FFT_SIZE as f32;
+        }
+        let synth = fft_plan.irfft(&enh_frame);
+        let start = t * DF_HOP_SIZE;
+        for i in 0..DF_FFT_SIZE {
+            out_buf[start + i] += synth[i] * aux.vorbis_window[i];
+        }
+    }
+
+    // Remove the 480-sample STFT alignment delay.
+    Ok(out_buf[DF_HOP_SIZE..DF_HOP_SIZE + n_orig].to_vec())
+}
+
+#[cfg(not(any(feature = "diarize", feature = "vad-ort")))]
+pub fn enhance_deepfilternet3_48k(
+    _samples_48k: &[f32],
+    _model_path: &Path,
+    _aux_path: &Path,
+) -> Result<Vec<f32>, EnhanceError> {
+    Err(EnhanceError::RuntimeUnavailable(
+        "compile with `diarize` or `vad-ort` to enable ONNX DeepFilterNet3",
+    ))
+}
+
+/// Enhance 16 kHz mono audio using DeepFilterNet3 by cleanly resampling
+/// `16 kHz -> 48 kHz -> DeepFilterNet3 -> 16 kHz` with zero-phase
+/// Blackman-windowed sinc 3x polyphase filtering.
+pub fn enhance_deepfilternet3_16k(
+    samples_16k: &[f32],
+    model_path: &Path,
+    aux_path: &Path,
+) -> Result<Vec<f32>, EnhanceError> {
+    if samples_16k.is_empty() {
+        return Ok(Vec::new());
+    }
+    let up_48k = upsample_3x_sinc(samples_16k);
+    let enh_48k = enhance_deepfilternet3_48k(&up_48k, model_path, aux_path)?;
+    let mut down_16k = decimate_3x_sinc(&enh_48k);
+    down_16k.truncate(samples_16k.len());
+    while down_16k.len() < samples_16k.len() {
+        down_16k.push(0.0);
+    }
+    Ok(down_16k)
+}
+
+/// Blend `enhanced` with `raw` using DeepFilterNet3's canonical attenuation
+/// floor (`atten_lim_db`, e.g., `12.0` dB -> `lim ≈ 0.2512`) so low-SNR
+/// enhancement preserves speech cues for downstream VAD/ASR.
+pub fn apply_attenuation_limit(enhanced: &[f32], raw: &[f32], atten_lim_db: f32) -> Vec<f32> {
+    if !atten_lim_db.is_finite() || atten_lim_db <= 0.0 {
+        return raw.to_vec();
+    }
+    let lim = 10.0f32.powf(-atten_lim_db / 20.0).clamp(0.0, 1.0);
+    let wet = 1.0 - lim;
+    enhanced
+        .iter()
+        .zip(raw.iter())
+        .map(|(&e, &r)| (wet * e + lim * r).clamp(-1.0, 1.0))
+        .collect()
+}
+
+/// Best-effort DeepFilterNet3 enhancement of 16 kHz audio when configured and
+/// installed. Returns `None` when disabled, unavailable, or on failure so
+/// transcription falls back cleanly.
+pub fn try_enhance_for_transcription(samples_16k: &[f32], config: &Config) -> Option<Vec<f32>> {
+    if samples_16k.is_empty() || !config.transcription.noise_reduction {
+        return None;
+    }
+    let engine = config.transcription.denoise_engine.trim();
+    if engine.eq_ignore_ascii_case("off") || engine.eq_ignore_ascii_case("rnnoise") {
+        return None;
+    }
+    let Some((model_path, aux_path)) = resolve_deepfilternet3_paths(config) else {
+        if engine.eq_ignore_ascii_case("deepfilternet3") {
+            tracing::warn!(
+                dir = %enhance_models_dir(config).display(),
+                "transcription.denoise_engine = \"deepfilternet3\" requested, \
+                 but model files are not installed (run `minutes setup --enhance`); \
+                 continuing without DeepFilterNet3"
+            );
+        }
+        return None;
+    };
+    match enhance_deepfilternet3_16k(samples_16k, &model_path, &aux_path) {
+        Ok(enhanced) => {
+            let blended = apply_attenuation_limit(&enhanced, samples_16k, DEFAULT_ASR_ATTEN_LIM_DB);
+            tracing::info!(
+                samples = blended.len(),
+                atten_lim_db = DEFAULT_ASR_ATTEN_LIM_DB,
+                "applied DeepFilterNet3 neural noise reduction"
+            );
+            Some(blended)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "DeepFilterNet3 enhancement failed; falling back to raw audio");
+            None
+        }
+    }
+}
+
+/// Extract a target speaker from a 16 kHz mono recording using
+/// `MossFormer2-SS-16K` (INT8, Apache-2.0) + Minutes' `WeSpeaker CAM++`
+/// speaker embedding selector.
+#[cfg(feature = "diarize")]
+pub fn extract_target_speaker(
+    samples_16k: &[f32],
+    target_embedding: &[f32],
+    model_path: &Path,
+    config: &Config,
+    options: TseOptions,
+) -> Result<TseResult, EnhanceError> {
+    use ndarray::Array2;
+    use ort::session::builder::GraphOptimizationLevel;
+    use ort::session::Session;
+
+    if samples_16k.is_empty() {
+        return Ok(TseResult {
+            samples: Vec::new(),
+            chunks_processed: 0,
+            chunks_separated: 0,
+            mean_cosine_gap: 0.0,
+            bypassed_clean: true,
+        });
+    }
+    if target_embedding.is_empty() {
+        return Err(EnhanceError::Voiceprint("empty target voiceprint".into()));
+    }
+    if !model_path.is_file() {
+        return Err(EnhanceError::ModelMissing(model_path.to_path_buf()));
+    }
+
+    let mut emb_session = TseEmbeddingSession::load(config)?;
+
+    // Voiceprint pre-gate: skip expensive separation on clean solo speech that
+    // already strongly matches the enrolled user.
+    if let Some(bypass_thresh) = options.clean_bypass_cosine {
+        let probe_len = samples_16k.len().min(TSE_SAMPLE_RATE * 6);
+        let raw_i16 = f32_to_normalized_i16(&samples_16k[..probe_len]);
+        if let Ok(raw_emb) = emb_session.extract_window(&raw_i16) {
+            let raw_cos = crate::voice::cosine_similarity(&raw_emb, target_embedding);
+            if raw_cos >= bypass_thresh {
+                return Ok(TseResult {
+                    samples: samples_16k.to_vec(),
+                    chunks_processed: 0,
+                    chunks_separated: 0,
+                    mean_cosine_gap: 0.0,
+                    bypassed_clean: true,
+                });
+            }
+        }
+    }
+
+    let mut session = Session::builder()
+        .map_err(|e| EnhanceError::Inference(format!("session builder: {e}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| EnhanceError::Inference(format!("opt level: {e}")))?
+        .commit_from_file(model_path)
+        .map_err(|e| EnhanceError::Inference(format!("load mossformer2: {e}")))?;
+
+    let total = samples_16k.len();
+    let ovl = TSE_CHUNK_SAMPLES - TSE_HOP_SAMPLES;
+    let mut out = vec![0.0f32; total + TSE_CHUNK_SAMPLES];
+    let mut wsum = vec![0.0f32; total + TSE_CHUNK_SAMPLES];
+    let mut chunks_processed = 0usize;
+    let mut chunks_separated = 0usize;
+    let mut cos_gap_sum = 0.0f32;
+
+    let mut pos = 0usize;
+    while pos < total {
+        let end = (pos + TSE_CHUNK_SAMPLES).min(total);
+        let orig_len = end - pos;
+        let run_len = orig_len.max(TSE_MIN_CHUNK_SAMPLES);
+        let mut input = Array2::<f32>::zeros((1, run_len));
+        for i in 0..orig_len {
+            input[[0, i]] = samples_16k[pos + i];
+        }
+
+        let outputs = {
+            let inputs = ort::inputs! {
+                "inputs" => ort::value::TensorRef::from_array_view(input.view().into_dyn())
+                    .map_err(|e| EnhanceError::Inference(format!("mossformer2 input: {e}")))?,
+            };
+            session
+                .run(inputs)
+                .map_err(|e| EnhanceError::Inference(format!("mossformer2 run: {e}")))?
+        };
+
+        let (_, spk0_data) = outputs
+            .get("spk0")
+            .ok_or_else(|| EnhanceError::Inference("missing spk0 output".into()))?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| EnhanceError::Inference(format!("extract spk0: {e}")))?;
+        let (_, spk1_data) = outputs
+            .get("spk1")
+            .ok_or_else(|| EnhanceError::Inference("missing spk1 output".into()))?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| EnhanceError::Inference(format!("extract spk1: {e}")))?;
+        if spk0_data.len() < orig_len || spk1_data.len() < orig_len {
+            return Err(EnhanceError::Inference(
+                "mossformer2 output shorter than input window".into(),
+            ));
+        }
+
+        // MossFormer2-SS-16K outputs unnormalized waveforms (often peak 20..80)
+        // with consistent internal gain across chunks. Score speakers on
+        // RMS-normalized i16, then match separated track level cleanly for
+        // overlap-add synthesis.
+        let s0_raw = &spk0_data[..orig_len];
+        let s1_raw = &spk1_data[..orig_len];
+        let e0 = emb_session.extract_window(&f32_to_normalized_i16(s0_raw))?;
+        let e1 = emb_session.extract_window(&f32_to_normalized_i16(s1_raw))?;
+
+        let c0 = crate::voice::cosine_similarity(&e0, target_embedding);
+        let c1 = crate::voice::cosine_similarity(&e1, target_embedding);
+        let gap = (c0 - c1).abs();
+        cos_gap_sum += gap;
+        let (best_cos, winner_raw) = if c0 >= c1 { (c0, s0_raw) } else { (c1, s1_raw) };
+        let chunk_rms = rms_f32(&samples_16k[pos..end]);
+        let scaled_winner: Vec<f32>;
+        let chosen: &[f32] =
+            if best_cos >= options.min_target_cosine && gap >= options.min_cosine_margin {
+                chunks_separated += 1;
+                // Preserve MossFormer2's natural energy ratio between the two
+                // separated sources (`s0` + `s1` ≈ mixture), scaling by the
+                // mixture's combined RMS rather than forcing quiet tails up.
+                let combined_rms =
+                    ((rms_f32(s0_raw).powi(2) + rms_f32(s1_raw).powi(2)).sqrt()).max(1e-7);
+                let gain = (chunk_rms / combined_rms)
+                    .min(0.95 / winner_raw.iter().fold(1e-7f32, |m, &s| m.max(s.abs())));
+                scaled_winner = winner_raw
+                    .iter()
+                    .map(|&s| (s * gain).clamp(-1.0, 1.0))
+                    .collect();
+                &scaled_winner
+            } else {
+                &samples_16k[pos..end]
+            };
+
+        chunks_processed += 1;
+        let has_left = pos > 0 && orig_len >= ovl;
+        let has_right = pos + TSE_CHUNK_SAMPLES < total && orig_len >= ovl;
+        for i in 0..orig_len {
+            let mut w = 1.0f32;
+            if has_left && i < ovl {
+                w *= i as f32 / ovl as f32;
+            }
+            if has_right && i >= orig_len - ovl {
+                w *= (orig_len - 1 - i) as f32 / ovl as f32;
+            }
+            out[pos + i] += chosen[i] * w;
+            wsum[pos + i] += w;
+        }
+        pos += TSE_HOP_SAMPLES;
+    }
+
+    let mut extracted = Vec::with_capacity(total);
+    for i in 0..total {
+        let v = if wsum[i] > 1e-6 {
+            (out[i] / wsum[i]).clamp(-1.0, 1.0)
+        } else {
+            samples_16k[i]
+        };
+        extracted.push(v);
+    }
+
+    let mean_cosine_gap = if chunks_processed > 0 {
+        cos_gap_sum / chunks_processed as f32
+    } else {
+        0.0
+    };
+
+    Ok(TseResult {
+        samples: extracted,
+        chunks_processed,
+        chunks_separated,
+        mean_cosine_gap,
+        bypassed_clean: false,
+    })
+}
+
+#[cfg(not(feature = "diarize"))]
+pub fn extract_target_speaker(
+    _samples_16k: &[f32],
+    _target_embedding: &[f32],
+    _model_path: &Path,
+    _config: &Config,
+    _options: TseOptions,
+) -> Result<TseResult, EnhanceError> {
+    Err(EnhanceError::RuntimeUnavailable(
+        "compile with `diarize` to enable voiceprint-gated target speaker extraction",
+    ))
+}
+
+/// Resolve the local user's enrolled voiceprint embedding from `~/.minutes/voices.db`.
+///
+/// Follows "Every Name, Right": matches `config.identity.name` first; falls back
+/// to the sole enrolled profile only when exactly one profile exists; abstains
+/// (`Ok(None)`) when ambiguous.
+pub fn load_enrolled_self_embedding(config: &Config) -> Result<Option<Vec<f32>>, EnhanceError> {
+    let conn = crate::voice::open_db().map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
+    let model_id = crate::voice::model_version(config);
+    let profiles = crate::voice::list_active_profiles(&conn, model_id)
+        .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
+    if profiles.is_empty() {
+        return Ok(None);
+    }
+    if let Some(identity_name) = config.identity.name.as_deref() {
+        let needle = identity_name.trim();
+        if !needle.is_empty() {
+            if let Some(found) = profiles.iter().find(|p| {
+                p.name.eq_ignore_ascii_case(needle) || p.person_slug.eq_ignore_ascii_case(needle)
+            }) {
+                return Ok(Some(found.embedding.clone()));
+            }
+        }
+    }
+    if profiles.len() == 1 {
+        return Ok(Some(profiles[0].embedding.clone()));
+    }
+    Ok(None)
+}
+
+/// Best-effort voiceprint-gated TSE when `transcription.target_speaker_extraction`
+/// is enabled, the MossFormer2 model is installed, and an unambiguous enrolled
+/// voiceprint exists. Fails open to the original audio on any missing prerequisite.
+pub fn try_extract_enrolled_target(samples_16k: &[f32], config: &Config) -> Option<TseResult> {
+    if samples_16k.is_empty() || !config.transcription.target_speaker_extraction {
+        return None;
+    }
+    let Some(model_path) = resolve_mossformer2_path(config) else {
+        tracing::warn!(
+            dir = %enhance_models_dir(config).display(),
+            "transcription.target_speaker_extraction is enabled, but \
+             mossformer2-ss-16k-int8.onnx is not installed (run `minutes setup --enhance --model mossformer2-tse`); \
+             continuing with raw audio"
+        );
+        return None;
+    };
+    let target_emb = match load_enrolled_self_embedding(config) {
+        Ok(Some(emb)) => emb,
+        Ok(None) => {
+            tracing::warn!(
+                "transcription.target_speaker_extraction is enabled, but no unambiguous \
+                 enrolled voiceprint was found in voices.db; continuing with raw audio"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load enrolled voiceprint for TSE; continuing with raw audio");
+            return None;
+        }
+    };
+    match extract_target_speaker(
+        samples_16k,
+        &target_emb,
+        &model_path,
+        config,
+        TseOptions::default(),
+    ) {
+        Ok(res) => {
+            tracing::info!(
+                bypassed_clean = res.bypassed_clean,
+                chunks_separated = res.chunks_separated,
+                chunks_processed = res.chunks_processed,
+                mean_cosine_gap = format!("{:.3}", res.mean_cosine_gap),
+                "voiceprint-gated target speaker extraction completed"
+            );
+            Some(res)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "target speaker extraction failed; falling back to raw audio");
+            None
+        }
+    }
+}
+
+/// Speaker embedding session for TSE window scoring.
+///
+/// For Legacy WeSpeaker CAM++, builds the ONNX session with
+/// `GraphOptimizationLevel::Disable` to avoid an ONNX Runtime 1.22
+/// Level1/Level3 optimizer bug on CAM++ segment pooling that corrupts
+/// embeddings for variable-length chunks (e.g., 1.5 s, 3.0 s, 5.0 s;
+/// tracked in bead `minutes-04fi`). Community-1 ResNet34 delegates to
+/// `SpeakerEmbeddingSession`.
+#[cfg(feature = "diarize")]
+enum TseEmbeddingSession {
+    CamPlusPlusSafe { session: ort::session::Session },
+    Shared(crate::diarize::SpeakerEmbeddingSession),
+}
+
+#[cfg(feature = "diarize")]
+impl TseEmbeddingSession {
+    fn load(config: &Config) -> Result<Self, EnhanceError> {
+        let diar_model = crate::diarize::diarization_model_for_config(config);
+        if diar_model.name == crate::diarize::DIARIZATION_MODEL_COMMUNITY_1 {
+            let shared = crate::diarize::SpeakerEmbeddingSession::load(config)
+                .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
+            return Ok(Self::Shared(shared));
+        }
+        let emb_info = crate::diarize::embedding_model_for_config(config);
+        let model_path = config.diarization.model_path.join(emb_info.filename);
+        if !model_path.is_file() {
+            return Err(EnhanceError::ModelMissing(model_path));
+        }
+        let session = ort::session::Session::builder()
+            .map_err(|e| EnhanceError::Voiceprint(format!("embedding session builder: {e}")))?
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
+            .map_err(|e| EnhanceError::Voiceprint(format!("embedding opt level: {e}")))?
+            .with_intra_threads(1)
+            .map_err(|e| EnhanceError::Voiceprint(format!("embedding intra threads: {e}")))?
+            .with_inter_threads(1)
+            .map_err(|e| EnhanceError::Voiceprint(format!("embedding inter threads: {e}")))?
+            .commit_from_file(&model_path)
+            .map_err(|e| EnhanceError::Voiceprint(format!("load {}: {e}", model_path.display())))?;
+        Ok(Self::CamPlusPlusSafe { session })
+    }
+
+    fn extract_window(&mut self, window: &[i16]) -> Result<Vec<f32>, EnhanceError> {
+        match self {
+            Self::Shared(shared) => shared
+                .extract_window(window)
+                .map_err(|e| EnhanceError::Voiceprint(e.to_string())),
+            Self::CamPlusPlusSafe { session } => {
+                use ndarray::Axis;
+                use ort::value::Tensor;
+
+                let mut samples_f32 = vec![0.0f32; window.len()];
+                knf_rs::convert_integer_to_float_audio(window, &mut samples_f32);
+                let features = knf_rs::compute_fbank(&samples_f32)
+                    .map_err(|e| EnhanceError::Voiceprint(format!("fbank: {e}")))?
+                    .insert_axis(Axis(0));
+                let outputs = session
+                    .run(ort::inputs![
+                        "feats" => Tensor::from_array(features)
+                            .map_err(|e| EnhanceError::Voiceprint(format!("feats tensor: {e}")))?
+                    ])
+                    .map_err(|e| EnhanceError::Voiceprint(format!("cam++ run: {e}")))?;
+                let (_, emb) = outputs
+                    .get("embs")
+                    .ok_or_else(|| EnhanceError::Voiceprint("missing embs output".into()))?
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| EnhanceError::Voiceprint(format!("extract embs: {e}")))?;
+                Ok(emb.to_vec())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "diarize")]
+fn rms_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let energy: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (energy / samples.len() as f64).sqrt() as f32
+}
+
+/// Convert `f32` audio to RMS-normalized `i16` (`target RMS = 0.1`, matching
+/// `voice::solo_embedding_windows`) for `pyannote-rs` / `WeSpeaker CAM++`.
+#[cfg(feature = "diarize")]
+fn f32_to_normalized_i16(samples: &[f32]) -> Vec<i16> {
+    let rms = rms_f32(samples);
+    let gain = if rms > 1e-6 {
+        (0.1 / rms).min(20.0)
+    } else {
+        1.0
+    };
+    samples
+        .iter()
+        .map(|&s| ((s * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect()
+}
+
+/// Zero-phase Blackman-windowed sinc FIR kernel for exact 3x resampling
+/// (`16 kHz <-> 48 kHz`, cutoff ~7.2 kHz, ~58 dB stopband rejection).
+const RESAMPLE_3X_HALF_TAPS: usize = 24;
+const RESAMPLE_3X_TAPS: usize = RESAMPLE_3X_HALF_TAPS * 2 + 1;
+
+fn sinc_3x_kernel() -> [f32; RESAMPLE_3X_TAPS] {
+    use std::f64::consts::PI;
+
+    // Normalized cutoff in cycles/sample at 48 kHz: 0.45 / 3.0 = 0.15 (7.2 kHz).
+    let fc = 0.45 / 3.0;
+    let half = RESAMPLE_3X_HALF_TAPS as f64;
+    let span = (RESAMPLE_3X_TAPS - 1) as f64;
+    let mut k = [0.0f32; RESAMPLE_3X_TAPS];
+    for (idx, slot) in k.iter_mut().enumerate() {
+        let t = idx as f64 - half;
+        let sinc = if t == 0.0 {
+            2.0 * fc
+        } else {
+            (2.0 * PI * fc * t).sin() / (PI * t)
+        };
+        let n = idx as f64 / span;
+        let win = 0.42 - 0.5 * (2.0 * PI * n).cos() + 0.08 * (4.0 * PI * n).cos();
+        *slot = (sinc * win) as f32;
+    }
+    k
+}
+
+/// Zero-phase 3x polyphase upsampler (`16 kHz -> 48 kHz`) with unity DC gain
+/// on each polyphase branch.
+fn upsample_3x_sinc(samples_16k: &[f32]) -> Vec<f32> {
+    if samples_16k.is_empty() {
+        return Vec::new();
+    }
+    let kernel = sinc_3x_kernel();
+    let mut phase_sums = [0.0f32; 3];
+    for (phase, phase_sum) in phase_sums.iter_mut().enumerate() {
+        let mut s = 0.0f32;
+        for (idx, &w) in kernel.iter().enumerate() {
+            let offset = idx as isize - RESAMPLE_3X_HALF_TAPS as isize;
+            if (phase as isize - offset).rem_euclid(3) == 0 {
+                s += w;
+            }
+        }
+        *phase_sum = if s.abs() > 1e-6 { s } else { 1.0 };
+    }
+
+    let n = samples_16k.len();
+    let max_idx = (n - 1) as isize;
+    let mut out = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        for (phase, &phase_sum) in phase_sums.iter().enumerate() {
+            let out_pos = (i * 3 + phase) as isize;
+            let mut acc = 0.0f32;
+            for (k_idx, &w) in kernel.iter().enumerate() {
+                let tap_pos = out_pos - (k_idx as isize - RESAMPLE_3X_HALF_TAPS as isize);
+                if tap_pos.rem_euclid(3) == 0 {
+                    let src_i = (tap_pos / 3).clamp(0, max_idx) as usize;
+                    acc += samples_16k[src_i] * w;
+                }
+            }
+            out.push(acc / phase_sum);
+        }
+    }
+    out
+}
+
+/// Zero-phase 3x anti-aliased decimator (`48 kHz -> 16 kHz`).
+fn decimate_3x_sinc(samples_48k: &[f32]) -> Vec<f32> {
+    if samples_48k.is_empty() {
+        return Vec::new();
+    }
+    let kernel = sinc_3x_kernel();
+    let sum: f32 = kernel.iter().sum();
+    let inv_sum = if sum.abs() > 1e-6 { 1.0 / sum } else { 1.0 };
+
+    let n48 = samples_48k.len();
+    let n16 = n48 / 3;
+    let max_idx = (n48 - 1) as isize;
+    let mut out = Vec::with_capacity(n16);
+    for i in 0..n16 {
+        let center = (i * 3) as isize;
+        let mut acc = 0.0f32;
+        for (k_idx, &w) in kernel.iter().enumerate() {
+            let src_i = (center + k_idx as isize - RESAMPLE_3X_HALF_TAPS as isize).clamp(0, max_idx)
+                as usize;
+            acc += samples_48k[src_i] * w;
+        }
+        out.push(acc * inv_sum);
+    }
+    out
+}
+
+// ── Zero-dependency mixed-radix 960-point FFT (`960 = 15 * 64`) ──────────
+
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+#[derive(Debug, Clone, Copy, Default)]
+struct Complex {
+    re: f32,
+    im: f32,
+}
+
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+impl Complex {
+    const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    #[inline]
+    fn new(re: f32, im: f32) -> Self {
+        Self { re, im }
+    }
+    #[inline]
+    fn conj(self) -> Self {
+        Self {
+            re: self.re,
+            im: -self.im,
+        }
+    }
+}
+
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+impl std::ops::Add for Complex {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            re: self.re + rhs.re,
+            im: self.im + rhs.im,
+        }
+    }
+}
+
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+impl std::ops::Sub for Complex {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            re: self.re - rhs.re,
+            im: self.im - rhs.im,
+        }
+    }
+}
+
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+impl std::ops::Mul for Complex {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            re: self.re * rhs.re - self.im * rhs.im,
+            im: self.re * rhs.im + self.im * rhs.re,
+        }
+    }
+}
+
+/// Precomputed mixed-radix (`15 × 64`) 960-point real FFT/IFFT matching
+/// `numpy.fft.rfft` / `numpy.fft.irfft` conventions with zero external crates.
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+struct Fft960 {
+    twiddle_64: [Complex; 32],
+    twiddle_15: [[Complex; 15]; 15],
+    twiddle_960: [[Complex; 64]; 15],
+}
+
+#[cfg(any(feature = "diarize", feature = "vad-ort", test))]
+impl Fft960 {
+    fn new() -> Self {
+        use std::f64::consts::PI;
+
+        let mut twiddle_64 = [Complex::ZERO; 32];
+        for (k, slot) in twiddle_64.iter_mut().enumerate() {
+            let ang = -2.0 * PI * (k as f64) / 64.0;
+            *slot = Complex::new(ang.cos() as f32, ang.sin() as f32);
+        }
+
+        let mut twiddle_15 = [[Complex::ZERO; 15]; 15];
+        for (p, row) in twiddle_15.iter_mut().enumerate() {
+            for (m, slot) in row.iter_mut().enumerate() {
+                let ang = -2.0 * PI * ((p * m) as f64) / 15.0;
+                *slot = Complex::new(ang.cos() as f32, ang.sin() as f32);
+            }
+        }
+
+        let mut twiddle_960 = [[Complex::ZERO; 64]; 15];
+        for (m, row) in twiddle_960.iter_mut().enumerate() {
+            for (r, slot) in row.iter_mut().enumerate() {
+                let ang = -2.0 * PI * ((m * r) as f64) / 960.0;
+                *slot = Complex::new(ang.cos() as f32, ang.sin() as f32);
+            }
+        }
+
+        Self {
+            twiddle_64,
+            twiddle_15,
+            twiddle_960,
+        }
+    }
+
+    fn fft64_inplace(&self, buf: &mut [Complex; 64]) {
+        // Bit-reversal permutation for N = 64 (6 bits).
+        for i in 0..64usize {
+            let j = i.reverse_bits() >> (usize::BITS - 6);
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+        let mut size = 2usize;
+        while size <= 64 {
+            let half = size / 2;
+            let step = 64 / size;
+            for start in (0..64).step_by(size) {
+                for k in 0..half {
+                    let w = self.twiddle_64[k * step];
+                    let u = buf[start + k];
+                    let v = buf[start + k + half] * w;
+                    buf[start + k] = u + v;
+                    buf[start + k + half] = u - v;
+                }
+            }
+            size *= 2;
+        }
+    }
+
+    fn fft_complex(&self, input: &[Complex; DF_FFT_SIZE]) -> [Complex; DF_FFT_SIZE] {
+        // Factor N = 15 * 64: input[15*k + m] -> 15 FFTs of length 64.
+        let mut sub = [[Complex::ZERO; 64]; 15];
+        for m in 0..15 {
+            let mut row = [Complex::ZERO; 64];
+            for k in 0..64 {
+                row[k] = input[15 * k + m];
+            }
+            self.fft64_inplace(&mut row);
+            for r in 0..64 {
+                sub[m][r] = row[r] * self.twiddle_960[m][r];
+            }
+        }
+
+        // Combine along m = 0..15 for each r = 0..64 -> output[r + 64*p].
+        let mut out = [Complex::ZERO; DF_FFT_SIZE];
+        for r in 0..64 {
+            for p in 0..15 {
+                let mut acc = Complex::ZERO;
+                let tw = &self.twiddle_15[p];
+                for m in 0..15 {
+                    acc = acc + sub[m][r] * tw[m];
+                }
+                out[r + 64 * p] = acc;
+            }
+        }
+        out
+    }
+
+    fn rfft(&self, input: &[f32; DF_FFT_SIZE]) -> [Complex; DF_FREQ_BINS] {
+        let mut c_in = [Complex::ZERO; DF_FFT_SIZE];
+        for i in 0..DF_FFT_SIZE {
+            c_in[i] = Complex::new(input[i], 0.0);
+        }
+        let full = self.fft_complex(&c_in);
+        let mut out = [Complex::ZERO; DF_FREQ_BINS];
+        out.copy_from_slice(&full[..DF_FREQ_BINS]);
+        out
+    }
+
+    fn irfft(&self, spec: &[Complex; DF_FREQ_BINS]) -> [f32; DF_FFT_SIZE] {
+        // Inverse via conjugate trick: IFFT(X) = conj(FFT(conj(X))) / N.
+        let mut c_in = [Complex::ZERO; DF_FFT_SIZE];
+        c_in[0] = spec[0].conj();
+        c_in[DF_FFT_SIZE / 2] = spec[DF_FFT_SIZE / 2].conj();
+        for k in 1..(DF_FFT_SIZE / 2) {
+            c_in[k] = spec[k].conj();
+            c_in[DF_FFT_SIZE - k] = spec[k];
+        }
+        let full = self.fft_complex(&c_in);
+        let inv_n = 1.0f32 / DF_FFT_SIZE as f32;
+        let mut out = [0.0f32; DF_FFT_SIZE];
+        for i in 0..DF_FFT_SIZE {
+            out[i] = full[i].re * inv_n;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn fft960_matches_direct_dft_and_round_trips_accurately() {
+        let plan = Fft960::new();
+        let mut x = [0.0f32; DF_FFT_SIZE];
+        for (i, slot) in x.iter_mut().enumerate() {
+            let t = i as f64 / DF_SAMPLE_RATE as f64;
+            *slot =
+                (0.6 * (2.0 * PI * 440.0 * t).sin() + 0.3 * (2.0 * PI * 1750.0 * t).cos()) as f32;
+        }
+        let spec = plan.rfft(&x);
+
+        // Spot-check selected frequency bins against naive O(N) DFT formula.
+        for &bin in &[0usize, 1, 7, 35, 95, 240, 480] {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (n, &sample) in x.iter().enumerate() {
+                let ang = -2.0 * PI * (bin * n) as f64 / DF_FFT_SIZE as f64;
+                re += f64::from(sample) * ang.cos();
+                im += f64::from(sample) * ang.sin();
+            }
+            assert!(
+                (spec[bin].re as f64 - re).abs() < 1e-3,
+                "bin {bin} re mismatch: {} vs {re}",
+                spec[bin].re
+            );
+            assert!(
+                (spec[bin].im as f64 - im).abs() < 1e-3,
+                "bin {bin} im mismatch: {} vs {im}",
+                spec[bin].im
+            );
+        }
+
+        // Inverse round-trip must reconstruct the signal to < 1e-5.
+        let recon = plan.irfft(&spec);
+        let max_err = x
+            .iter()
+            .zip(recon.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "irfft(rfft(x)) max_err too large: {max_err}"
+        );
+    }
+
+    #[test]
+    fn aux_loader_rejects_wrong_size_and_parses_valid_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.bin");
+        std::fs::write(&bad, [0u8; 16]).unwrap();
+        assert!(matches!(
+            DeepFilterAux::load(&bad),
+            Err(EnhanceError::InvalidAux { .. })
+        ));
+
+        let good = dir.path().join("good.bin");
+        let bytes = vec![0u8; DF_AUX_BYTES];
+        std::fs::write(&good, &bytes).unwrap();
+        let aux = DeepFilterAux::load(&good).unwrap();
+        assert_eq!(aux.erb_fb.len(), DF_FREQ_BINS * DF_ERB_BANDS);
+        assert_eq!(aux.erb_inv.len(), DF_FREQ_BINS * DF_ERB_BANDS);
+        assert_eq!(aux.vorbis_window.len(), DF_FFT_SIZE);
+    }
+
+    #[test]
+    fn resample_16k_to_48k_and_back_preserves_length_and_dc() {
+        let input = vec![0.42f32; 1600];
+        let up = upsample_3x_sinc(&input);
+        assert_eq!(up.len(), 4800);
+        let down = decimate_3x_sinc(&up);
+        assert_eq!(down.len(), 1600);
+        assert!((down[500] - 0.42).abs() < 1e-5);
+    }
+
+    #[test]
+    fn try_enhance_fails_open_when_models_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.transcription.model_path = dir.path().to_path_buf();
+        config.transcription.noise_reduction = true;
+        config.transcription.denoise_engine = "deepfilternet3".into();
+        assert!(try_enhance_for_transcription(&[0.1f32; 1600], &config).is_none());
+
+        // preprocess_samples_for_transcription must pass through untouched when
+        // engine is explicit "deepfilternet3" with missing models or when "off".
+        let raw = vec![0.125f32; 160];
+        let out = crate::transcribe::preprocess_samples_for_transcription(&raw, &config);
+        assert_eq!(out, raw);
+
+        config.transcription.denoise_engine = "off".into();
+        let out_off = crate::transcribe::preprocess_samples_for_transcription(&raw, &config);
+        assert_eq!(out_off, raw);
+
+        config.transcription.target_speaker_extraction = true;
+        assert!(try_extract_enrolled_target(&raw, &config).is_none());
+    }
+
+    #[test]
+    fn verify_sha256_matches_known_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"minutes-enhance").unwrap();
+        // sha256("minutes-enhance")
+        let mut hasher = Sha256::new();
+        hasher.update(b"minutes-enhance");
+        let expected = format!("{:x}", hasher.finalize());
+        assert!(verify_sha256(&path, &expected).unwrap());
+        assert!(!verify_sha256(&path, "0000000000000000").unwrap());
+    }
+
+    #[test]
+    fn attenuation_limit_blends_with_expected_gain() {
+        let enh = vec![0.0f32; 4];
+        let raw = vec![1.0f32; 4];
+        let out = apply_attenuation_limit(&enh, &raw, 12.0);
+        // 10^(-12/20) = 0.25118864
+        assert!((out[0] - 0.25118864).abs() < 1e-4);
+        let passthrough = apply_attenuation_limit(&enh, &raw, 0.0);
+        assert_eq!(passthrough, raw);
+    }
+
+    #[cfg(feature = "diarize")]
+    #[test]
+    #[ignore = "requires local ONNX models and real-speech fixtures via MINUTES_ENHANCE_DOGFOOD_DIR"]
+    fn dogfood_real_audio_deepfilternet3_and_tse() {
+        let root = std::path::PathBuf::from(
+            std::env::var("MINUTES_ENHANCE_DOGFOOD_DIR")
+                .expect("set MINUTES_ENHANCE_DOGFOOD_DIR to rd-spike directory"),
+        );
+        let models_dir = root.join("models");
+        let audio_dir = root.join("results/spike2_audio");
+        let out_dir = root.join("results/rust_dogfood");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let read_wav = |path: &Path| -> (u32, Vec<f32>) {
+            let mut reader = hound::WavReader::open(path).unwrap();
+            let spec = reader.spec();
+            let samples: Vec<f32> = match spec.sample_format {
+                hound::SampleFormat::Int => reader
+                    .samples::<i16>()
+                    .map(|s| s.unwrap() as f32 / 32768.0)
+                    .collect(),
+                hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap()).collect(),
+            };
+            (spec.sample_rate, samples)
+        };
+        let write_wav = |path: &Path, sr: u32, samples: &[f32]| {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: sr,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(path, spec).unwrap();
+            for &s in samples {
+                writer
+                    .write_sample((s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+        };
+        let si_sdr = |est: &[f32], ref_sig: &[f32]| -> f64 {
+            let n = est.len().min(ref_sig.len());
+            let est_mean: f64 = est[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
+            let ref_mean: f64 = ref_sig[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
+            let mut dot = 0.0f64;
+            let mut ref_e = 0.0f64;
+            for i in 0..n {
+                let e = f64::from(est[i]) - est_mean;
+                let r = f64::from(ref_sig[i]) - ref_mean;
+                dot += e * r;
+                ref_e += r * r;
+            }
+            let alpha = dot / (ref_e + 1e-12);
+            let mut sig_e = 0.0f64;
+            let mut noise_e = 0.0f64;
+            for i in 0..n {
+                let e = f64::from(est[i]) - est_mean;
+                let r = f64::from(ref_sig[i]) - ref_mean;
+                let t = alpha * r;
+                let err = e - t;
+                sig_e += t * t;
+                noise_e += err * err;
+            }
+            10.0 * ((sig_e + 1e-12) / (noise_e + 1e-12)).log10()
+        };
+
+        let df_model = models_dir.join("deepfilternet3.onnx");
+        let df_aux = models_dir.join("deepfilter-auxiliary.bin");
+        assert!(verify_sha256(&df_model, DEEPFILTERNET3_MODEL_SHA256).unwrap());
+        assert!(verify_sha256(&df_aux, DEEPFILTERNET3_AUX_SHA256).unwrap());
+
+        // 1. DeepFilterNet3 on -3 dB noisy speech (16 kHz -> 48 kHz -> 16 kHz)
+        let (sr_clean, clean_16k) = read_wav(&audio_dir.join("target_clean_16k.wav"));
+        assert_eq!(sr_clean, 16_000);
+        let (sr_noisy, noisy_16k) = read_wav(&audio_dir.join("df_noisy_m3_in.wav"));
+        assert_eq!(sr_noisy, 16_000);
+
+        let t0 = std::time::Instant::now();
+        let enh_16k = enhance_deepfilternet3_16k(&noisy_16k, &df_model, &df_aux).unwrap();
+        let df_elapsed = t0.elapsed().as_secs_f64();
+        let dur_s = noisy_16k.len() as f64 / 16_000.0;
+        let sdr_in = si_sdr(&noisy_16k, &clean_16k);
+        let sdr_out = si_sdr(&enh_16k, &clean_16k);
+        println!(
+            "RUST DeepFilterNet3 (-3 dB 16k): in={:.2} dB -> out={:.2} dB (delta={:+.2} dB), elapsed={:.3}s, RTF={:.4}",
+            sdr_in,
+            sdr_out,
+            sdr_out - sdr_in,
+            df_elapsed,
+            df_elapsed / dur_s
+        );
+        write_wav(&out_dir.join("rust_df_noisy_m3_out.wav"), 16_000, &enh_16k);
+        let asr_16k = apply_attenuation_limit(&enh_16k, &noisy_16k, DEFAULT_ASR_ATTEN_LIM_DB);
+        write_wav(
+            &out_dir.join("rust_df_noisy_m3_asr_12db.wav"),
+            16_000,
+            &asr_16k,
+        );
+        assert!(
+            sdr_out - sdr_in > 4.0,
+            "expected > +4 dB SI-SDR gain from Rust DeepFilterNet3, got {:+.2} dB",
+            sdr_out - sdr_in
+        );
+
+        // 2. DeepFilterNet3 native 48 kHz parity test on real human speech
+        let (sr48, clean_48k) = read_wav(&root.join("fixtures/human_stems/spk_6930_1_48k.wav"));
+        assert_eq!(sr48, 48_000);
+        // Deterministic white-ish noise at ~0 dB SNR for 48 kHz parity check.
+        let rms_clean = (clean_48k
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / clean_48k.len() as f64)
+            .sqrt() as f32;
+        let mut lcg: u64 = 0x1234_5678_9abc_def0;
+        let noisy_48k: Vec<f32> = clean_48k
+            .iter()
+            .map(|&s| {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((lcg >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+                (s + u * rms_clean * 1.732).clamp(-0.99, 0.99)
+            })
+            .collect();
+        write_wav(&out_dir.join("rust_48k_noisy_in.wav"), 48_000, &noisy_48k);
+        let t1 = std::time::Instant::now();
+        let rust_48k = enhance_deepfilternet3_48k(&noisy_48k, &df_model, &df_aux).unwrap();
+        let df48_elapsed = t1.elapsed().as_secs_f64();
+        write_wav(&out_dir.join("rust_48k_noisy_out.wav"), 48_000, &rust_48k);
+        let sdr_48_in = si_sdr(&noisy_48k, &clean_48k);
+        let sdr_48_rust = si_sdr(&rust_48k, &clean_48k);
+        println!(
+            "RUST DeepFilterNet3 (0 dB native 48k): in={:.2} dB -> rust={:.2} dB (delta={:+.2} dB), elapsed={:.3}s, RTF={:.4}",
+            sdr_48_in,
+            sdr_48_rust,
+            sdr_48_rust - sdr_48_in,
+            df48_elapsed,
+            df48_elapsed / (noisy_48k.len() as f64 / 48_000.0)
+        );
+        assert!(
+            sdr_48_rust - sdr_48_in > 8.0,
+            "expected > +8 dB SI-SDR gain on native 48 kHz white noise, got {:+.2} dB",
+            sdr_48_rust - sdr_48_in
+        );
+
+        // 3. MossFormer2-SS-16K + WeSpeaker CAM++ TSE
+        let mf_model = models_dir.join("mossformer2-ss-16k-int8.onnx");
+        assert!(verify_sha256(&mf_model, MOSSFORMER2_SS_SHA256).unwrap());
+        let config = Config::default();
+
+        // Enroll target speaker from full held-out clean enrollment stem (spk_6930_0_16k.wav).
+        let enroll_path = root.join("fixtures/human_stems/spk_6930_0_16k.wav");
+        assert!(enroll_path.is_file(), "missing held-out enrollment stem");
+        let (_, enroll_samples) = read_wav(&enroll_path);
+        let mut probe_sess = TseEmbeddingSession::load(&config).unwrap();
+        let target_emb = probe_sess
+            .extract_window(&f32_to_normalized_i16(&enroll_samples))
+            .unwrap();
+
+        for (label, wav_path) in [
+            ("clean_solo", audio_dir.join("target_clean_16k.wav")),
+            ("noisy_-3db", audio_dir.join("df_noisy_m3_in.wav")),
+            ("mix_6db_pairA", audio_dir.join("mix_6db_pairA_raw.wav")),
+            ("mix_0db_pairA", audio_dir.join("mix_0db_pairA_raw.wav")),
+            ("mix_0db_pairB", audio_dir.join("mix_0db_pairB_raw.wav")),
+        ] {
+            let (_, s) = read_wav(&wav_path);
+            let probe = &s[..s.len().min(16_000 * 6)];
+            let e = probe_sess
+                .extract_window(&f32_to_normalized_i16(probe))
+                .unwrap();
+            let c = crate::voice::cosine_similarity(&e, &target_emb);
+            println!("RUST CAM++ cos vs enroll [{label}]: {c:.4}");
+        }
+
+        // 3a. Clean solo speech must trigger clean bypass!
+        let clean_res = extract_target_speaker(
+            &clean_16k,
+            &target_emb,
+            &mf_model,
+            &config,
+            TseOptions::default(),
+        )
+        .unwrap();
+        println!(
+            "RUST TSE clean solo: bypassed_clean={}, chunks_processed={}",
+            clean_res.bypassed_clean, clean_res.chunks_processed
+        );
+        assert!(
+            clean_res.bypassed_clean,
+            "clean solo speech of enrolled speaker should bypass heavy MossFormer2 separation"
+        );
+
+        // 3b. 0 dB 2-speaker crosstalk mixture must separate target cleanly!
+        let (_, mix_16k) = read_wav(&audio_dir.join("mix_0db_pairA_raw.wav"));
+        let t2 = std::time::Instant::now();
+        let mix_res = extract_target_speaker(
+            &mix_16k,
+            &target_emb,
+            &mf_model,
+            &config,
+            TseOptions::default(),
+        )
+        .unwrap();
+        let tse_elapsed = t2.elapsed().as_secs_f64();
+        let mix_sdr_in = si_sdr(&mix_16k, &clean_16k);
+        let mix_sdr_out = si_sdr(&mix_res.samples, &clean_16k);
+        println!(
+            "RUST TSE (0 dB 2-spk): bypassed={}, separated={}/{}, mean_cos_gap={:.3}, in={:.2} dB -> out={:.2} dB (delta={:+.2} dB), RTF={:.3}",
+            mix_res.bypassed_clean,
+            mix_res.chunks_separated,
+            mix_res.chunks_processed,
+            mix_res.mean_cosine_gap,
+            mix_sdr_in,
+            mix_sdr_out,
+            mix_sdr_out - mix_sdr_in,
+            tse_elapsed / (mix_16k.len() as f64 / 16_000.0)
+        );
+        write_wav(
+            &out_dir.join("rust_tse_mix_0db_pairA_out.wav"),
+            16_000,
+            &mix_res.samples,
+        );
+        assert!(!mix_res.bypassed_clean);
+        assert!(mix_res.chunks_separated > 0);
+        assert!(
+            mix_sdr_out - mix_sdr_in > 10.0,
+            "expected > +10 dB SI-SDR gain from Rust TSE, got {:+.2} dB",
+            mix_sdr_out - mix_sdr_in
+        );
+    }
+}

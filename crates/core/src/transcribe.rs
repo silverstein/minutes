@@ -1920,6 +1920,7 @@ impl BatchTranscriptionSession<'_> {
             if samples.is_empty() {
                 return Err(TranscribeError::EmptyAudio);
             }
+            let samples = preprocess_samples_for_transcription(&samples, config);
             let audio_duration_secs = samples.len() as f64 / 16_000.0;
 
             // Windowed segments carry a start time, so we emit `[m:ss] text` lines
@@ -2497,6 +2498,52 @@ fn load_whisper_context(config: &Config) -> Result<whisper_rs::WhisperContext, T
     Ok(ctx)
 }
 
+/// Run optional neural front-end stages on 16 kHz mono audio before ASR:
+/// 1. Voiceprint-gated Target Speaker Extraction (`MossFormer2-SS-16K`) when
+///    `transcription.target_speaker_extraction` is enabled (bypasses clean solo
+///    speech and fails open if model or voiceprint is unavailable).
+/// 2. Noise reduction when `transcription.noise_reduction` is enabled:
+///    - `"deepfilternet3"` or `"auto"` prefers DeepFilterNet3 (48 kHz ONNX)
+///      when installed.
+///    - `"rnnoise"` or `"auto"` fallback uses `nnnoiseless` when compiled with
+///      the `denoise` feature.
+///    - `"off"` leaves samples untouched.
+#[cfg_attr(
+    not(any(feature = "whisper", feature = "engine-sherpa")),
+    allow(dead_code)
+)]
+pub(crate) fn preprocess_samples_for_transcription(samples: &[f32], config: &Config) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+
+    let working = match crate::audio_enhance::try_extract_enrolled_target(samples, config) {
+        Some(res) => res.samples,
+        None => samples.to_vec(),
+    };
+
+    if !config.transcription.noise_reduction {
+        return working;
+    }
+
+    let engine = config.transcription.denoise_engine.trim();
+    if engine.eq_ignore_ascii_case("off") {
+        return working;
+    }
+
+    if let Some(enhanced) = crate::audio_enhance::try_enhance_for_transcription(&working, config) {
+        return enhanced;
+    }
+
+    // Legacy nnnoiseless fallback for `"auto"` or explicit `"rnnoise"`.
+    #[cfg(feature = "denoise")]
+    if !engine.eq_ignore_ascii_case("deepfilternet3") {
+        return denoise_audio(&working, 16000);
+    }
+
+    working
+}
+
 #[cfg(feature = "whisper")]
 fn transcribe_whisper_samples(
     ctx: &whisper_rs::WhisperContext,
@@ -2536,15 +2583,7 @@ fn transcribe_whisper_samples_on_clock(
         return Err(TranscribeError::EmptyAudio);
     }
 
-    // Noise reduction (requires denoise feature + config enabled).
-    #[cfg(feature = "denoise")]
-    let samples = if config.transcription.noise_reduction {
-        denoise_audio(samples, 16000)
-    } else {
-        samples.to_vec()
-    };
-    #[cfg(not(feature = "denoise"))]
-    let samples = samples.to_vec();
+    let samples = preprocess_samples_for_transcription(samples, config);
 
     // With a Silero model, a whole-file call is gated to speech by Minutes
     // (`silero_speech_gate`, #1417); a decode group is already speech the

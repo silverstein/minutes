@@ -526,6 +526,80 @@ struct LiveTranscriptWriter {
     /// here needs no signature churn in the capture code.
     #[cfg(target_os = "macos")]
     shadow: Option<LiveShadow>,
+    /// Opt-in live streaming speaker diarizer (`minutes-diarize-sidecar`,
+    /// NVIDIA Sortformer v2.1-LL). Failure-isolated per RFC 0004: feeds over a
+    /// bounded non-blocking channel and fails open if binary/model is absent.
+    #[cfg(feature = "streaming-diarize")]
+    streaming_diarizer: Option<LiveStreamingDiarizer>,
+}
+
+#[cfg(feature = "streaming-diarize")]
+struct LiveStreamingDiarizer {
+    sidecar: crate::streaming_diarize::StreamingDiarizeSidecar,
+    tracker: crate::streaming_diarize::LiveSpeakerTracker,
+    samples_fed: u64,
+}
+
+#[cfg(feature = "streaming-diarize")]
+impl LiveStreamingDiarizer {
+    fn maybe_start(config: &Config) -> Option<Self> {
+        if !config.live_transcript.streaming_diarize {
+            return None;
+        }
+        let bin = crate::streaming_diarize::resolve_sidecar_binary(
+            config.live_transcript.streaming_diarize_bin.as_deref(),
+        );
+        let Some(bin) = bin else {
+            tracing::warn!(
+                "live_transcript.streaming_diarize is enabled, but `minutes-diarize-sidecar` \
+                 was not found; continuing without live speaker diarization"
+            );
+            return None;
+        };
+        let model = crate::streaming_diarize::resolve_sortformer_model(
+            config.live_transcript.streaming_diarize_model.as_deref(),
+            &config.diarization.model_path,
+        );
+        let Some(model) = model else {
+            tracing::warn!(
+                model_dir = %config.diarization.model_path.display(),
+                "live_transcript.streaming_diarize is enabled, but no Sortformer ONNX model \
+                 was found (run `minutes setup --diarization --model sortformer-ll`); \
+                 continuing without live speaker diarization"
+            );
+            return None;
+        };
+        match crate::streaming_diarize::StreamingDiarizeSidecar::spawn_with_preset(
+            &bin,
+            &model,
+            &config.live_transcript.streaming_diarize_config,
+        ) {
+            Ok(sidecar) => {
+                tracing::info!(
+                    bin = %bin.display(),
+                    model = %model.display(),
+                    preset = crate::streaming_diarize::normalize_preset(
+                        &config.live_transcript.streaming_diarize_config
+                    ),
+                    "live streaming diarizer started"
+                );
+                Some(Self {
+                    sidecar,
+                    tracker: crate::streaming_diarize::LiveSpeakerTracker::new(),
+                    samples_fed: 0,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    bin = %bin.display(),
+                    model = %model.display(),
+                    "failed to spawn live streaming diarizer; continuing without live speaker labels"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// Per-session Apple Speech shadow state for a live transcript.
@@ -687,9 +761,33 @@ impl LiveTranscriptWriter {
                 .unwrap_or_else(Instant::now),
             #[cfg(target_os = "macos")]
             shadow: None,
+            #[cfg(feature = "streaming-diarize")]
+            streaming_diarizer: LiveStreamingDiarizer::maybe_start(config),
         };
 
         Ok(writer)
+    }
+
+    #[cfg(feature = "streaming-diarize")]
+    fn diarize_feeder(&self) -> Option<crate::streaming_diarize::StreamingDiarizeFeeder> {
+        self.streaming_diarizer
+            .as_ref()
+            .and_then(|d| d.sidecar.feeder_handle())
+    }
+
+    #[cfg(feature = "streaming-diarize")]
+    fn emit_speaker_backfills(&self, backfills: Vec<crate::streaming_diarize::BackfilledSpeaker>) {
+        for bf in backfills {
+            crate::events::append_event(crate::events::MinutesEvent::LiveSpeakerAssigned {
+                session_id: self.session_id.clone(),
+                source: self.source.as_str().to_string(),
+                transcript_path: self.jsonl_path.display().to_string(),
+                line: bf.line,
+                speaker: bf.speaker,
+                offset_ms: bf.offset_ms,
+                duration_ms: bf.duration_ms,
+            });
+        }
     }
 
     /// Arm Apple Speech shadow measurement for this session when the user opted
@@ -898,6 +996,19 @@ impl LiveTranscriptWriter {
         duration_secs: f64,
         speaker: Option<String>,
     ) -> bool {
+        self.write_utterance_with_speaker_and_span(text, duration_secs, speaker, None)
+    }
+
+    /// Append a transcribed utterance with an optional high-confidence voiceprint
+    /// speaker label and optional audio-stream span `(start_ms, end_ms)` for
+    /// streaming Sortformer attribution and delayed backfill.
+    fn write_utterance_with_speaker_and_span(
+        &mut self,
+        text: &str,
+        duration_secs: f64,
+        speaker: Option<String>,
+        audio_span_ms: Option<(u64, u64)>,
+    ) -> bool {
         let Some(text) = normalize_live_transcript_text(text) else {
             return true; // not a failure, just nothing to write
         };
@@ -908,11 +1019,52 @@ impl LiveTranscriptWriter {
         self.line_count += 1;
         self.speech_ms_at_last_line = self.speech_ms_total;
         let offset = self.start_time.elapsed();
+        let offset_ms = offset.as_millis() as u64;
+        let duration_ms = (duration_secs * 1000.0) as u64;
+
+        #[cfg(feature = "streaming-diarize")]
+        let (speaker, pending_backfills) = {
+            if let Some(diarizer) = self.streaming_diarizer.as_mut() {
+                let effective_span = audio_span_ms.or_else(|| {
+                    (diarizer.samples_fed > 0).then(|| {
+                        let end_ms = samples_to_ms(diarizer.samples_fed as usize);
+                        (end_ms.saturating_sub(duration_ms), end_ms)
+                    })
+                });
+                let segments = diarizer.sidecar.segments();
+                let resolved_speaker = match (speaker, effective_span) {
+                    (Some(vp_name), Some((start_ms, end_ms))) => {
+                        diarizer
+                            .tracker
+                            .bind_voiceprint_name(start_ms, end_ms, &vp_name, &segments);
+                        Some(vp_name)
+                    }
+                    (Some(vp_name), None) => Some(vp_name),
+                    (None, Some((start_ms, end_ms))) => diarizer.tracker.resolve_or_queue(
+                        self.line_count,
+                        start_ms,
+                        end_ms,
+                        offset_ms,
+                        duration_ms,
+                        &segments,
+                    ),
+                    (None, None) => None,
+                };
+                let max_end = diarizer.sidecar.max_emitted_end_ms();
+                let backfills = diarizer.tracker.drain_backfills(&segments, max_end, false);
+                (resolved_speaker, backfills)
+            } else {
+                (speaker, Vec::new())
+            }
+        };
+        #[cfg(not(feature = "streaming-diarize"))]
+        let _ = audio_span_ms;
+
         let line = TranscriptLine {
             line: self.line_count,
             ts: Local::now(),
-            offset_ms: offset.as_millis() as u64,
-            duration_ms: (duration_secs * 1000.0) as u64,
+            offset_ms,
+            duration_ms,
             text,
             speaker,
         };
@@ -956,11 +1108,19 @@ impl LiveTranscriptWriter {
             offset_ms: line.offset_ms,
             duration_ms: line.duration_ms,
         });
+        #[cfg(feature = "streaming-diarize")]
+        self.emit_speaker_backfills(pending_backfills);
         true
     }
 
-    /// Write raw audio samples to the WAV file.
+    /// Write raw audio samples to the WAV file (and feed live streaming
+    /// diarization in standalone mode).
     fn write_audio(&mut self, samples: &[f32]) {
+        #[cfg(feature = "streaming-diarize")]
+        if let Some(diarizer) = self.streaming_diarizer.as_mut() {
+            diarizer.sidecar.feed_audio(samples);
+            diarizer.samples_fed = diarizer.samples_fed.saturating_add(samples.len() as u64);
+        }
         if self.wav_failed {
             return;
         }
@@ -978,6 +1138,20 @@ impl LiveTranscriptWriter {
 
     /// Finalize the WAV file and return session summary.
     fn finalize(mut self) -> (usize, f64, PathBuf) {
+        #[cfg(feature = "streaming-diarize")]
+        if let Some(mut diarizer) = self.streaming_diarizer.take() {
+            let dropped = diarizer.sidecar.dropped_chunks();
+            let segments = diarizer.sidecar.finish();
+            let max_end = segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
+            let backfills = diarizer.tracker.drain_backfills(&segments, max_end, true);
+            if dropped > 0 {
+                tracing::warn!(
+                    dropped_chunks = dropped,
+                    "live streaming diarizer dropped chunks under backpressure"
+                );
+            }
+            self.emit_speaker_backfills(backfills);
+        }
         if let Some(coverage) = self.coverage.as_mut() {
             coverage.finish();
         }
@@ -2618,6 +2792,7 @@ const SIDECAR_FIRST_DRAFT_SAMPLES: usize = 16000;
 struct SidecarUtteranceJob {
     spans: Vec<AudioSpan>,
     samples: Vec<f32>,
+    audio_span_ms: Option<(u64, u64)>,
     queued_at: Instant,
 }
 
@@ -2812,11 +2987,22 @@ fn enqueue_sidecar_utterance(
     enqueue_sidecar_utterance_spanned(job_tx, samples, Vec::new(), counters)
 }
 
-#[cfg(feature = "whisper")]
+#[cfg(all(test, feature = "whisper"))]
 fn enqueue_sidecar_utterance_spanned(
     job_tx: &std::sync::mpsc::SyncSender<SidecarUtteranceJob>,
     samples: Vec<f32>,
     spans: Vec<AudioSpan>,
+    counters: &QueueCounters,
+) -> EnqueueResult {
+    enqueue_sidecar_utterance_with_audio_span(job_tx, samples, spans, None, counters)
+}
+
+#[cfg(feature = "whisper")]
+fn enqueue_sidecar_utterance_with_audio_span(
+    job_tx: &std::sync::mpsc::SyncSender<SidecarUtteranceJob>,
+    samples: Vec<f32>,
+    spans: Vec<AudioSpan>,
+    audio_span_ms: Option<(u64, u64)>,
     counters: &QueueCounters,
 ) -> EnqueueResult {
     if samples.is_empty() {
@@ -2827,6 +3013,7 @@ fn enqueue_sidecar_utterance_spanned(
         SidecarUtteranceJob {
             spans,
             samples,
+            audio_span_ms,
             queued_at: Instant::now(),
         },
         counters,
@@ -2844,7 +3031,7 @@ fn enqueue_sidecar_utterance_spanned(
     outcome
 }
 
-#[cfg(feature = "whisper")]
+#[cfg(all(test, feature = "whisper"))]
 fn finish_sidecar_utterance(
     job_tx: &std::sync::mpsc::SyncSender<SidecarUtteranceJob>,
     samples: Vec<f32>,
@@ -2852,7 +3039,25 @@ fn finish_sidecar_utterance(
     writer: &Mutex<Option<LiveTranscriptWriter>>,
     counters: &QueueCounters,
 ) {
-    let outcome = enqueue_sidecar_utterance_spanned(job_tx, samples, spans.clone(), counters);
+    finish_sidecar_utterance_with_audio_span(job_tx, samples, spans, None, writer, counters);
+}
+
+#[cfg(feature = "whisper")]
+fn finish_sidecar_utterance_with_audio_span(
+    job_tx: &std::sync::mpsc::SyncSender<SidecarUtteranceJob>,
+    samples: Vec<f32>,
+    spans: Vec<AudioSpan>,
+    audio_span_ms: Option<(u64, u64)>,
+    writer: &Mutex<Option<LiveTranscriptWriter>>,
+    counters: &QueueCounters,
+) {
+    let outcome = enqueue_sidecar_utterance_with_audio_span(
+        job_tx,
+        samples,
+        spans.clone(),
+        audio_span_ms,
+        counters,
+    );
     sidecar_coverage(writer, |ledger| {
         ledger.classified(
             &spans,
@@ -2880,7 +3085,7 @@ fn sidecar_coverage(
     }
 }
 
-#[cfg(feature = "whisper")]
+#[cfg(all(test, feature = "whisper"))]
 #[allow(clippy::too_many_arguments)]
 fn write_timed_sidecar_utterance(
     writer: &Mutex<Option<LiveTranscriptWriter>>,
@@ -2891,14 +3096,38 @@ fn write_timed_sidecar_utterance(
     spans: &[AudioSpan],
     provenance: Option<RecognitionProvenance>,
 ) {
+    write_timed_sidecar_utterance_with_audio_span(
+        writer,
+        text,
+        duration_secs,
+        speaker,
+        None,
+        timings,
+        spans,
+        provenance,
+    );
+}
+
+#[cfg(feature = "whisper")]
+#[allow(clippy::too_many_arguments)]
+fn write_timed_sidecar_utterance_with_audio_span(
+    writer: &Mutex<Option<LiveTranscriptWriter>>,
+    text: &str,
+    duration_secs: f64,
+    speaker: Option<String>,
+    audio_span_ms: Option<(u64, u64)>,
+    timings: &mut SidecarWorkerTimings,
+    spans: &[AudioSpan],
+    provenance: Option<RecognitionProvenance>,
+) {
     let started = Instant::now();
     let mut guard = lock_ignore_poison(writer);
     timings.writer_lock_wait.observe(started.elapsed());
     if let Some(w) = guard.as_mut() {
         let previous_line = w.line_count;
-        let written = timings
-            .writer_write
-            .measure(|| w.write_utterance_with_speaker(text, duration_secs, speaker));
+        let written = timings.writer_write.measure(|| {
+            w.write_utterance_with_speaker_and_span(text, duration_secs, speaker, audio_span_ms)
+        });
         if let (Some(ledger), Some(provenance)) = (w.coverage.as_mut(), provenance.as_ref()) {
             if written && w.line_count > previous_line {
                 if let Some(normalized) = normalize_live_transcript_text(text) {
@@ -3848,6 +4077,10 @@ fn run_sidecar_inner_mpsc(
         None,
         TranscriptSource::RecordingSidecar,
     )?)));
+    #[cfg(feature = "streaming-diarize")]
+    let diarize_feeder = lock_ignore_poison(&writer)
+        .as_ref()
+        .and_then(|w| w.diarize_feeder());
     let (sidecar_backend, sidecar_backend_diagnostic) = recording_sidecar_live_backend(config);
     if let Some(w) = lock_ignore_poison(&writer).as_mut() {
         w.set_diagnostic(sidecar_backend_diagnostic.clone());
@@ -3859,6 +4092,7 @@ fn run_sidecar_inner_mpsc(
     let mut was_speaking = false;
     let mut utterance: Vec<f32> = Vec::new();
     let mut utterance_spans = Vec::new();
+    let mut utterance_start_sample: Option<usize> = None;
     let mut gating_stats = SidecarGatingStats::default();
     let max_utterance_secs = config.live_transcript.max_utterance_secs.max(5);
     let max_utterance_samples = (max_utterance_secs as usize).saturating_mul(16000);
@@ -3969,11 +4203,12 @@ fn run_sidecar_inner_mpsc(
                                     })
                                     .identify_bounded(&job.samples, &stop_flag)
                             };
-                            write_timed_sidecar_utterance(
+                            write_timed_sidecar_utterance_with_audio_span(
                                 &writer,
                                 &text,
                                 duration_secs,
                                 speaker,
+                                job.audio_span_ms,
                                 &mut timings,
                                 &job.spans,
                                 config
@@ -4067,11 +4302,12 @@ fn run_sidecar_inner_mpsc(
                                         })
                                         .identify_bounded(&job.samples, &stop_flag)
                                 };
-                                write_timed_sidecar_utterance(
+                                write_timed_sidecar_utterance_with_audio_span(
                                     &writer,
                                     &text,
                                     duration_secs,
                                     speaker,
+                                    job.audio_span_ms,
                                     &mut timings,
                                     &job.spans,
                                     config
@@ -4179,10 +4415,14 @@ fn run_sidecar_inner_mpsc(
             {
                 gate.stop(publisher);
             }
-            finish_sidecar_utterance(
+            let audio_span_ms = utterance_start_sample
+                .take()
+                .map(|start| (samples_to_ms(start), samples_to_ms(samples_received)));
+            finish_sidecar_utterance_with_audio_span(
                 &job_tx,
                 std::mem::take(&mut utterance),
                 std::mem::take(&mut utterance_spans),
+                audio_span_ms,
                 &writer,
                 &queue_counters,
             );
@@ -4200,10 +4440,14 @@ fn run_sidecar_inner_mpsc(
                 {
                     gate.stop(publisher);
                 }
-                finish_sidecar_utterance(
+                let audio_span_ms = utterance_start_sample
+                    .take()
+                    .map(|start| (samples_to_ms(start), samples_to_ms(samples_received)));
+                finish_sidecar_utterance_with_audio_span(
                     &job_tx,
                     std::mem::take(&mut utterance),
                     std::mem::take(&mut utterance_spans),
+                    audio_span_ms,
                     &writer,
                     &queue_counters,
                 );
@@ -4227,6 +4471,10 @@ fn run_sidecar_inner_mpsc(
         for (index, samples) in samples.chunks(1600).enumerate() {
             if stop_flag.load(Ordering::Relaxed) {
                 break;
+            }
+            #[cfg(feature = "streaming-diarize")]
+            if let Some(feeder) = diarize_feeder.as_ref() {
+                feeder.feed_audio(samples);
             }
             let rms = if samples.is_empty() {
                 0.0
@@ -4263,6 +4511,9 @@ fn run_sidecar_inner_mpsc(
             let _segment = progress.stage(Stage::Segment);
 
             if vad_result.speaking {
+                if utterance.is_empty() {
+                    utterance_start_sample = Some(samples_received);
+                }
                 was_speaking = true;
                 speech_samples_total += samples.len();
                 if let Some(span) = &packet.span {
@@ -4275,20 +4526,31 @@ fn run_sidecar_inner_mpsc(
 
                 if utterance.len() >= max_utterance_samples {
                     tracing::info!("sidecar: max utterance duration, force-finalizing");
-                    finish_sidecar_utterance(
+                    let audio_span_ms = utterance_start_sample.take().map(|start| {
+                        (
+                            samples_to_ms(start),
+                            samples_to_ms(samples_received.saturating_add(samples.len())),
+                        )
+                    });
+                    finish_sidecar_utterance_with_audio_span(
                         &job_tx,
                         std::mem::take(&mut utterance),
                         std::mem::take(&mut utterance_spans),
+                        audio_span_ms,
                         &writer,
                         &queue_counters,
                     );
                     was_speaking = false;
                 }
             } else if was_speaking && !utterance.is_empty() {
-                finish_sidecar_utterance(
+                let audio_span_ms = utterance_start_sample
+                    .take()
+                    .map(|start| (samples_to_ms(start), samples_to_ms(samples_received)));
+                finish_sidecar_utterance_with_audio_span(
                     &job_tx,
                     std::mem::take(&mut utterance),
                     std::mem::take(&mut utterance_spans),
+                    audio_span_ms,
                     &writer,
                     &queue_counters,
                 );
@@ -4308,8 +4570,11 @@ fn run_sidecar_inner_mpsc(
 
     // Let the worker drain its queue (post-stop jobs are skipped, and a single
     // in-flight engine call is bounded by the parakeet subprocess timeout),
-    // then finalize.
+    // then finalize. Drop the diarizer feeder handle before finalize() so the
+    // channel closes and signals EOF to the streaming diarization sidecar.
     drop(job_tx);
+    #[cfg(feature = "streaming-diarize")]
+    drop(diarize_feeder);
     let worker_timings = progress.measure(Stage::WorkerJoin, || worker.join().ok());
 
     let finalizing = progress.stage(Stage::Finalize);
@@ -7737,5 +8002,134 @@ mod tests {
         assert_eq!(result.source, None);
         assert_eq!(result.line_count, 0);
         assert_eq!(result.duration_secs, 0.0);
+    }
+
+    #[cfg(feature = "streaming-diarize")]
+    #[test]
+    fn streaming_diarize_fails_open_when_binary_and_model_missing() {
+        with_temp_home(|| {
+            let tmp = tempdir().unwrap();
+            let mut config = Config::default();
+            config.live_transcript.save_wav = false;
+            config.live_transcript.streaming_diarize = true;
+            config.live_transcript.streaming_diarize_bin =
+                Some(tmp.path().join("does-not-exist-sidecar"));
+            config.live_transcript.streaming_diarize_model =
+                Some(tmp.path().join("does-not-exist.onnx"));
+            config.diarization.model_path = tmp.path().join("empty-models");
+
+            let mut writer = LiveTranscriptWriter::new(
+                &config,
+                Some("fail-open-sess".into()),
+                TranscriptSource::RecordingSidecar,
+            )
+            .expect("missing sidecar/model must fail open, never block live transcript");
+            assert!(writer.diarize_feeder().is_none());
+            assert!(writer.write_utterance("still transcribing cleanly", 1.5));
+            let (lines, _, _) = writer.finalize();
+            assert_eq!(lines, 1);
+        });
+    }
+
+    #[cfg(all(unix, feature = "streaming-diarize"))]
+    #[test]
+    fn streaming_diarize_populates_inline_binds_voiceprint_and_backfills_on_finalize() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_home(|| {
+            let tmp = tempdir().unwrap();
+            let script = tmp.path().join("mock-diarize-sidecar.sh");
+            // Emits segment for slot 0 immediately on startup (covering 0..3000ms),
+            // then emits segment for slot 1 (covering 3500..6000ms) only on EOF flush.
+            std::fs::write(
+                &script,
+                "#!/bin/sh\n\
+                 echo '{\"event\":\"ready\",\"latency_s\":1.04,\"chunk_len\":6}'\n\
+                 echo '{\"start_ms\":0,\"end_ms\":3000,\"speaker\":0}'\n\
+                 cat > /dev/null\n\
+                 echo '{\"start_ms\":3500,\"end_ms\":6000,\"speaker\":1}'\n\
+                 echo '{\"event\":\"flush_done\",\"segments\":2}'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_model = tmp.path().join("sortformer-v2.1-ll.onnx");
+            std::fs::write(&fake_model, b"fake-onnx").unwrap();
+
+            let mut config = Config::default();
+            config.live_transcript.save_wav = false;
+            config.live_transcript.streaming_diarize = true;
+            config.live_transcript.streaming_diarize_bin = Some(script);
+            config.live_transcript.streaming_diarize_model = Some(fake_model);
+
+            let mut writer = LiveTranscriptWriter::new(
+                &config,
+                Some("diarize-live-sess".into()),
+                TranscriptSource::RecordingSidecar,
+            )
+            .unwrap();
+
+            // Wait briefly for the mock sidecar's initial stdout segment to land.
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(2) {
+                let count = writer
+                    .streaming_diarizer
+                    .as_ref()
+                    .map(|d| d.sidecar.segments().len())
+                    .unwrap_or(0);
+                if count >= 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+
+            // Line 1: voiceprint-identified utterance on [0, 1500) -> binds slot 0 to "Mat".
+            assert!(writer.write_utterance_with_speaker_and_span(
+                "Hello from Mat",
+                1.5,
+                Some("Mat".into()),
+                Some((0, 1500)),
+            ));
+            // Line 2: short utterance on [1600, 2800) with no voiceprint -> Sortformer resolves
+            // slot 0 inline using the bound name "Mat"!
+            assert!(writer.write_utterance_with_speaker_and_span(
+                "Sounds good",
+                1.2,
+                None,
+                Some((1600, 2800)),
+            ));
+            // Line 3: utterance on [3600, 5500) before flush -> speaker is None inline,
+            // queued for delayed backfill on finalize()!
+            assert!(writer.write_utterance_with_speaker_and_span(
+                "Hi from guest",
+                1.9,
+                None,
+                Some((3600, 5500)),
+            ));
+
+            let (line_count, _, jsonl_path) = writer.finalize();
+            assert_eq!(line_count, 3);
+
+            let lines = read_since_line_from_path(&jsonl_path, 0).unwrap();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0].speaker.as_deref(), Some("Mat"));
+            assert_eq!(lines[1].speaker.as_deref(), Some("Mat"));
+            assert_eq!(lines[2].speaker, None);
+
+            // Verify delayed append-only LiveSpeakerAssigned event resolved line 3 -> SPEAKER_2.
+            let events = crate::events::read_events(None, Some(50));
+            let assigned = events.iter().find_map(|env| match &env.event {
+                crate::events::MinutesEvent::LiveSpeakerAssigned { line, speaker, .. }
+                    if *line == 3 =>
+                {
+                    Some(speaker.as_str())
+                }
+                _ => None,
+            });
+            assert_eq!(
+                assigned,
+                Some("SPEAKER_2"),
+                "expected LiveSpeakerAssigned backfill for line 3 -> SPEAKER_2"
+            );
+        });
     }
 }

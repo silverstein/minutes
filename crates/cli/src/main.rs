@@ -8851,7 +8851,8 @@ fn cmd_setup(model: &str, list: bool, diarization: bool, select_model: bool) -> 
         eprintln!("  tiny      75 MB   (advanced low-resource choice; lower accuracy)");
         eprintln!();
         eprintln!("Speaker diarization:");
-        eprintln!("  --diarization   34 MB   (pyannote-rs: segmentation + speaker embedding)");
+        eprintln!("  --diarization                       34 MB   (pyannote-rs: offline segmentation + embedding)");
+        eprintln!("  --diarization --model sortformer-ll 469 MB  (NVIDIA Sortformer v2.1-LL: live 1.04 s streaming)");
         eprintln!();
         // #1000: this listing used to recommend sherpa unconditionally, including
         // on builds that cannot run it, which is how a bilingual user on the
@@ -9125,8 +9126,59 @@ fn cmd_setup_demo() -> Result<()> {
 
 fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
     use minutes_core::diarize;
+    use minutes_core::streaming_diarize;
 
     let mut config = Config::load();
+    if requested_model.eq_ignore_ascii_case("sortformer-ll") {
+        let model_dir = &config.diarization.model_path;
+        std::fs::create_dir_all(model_dir)?;
+        let dest = model_dir.join(streaming_diarize::SORTFORMER_LL_FILENAME);
+        if dest.exists() {
+            let size = std::fs::metadata(&dest)?.len();
+            eprintln!(
+                "Already downloaded: {} ({:.1} MB)",
+                streaming_diarize::SORTFORMER_LL_FILENAME,
+                size as f64 / 1_048_576.0
+            );
+        } else {
+            eprintln!(
+                "Downloading streaming Sortformer v2.1-LL (~469 MB, 1.04 s lag): {} ...",
+                streaming_diarize::SORTFORMER_LL_FILENAME
+            );
+            download_file(streaming_diarize::SORTFORMER_LL_URL, &dest)?;
+            eprintln!("Verifying SHA-256 ...");
+            if !streaming_diarize::verify_model_sha256(
+                &dest,
+                streaming_diarize::SORTFORMER_LL_SHA256,
+            )? {
+                let _ = std::fs::remove_file(&dest);
+                anyhow::bail!(
+                    "SHA-256 verification failed for {}; removed partial/corrupted file",
+                    dest.display()
+                );
+            }
+            eprintln!("Streaming Sortformer v2.1-LL installed and verified.");
+        }
+
+        eprintln!("\nTo enable live streaming diarization, add to ~/.config/minutes/config.toml:");
+        eprintln!("  [live_transcript]");
+        eprintln!("  streaming_diarize = true");
+        eprintln!("  streaming_diarize_config = \"callhome\"");
+        if streaming_diarize::resolve_sidecar_binary(
+            config.live_transcript.streaming_diarize_bin.as_deref(),
+        )
+        .is_none()
+        {
+            eprintln!(
+                "\nNote: `minutes-diarize-sidecar` binary was not found on PATH or in ~/.minutes/bin/."
+            );
+            eprintln!(
+                "Build it from `sidecars/diarize-streaming/` (`cargo build --release`) and place it in ~/.minutes/bin/minutes-diarize-sidecar."
+            );
+        }
+        return Ok(());
+    }
+
     let selected_model = if requested_model == "small" {
         config.diarization.model.clone()
     } else {
@@ -9134,7 +9186,7 @@ fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
     };
     let model_info = diarize::diarization_model_info(&selected_model).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown diarization model: {}. Available: {}",
+            "unknown diarization model: {}. Available: {}, sortformer-ll",
             selected_model,
             diarize::DIARIZATION_MODEL_NAMES.join(", ")
         )

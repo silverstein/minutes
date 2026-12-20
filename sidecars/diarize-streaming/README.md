@@ -19,17 +19,30 @@ subprocess IPC + JSON and pulls none of these deps, so there is no conflict.
 cargo build --release          # from this directory (its own workspace)
 ```
 
-## Models (manual download, like whisper models)
+## Models (manual download or `minutes setup --diarization --model sortformer-ll`)
 
 ```bash
-# Sortformer v2.1 (4-speaker streaming), ~492MB fp32:
-curl -L -o sortformer.onnx \
-  https://huggingface.co/altunenes/parakeet-rs/resolve/main/diar_streaming_sortformer_4spk-v2.1.onnx
+# Recommended: low-latency Sortformer v2.1-LL (4-speaker streaming, ~1.04 s lag, ~469 MB fp32):
+minutes setup --diarization --model sortformer-ll
+
+# Or download manually:
+curl -L -o ~/.minutes/models/diarization/diar_streaming_sortformer_4spk-v2.1-ll.onnx \
+  https://huggingface.co/skymoore/diar_streaming_sortformer_4spk-v2.1-ll-onnx/resolve/main/diar_streaming_sortformer_4spk-v2.1-ll.onnx
+# SHA-256: e8a1ad4933337df011e13eb905c44b57e6df9a4b702cac0e66a457720fb96b58
 ```
 
-Note: this export's latency is ~10s (`chunk_len`/`right_context` are baked into the
-ONNX metadata, not runtime-tunable). Sub-second latency needs a custom export with
-smaller streaming params. See the strategy doc for the latency analysis.
+Benchmark notes (Apple M4 Max, real human LibriSpeech 3/4-speaker crosstalk; see `docs/plans/rd-bets-2026-12.md`):
+- Use `--config callhome` (the default) with `v2.1-ll`: `7.06%` DER, `0.0%` speaker confusion, `86.7%` exact overlap recovery at `RTF 0.179` (`5.6x` real-time). Avoid `dihard3` on `v2.1-ll` (~19% missed speech penalty).
+- Optional dynamic INT8 quantization (`diar_streaming_sortformer_4spk-v2.1-ll-int8.onnx`) shrinks disk size `492 MB -> 141 MB` and is auto-preferred by Minutes when present (`8.49%` DER on 4-speaker crosstalk, `RTF 0.271`).
+- The standard HQ export (`diar_streaming_sortformer_4spk-v2.1.onnx`, `chunk_len=124`, ~10 s lag) also works as a drop-in fallback.
+
+Enable live attribution in `~/.config/minutes/config.toml`:
+
+```toml
+[live_transcript]
+streaming_diarize = true
+streaming_diarize_config = "callhome"
+```
 
 ## Protocol (v1)
 

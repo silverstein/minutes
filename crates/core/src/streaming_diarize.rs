@@ -413,11 +413,13 @@ impl StreamingDiarizeSidecar {
         // Closing the channel lets the feeder drain queued chunks and drop ChildStdin.
         self.feed_tx = None;
         let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        timed_out = true;
                         let _ = self.child.kill();
                         let _ = self.child.wait();
                         break;
@@ -427,11 +429,16 @@ impl StreamingDiarizeSidecar {
                 Err(_) => break,
             }
         }
-        if let Some(feeder) = self.feeder.take() {
-            let _ = feeder.join();
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        // Only join IO threads on clean exit: if the sidecar wedged (or a
+        // grandchild inherited pipe FDs), detaching guarantees `finish()` never
+        // blocks `minutes stop` past `timeout`.
+        if !timed_out {
+            if let Some(feeder) = self.feeder.take() {
+                let _ = feeder.join();
+            }
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
         }
         self.segments()
     }
@@ -827,7 +834,7 @@ mod tests {
             &script,
             "#!/bin/sh\n\
              echo '{\"event\":\"ready\",\"latency_s\":1.04,\"chunk_len\":6}'\n\
-             sleep 30\n",
+             exec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

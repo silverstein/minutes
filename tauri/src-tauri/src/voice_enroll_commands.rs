@@ -175,8 +175,12 @@ struct VoiceCaptureCompleteEvent {
 pub fn human_model_label(model_id: &str) -> String {
     match model_id {
         "pyannote_community-1_wespeaker_resnet34_v1" => "Community-1 (ResNet34)".to_string(),
-        "wespeaker_en_voxceleb_CAM++_v0.3" => "Legacy (CAM++)".to_string(),
-        "wespeaker_en_voxceleb_CAM++_LM_v0.3" => "Legacy (CAM++ LM)".to_string(),
+        "wespeaker_en_voxceleb_CAM++_v0.4" => "Legacy (CAM++)".to_string(),
+        "wespeaker_en_voxceleb_CAM++_v0.3" => "Legacy (CAM++ v0.3)".to_string(),
+        "wespeaker_voxceleb_CAM++_LM_v0.4" => "Legacy (CAM++ LM)".to_string(),
+        "wespeaker_voxceleb_CAM++_LM_v0.3" | "wespeaker_en_voxceleb_CAM++_LM_v0.3" => {
+            "Legacy (CAM++ LM v0.3)".to_string()
+        }
         other if other.trim().is_empty() => "Unknown model".to_string(),
         other => other.to_string(),
     }
@@ -924,8 +928,12 @@ mod tests {
             "Community-1 (ResNet34)"
         );
         assert_eq!(
-            human_model_label("wespeaker_en_voxceleb_CAM++_v0.3"),
+            human_model_label("wespeaker_en_voxceleb_CAM++_v0.4"),
             "Legacy (CAM++)"
+        );
+        assert_eq!(
+            human_model_label("wespeaker_en_voxceleb_CAM++_v0.3"),
+            "Legacy (CAM++ v0.3)"
         );
         assert_eq!(human_model_label("custom-embed-v2"), "custom-embed-v2");
     }
@@ -949,7 +957,7 @@ mod tests {
             &sample_input(
                 "mat-silverstein",
                 "Mat Silverstein",
-                "wespeaker_en_voxceleb_CAM++_v0.3",
+                "wespeaker_en_voxceleb_CAM++_v0.4",
             ),
         )
         .expect("insert legacy sample");
@@ -974,6 +982,29 @@ mod tests {
         assert_eq!(
             community_status.mismatched_model_label.as_deref(),
             Some("Legacy (CAM++)")
+        );
+
+        // Prior corrupted v0.3 legacy profiles also surface as mismatched under v0.4.
+        let dir_old = tempfile::tempdir().expect("tempdir");
+        let conn_old = voice::open_db_at(&dir_old.path().join("voices.db")).expect("db");
+        voice::insert_voice_sample(
+            &conn_old,
+            &sample_input(
+                "mat-silverstein",
+                "Mat Silverstein",
+                "wespeaker_en_voxceleb_CAM++_v0.3",
+            ),
+        )
+        .expect("insert legacy v0.3 sample");
+        cfg.diarization.model = diarize::DIARIZATION_MODEL_LEGACY.into();
+        let old_status =
+            build_status_from_conn(&conn_old, &cfg, false, false, MicStatusSnapshot::default())
+                .expect("status");
+        assert!(old_status.self_enrollment.is_none());
+        assert!(old_status.mismatched_self_enrollment.is_some());
+        assert_eq!(
+            old_status.mismatched_model_label.as_deref(),
+            Some("Legacy (CAM++ v0.3)")
         );
     }
 

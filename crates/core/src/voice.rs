@@ -25,6 +25,13 @@ const SOLO_MIN_SPEECH_SECONDS: f64 = 5.0;
 const SOLO_TEST_MIN_SPEECH_SECONDS: f64 = 2.5;
 #[cfg(any(feature = "diarize", test))]
 const SOLO_MIN_WINDOW_CONSISTENCY: f32 = 0.70;
+/// Uncorrupted CAM++ (v0.4+, ORT PadFusion disabled) has natural solo
+/// angular spread (~0.55-0.94 within one speaker across 3 s windows vs
+/// ~0.05-0.35 across speakers), so gate on both pairwise minimum and median.
+#[cfg(any(feature = "diarize", test))]
+const SOLO_CAM_V04_MIN_WINDOW_CONSISTENCY: f32 = 0.45;
+#[cfg(any(feature = "diarize", test))]
+const SOLO_CAM_V04_MEDIAN_WINDOW_CONSISTENCY: f32 = 0.65;
 /// Community-1 (WeSpeaker ResNet34) embeddings have wider angular spread than
 /// legacy CAM++ (~0.50-0.85 within one speaker vs ~0.0-0.35 across speakers).
 /// Gating on both pairwise minimum and median accepts clean solo speech while
@@ -386,12 +393,29 @@ fn aggregate_solo_embeddings_with_min_speech(
     }
     pairwise.sort_by(f32::total_cmp);
     let min_consistency = pairwise[0];
-    let median_consistency = pairwise[pairwise.len() / 2];
+    let mid = pairwise.len() / 2;
+    let median_consistency = if pairwise.len().is_multiple_of(2) {
+        (pairwise[mid - 1] + pairwise[mid]) / 2.0
+    } else {
+        pairwise[mid]
+    };
 
     let is_community1 = model_id.contains("community-1");
+    let is_cam_v04 = model_id.contains("CAM++") && model_id.ends_with("_v0.4");
     let window_consistency = if is_community1 {
         if min_consistency < SOLO_COMMUNITY1_MIN_WINDOW_CONSISTENCY
             || median_consistency < SOLO_COMMUNITY1_MEDIAN_WINDOW_CONSISTENCY
+        {
+            return Err(VoiceError::LowQuality {
+                reason: format!(
+                    "the recording was inconsistent across speech windows (min cosine {min_consistency:.2}, median {median_consistency:.2}); make sure only one person speaks steadily"
+                ),
+            });
+        }
+        median_consistency
+    } else if is_cam_v04 {
+        if min_consistency < SOLO_CAM_V04_MIN_WINDOW_CONSISTENCY
+            || median_consistency < SOLO_CAM_V04_MEDIAN_WINDOW_CONSISTENCY
         {
             return Err(VoiceError::LowQuality {
                 reason: format!(
@@ -2060,7 +2084,8 @@ pub fn save_profile(
          VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
          ON CONFLICT(person_slug) DO UPDATE SET
             name = excluded.name, embedding = excluded.embedding, updated_at = excluded.updated_at,
-            sample_count = sample_count + 1, source = excluded.source, model_version = excluded.model_version",
+            sample_count = CASE WHEN model_version = excluded.model_version THEN sample_count + 1 ELSE 1 END,
+            source = excluded.source, model_version = excluded.model_version",
         params![slug, name, blob, now, now, source, model_version],
     )?;
     Ok(())
@@ -2074,39 +2099,57 @@ pub fn save_profile_blended(
     source: &str,
     model_version: &str,
 ) -> Result<(), VoiceError> {
-    if let Some(existing) = load_profile_with_embedding(conn, slug)? {
-        let total = existing.sample_count as f32 + 1.0;
-        let old_weight = existing.sample_count as f32;
-        let blended: Vec<f32> = existing
-            .embedding
-            .iter()
-            .zip(new_embedding.iter())
-            .map(|(old, new)| (old * old_weight + new) / total)
-            .collect();
-        save_profile(conn, slug, name, &blended, source, model_version)
-    } else {
-        save_profile(conn, slug, name, new_embedding, source, model_version)
+    if let Some((existing, existing_model)) = load_profile_with_embedding_and_model(conn, slug)? {
+        if existing_model == model_version && existing.embedding.len() == new_embedding.len() {
+            let total = existing.sample_count as f32 + 1.0;
+            let old_weight = existing.sample_count as f32;
+            let blended: Vec<f32> = existing
+                .embedding
+                .iter()
+                .zip(new_embedding.iter())
+                .map(|(old, new)| (old * old_weight + new) / total)
+                .collect();
+            return save_profile(conn, slug, name, &blended, source, model_version);
+        }
     }
+    // Incompatible model version or dimension: replace cleanly with sample_count = 1
+    // rather than averaging embeddings across incompatible vector spaces.
+    save_profile(conn, slug, name, new_embedding, source, model_version)
 }
 
-fn load_profile_with_embedding(
+fn load_profile_with_embedding_and_model(
     conn: &Connection,
     slug: &str,
-) -> Result<Option<VoiceProfileWithEmbedding>, VoiceError> {
-    let mut stmt = conn.prepare("SELECT person_slug, name, embedding, sample_count FROM voice_profiles WHERE person_slug = ?1")?;
+) -> Result<Option<(VoiceProfileWithEmbedding, String)>, VoiceError> {
+    let mut stmt = conn.prepare(
+        "SELECT person_slug, name, embedding, sample_count, model_version
+         FROM voice_profiles
+         WHERE person_slug = ?1",
+    )?;
     match stmt.query_row(params![slug], |row| {
         let blob: Vec<u8> = row.get(2)?;
-        Ok(VoiceProfileWithEmbedding {
-            person_slug: row.get(0)?,
-            name: row.get(1)?,
-            embedding: bytes_to_embedding(&blob),
-            sample_count: row.get(3)?,
-        })
+        Ok((
+            VoiceProfileWithEmbedding {
+                person_slug: row.get(0)?,
+                name: row.get(1)?,
+                embedding: bytes_to_embedding(&blob),
+                sample_count: row.get(3)?,
+            },
+            row.get::<_, String>(4)?,
+        ))
     }) {
         Ok(p) => Ok(Some(p)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+#[cfg(test)]
+fn load_profile_with_embedding(
+    conn: &Connection,
+    slug: &str,
+) -> Result<Option<VoiceProfileWithEmbedding>, VoiceError> {
+    Ok(load_profile_with_embedding_and_model(conn, slug)?.map(|(profile, _)| profile))
 }
 
 pub fn list_profiles(conn: &Connection) -> Result<Vec<VoiceProfile>, VoiceError> {
@@ -2282,7 +2325,10 @@ pub fn load_meeting_embeddings(
 fn expected_embedding_dim(model_id: &str) -> Option<usize> {
     match model_id {
         "pyannote_community-1_wespeaker_resnet34_v1" => Some(256),
-        "wespeaker_en_voxceleb_CAM++_v0.3" | "wespeaker_voxceleb_CAM++_LM_v0.3" => Some(512),
+        "wespeaker_en_voxceleb_CAM++_v0.3"
+        | "wespeaker_en_voxceleb_CAM++_v0.4"
+        | "wespeaker_voxceleb_CAM++_LM_v0.3"
+        | "wespeaker_voxceleb_CAM++_LM_v0.4" => Some(512),
         _ => None,
     }
 }
@@ -2303,12 +2349,16 @@ fn resolve_sidecar_model_id(
     if !embedding_is_usable(embedding) {
         return None;
     }
+    let active_model = model_version(config);
     if let Some(model_id) = sidecar
         .model_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
+        if model_id != active_model {
+            return None;
+        }
         if let Some(expected) = expected_embedding_dim(model_id) {
             if embedding.len() != expected {
                 return None;
@@ -2316,11 +2366,10 @@ fn resolve_sidecar_model_id(
         }
         return Some(model_id.to_string());
     }
-    // Legacy v1 sidecar (no model_id): only infer when dimension uniquely matches
-    // the active configured model so CAM++ (512-d) and Community-1 (256-d) never mix.
-    let active_model = model_version(config);
-    let expected = expected_embedding_dim(active_model)?;
-    if embedding.len() == expected {
+    // Legacy v1 sidecar (no model_id): reject unversioned 512-d sidecars because
+    // CAM++ v0.3, CAM++ v0.4, and CAM++ LM share 512 dims and unversioned v1
+    // sidecars pre-date v0.4 (could contain ORT-corrupted v0.3 embeddings).
+    if active_model == "pyannote_community-1_wespeaker_resnet34_v1" && embedding.len() == 256 {
         Some(active_model.to_string())
     } else {
         None
@@ -2444,7 +2493,11 @@ pub fn load_self_profile(config: &Config) -> Option<VoiceProfileWithEmbedding> {
     let name = config.identity.name.as_ref()?;
     let slug = person_slug(name);
     let conn = open_db().ok()?;
-    load_profile_with_embedding(&conn, &slug).ok().flatten()
+    let active_model = model_version(config);
+    load_profile_with_embedding_and_model(&conn, &slug)
+        .ok()
+        .flatten()
+        .and_then(|(profile, profile_model)| (profile_model == active_model).then_some(profile))
 }
 
 /// Produce the stable slug used by voice profiles for a display name.
@@ -3196,12 +3249,19 @@ mod tests {
             .expect("community-1 should accept clean solo-speaker spread");
         assert!(ok.quality.window_consistency >= SOLO_COMMUNITY1_MEDIAN_WINDOW_CONSISTENCY);
 
-        // Legacy CAM++ still enforces its strict 0.70 minimum on the same spread
+        // Legacy v0.3 CAM++ still enforces its strict 0.70 minimum on the same spread
         let legacy_err = aggregate_solo_embeddings(&solo_windows, model_cam, 8.0, 18.0, 0.0)
-            .expect_err("legacy CAM++ must keep its 0.70 pairwise-min bar");
+            .expect_err("legacy v0.3 CAM++ must keep its 0.70 pairwise-min bar");
         assert!(matches!(legacy_err, VoiceError::LowQuality { .. }));
 
-        // Two-speaker contamination (orthogonal/low-cosine windows) is still rejected on Community-1
+        // Clean v0.4 CAM++ (ORT PadFusion disabled) accepts natural solo spread
+        // (min >= 0.45, median >= 0.65) while still rejecting mixed speakers.
+        let model_cam_v04 = "wespeaker_en_voxceleb_CAM++_v0.4";
+        let ok_cam_v04 = aggregate_solo_embeddings(&solo_windows, model_cam_v04, 8.0, 18.0, 0.0)
+            .expect("v0.4 CAM++ should accept clean solo-speaker spread");
+        assert!(ok_cam_v04.quality.window_consistency >= SOLO_CAM_V04_MEDIAN_WINDOW_CONSISTENCY);
+
+        // Two-speaker contamination (orthogonal/low-cosine windows) is still rejected
         let mixed_speakers = vec![
             vec![1.0, 0.0, 0.0],
             vec![0.95, 0.31, 0.0],
@@ -3212,6 +3272,10 @@ mod tests {
             .expect_err("community-1 must reject multi-speaker contamination");
         assert!(matches!(mixed_err, VoiceError::LowQuality { .. }));
         assert!(mixed_err.to_string().contains("inconsistent"));
+        let mixed_cam_v04 =
+            aggregate_solo_embeddings(&mixed_speakers, model_cam_v04, 8.0, 18.0, 0.0)
+                .expect_err("v0.4 CAM++ must reject multi-speaker contamination");
+        assert!(matches!(mixed_cam_v04, VoiceError::LowQuality { .. }));
     }
 
     #[test]
@@ -3457,8 +3521,27 @@ mod tests {
         )
         .is_err());
 
-        // On legacy CAM++ (512-d), placeholder names must still be rejected
+        // On legacy CAM++ v0.4, unversioned 512-d v1 sidecars must ALSO be refused
+        // so pre-v0.4 ORT-corrupted embeddings can never be promoted into v0.4.
         let legacy_cfg = Config::default();
+        assert!(learnable_speakers_for_meeting(&meeting, &legacy_cfg).is_empty());
+        assert!(enroll_confirmed_speaker_from_meeting(
+            &conn,
+            &legacy_cfg,
+            &meeting,
+            "SPEAKER_1",
+            "Alex Rivera",
+        )
+        .is_err());
+
+        // Explicit v0.3 versioned sidecars are also rejected under active v0.4.
+        let mut v03_map = std::collections::HashMap::new();
+        v03_map.insert("SPEAKER_1".to_string(), vec![0.1f32; 512]);
+        save_meeting_embeddings_for_model(&meeting, "wespeaker_en_voxceleb_CAM++_v0.3", &v03_map);
+        assert!(learnable_speakers_for_meeting(&meeting, &legacy_cfg).is_empty());
+
+        // Explicit v0.4 versioned sidecars are learnable, while placeholder names stay rejected.
+        save_meeting_embeddings_for_model(&meeting, "wespeaker_en_voxceleb_CAM++_v0.4", &v03_map);
         assert_eq!(
             learnable_speakers_for_meeting(&meeting, &legacy_cfg),
             vec!["SPEAKER_1".to_string()]
@@ -3471,6 +3554,77 @@ mod tests {
             "SPEAKER_1",
         )
         .is_err());
+    }
+
+    #[test]
+    fn save_profile_blended_replaces_instead_of_averaging_across_model_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_db_at(&dir.path().join("voices.db")).unwrap();
+
+        let old_v03 = vec![1.0f32, 0.0, 0.0, 0.0];
+        save_profile(
+            &conn,
+            "mat",
+            "Mat",
+            &old_v03,
+            "enroll",
+            "wespeaker_en_voxceleb_CAM++_v0.3",
+        )
+        .unwrap();
+        save_profile_blended(
+            &conn,
+            "mat",
+            "Mat",
+            &old_v03,
+            "enroll",
+            "wespeaker_en_voxceleb_CAM++_v0.3",
+        )
+        .unwrap();
+        let before = load_profile_with_embedding(&conn, "mat").unwrap().unwrap();
+        assert_eq!(before.sample_count, 2);
+
+        // Re-enrolling under v0.4 must NOT blend with the corrupted v0.3 vector
+        // and must reset sample_count to 1.
+        let new_v04 = vec![0.0f32, 1.0, 0.0, 0.0];
+        save_profile_blended(
+            &conn,
+            "mat",
+            "Mat",
+            &new_v04,
+            "enroll",
+            "wespeaker_en_voxceleb_CAM++_v0.4",
+        )
+        .unwrap();
+        let (after, after_model) = load_profile_with_embedding_and_model(&conn, "mat")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_model, "wespeaker_en_voxceleb_CAM++_v0.4");
+        assert_eq!(after.sample_count, 1);
+        assert_eq!(after.embedding, new_v04);
+    }
+
+    #[test]
+    fn aggregate_solo_embeddings_uses_true_median_for_even_pair_counts() {
+        // 4 windows -> 6 pairwise cosines:
+        // (0,1)=0.740, (0,2)=0.500, (0,3)=0.570, (1,2)=0.952, (1,3)=0.664, (2,3)=0.597
+        // Sorted: [0.500, 0.570, 0.597, 0.664, 0.740, 0.952]
+        // min=0.500 >= 0.45 and upper-middle [3]=0.664 >= 0.65,
+        // while true median = (0.597 + 0.664) / 2 = 0.6305 < 0.65 -> must reject.
+        let boundary_windows = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.74, 0.6726, 0.0],
+            vec![0.50, 0.8660, 0.0],
+            vec![0.57, 0.36, 0.7386],
+        ];
+        let err = aggregate_solo_embeddings(
+            &boundary_windows,
+            "wespeaker_en_voxceleb_CAM++_v0.4",
+            8.0,
+            18.0,
+            0.0,
+        )
+        .expect_err("even pair count with true median 0.6305 must be rejected under 0.65 gate");
+        assert!(matches!(err, VoiceError::LowQuality { .. }));
     }
 
     fn make_active_profile(slug: &str, name: &str, model_id: &str, emb: &[f32]) -> ActiveProfile {

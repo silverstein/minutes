@@ -628,7 +628,7 @@ enum Commands {
         include_restricted: bool,
     },
 
-    /// Flag conflicting decisions and stale commitments across normal meetings
+    /// Flag conflicting decisions, stale commitments, and (with --wiki) drifted wiki citations
     Consistency {
         /// Read this meeting corpus instead of the configured output directory
         #[arg(long)]
@@ -641,6 +641,14 @@ enum Commands {
         /// Flag commitments this many days old or older
         #[arg(long, default_value = "7")]
         stale_after_days: i64,
+
+        /// Lint a user-owned Markdown wiki / memory directory for citation provenance against the meeting corpus
+        #[arg(long)]
+        wiki: Option<PathBuf>,
+
+        /// Exit with non-zero status if wiki provenance errors or decision conflicts are found
+        #[arg(long)]
+        fail_on_error: bool,
     },
 
     /// Build a bounded live-source profile across normal meetings
@@ -2402,11 +2410,19 @@ fn main() -> Result<()> {
             dir,
             owner,
             stale_after_days,
+            wiki,
+            fail_on_error,
         } => {
             if let Some(dir) = dir {
                 config.output_dir = dir;
             }
-            cmd_consistency(owner.as_deref(), stale_after_days, &config)
+            cmd_consistency(
+                owner.as_deref(),
+                stale_after_days,
+                wiki.as_deref(),
+                fail_on_error,
+                &config,
+            )
         }
         Commands::Person { name } => cmd_person(&name, &config),
         Commands::People {
@@ -5590,13 +5606,51 @@ where
     Ok(())
 }
 
-fn cmd_consistency(owner: Option<&str>, stale_after_days: i64, config: &Config) -> Result<()> {
+#[derive(serde::Serialize)]
+struct ConsistencyWithWikiReport {
+    #[serde(flatten)]
+    consistency: minutes_core::search::ConsistencyReport,
+    wiki_provenance: minutes_core::wiki_lint::WikiLintReport,
+}
+
+fn cmd_consistency(
+    owner: Option<&str>,
+    stale_after_days: i64,
+    wiki_dir: Option<&Path>,
+    fail_on_error: bool,
+    config: &Config,
+) -> Result<()> {
     let report = minutes_core::search::consistency_report(config, owner, stale_after_days)
         .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    if report.decision_conflicts.is_empty() && report.stale_commitments.is_empty() {
-        eprintln!("No consistency issues found.");
-        println!("{}", serde_json::to_string_pretty(&report)?);
+    let wiki_report = match wiki_dir {
+        Some(dir) => Some(
+            minutes_core::wiki_lint::lint_wiki(dir, config, Some(&report))
+                .map_err(|e| anyhow::anyhow!("{}", e))?,
+        ),
+        None => None,
+    };
+
+    let has_wiki_findings = wiki_report.as_ref().is_some_and(|w| !w.findings.is_empty());
+
+    if report.decision_conflicts.is_empty()
+        && report.stale_commitments.is_empty()
+        && !has_wiki_findings
+    {
+        if let Some(wiki) = &wiki_report {
+            eprintln!(
+                "No consistency or wiki provenance issues found ({} file(s), {}/{} citation(s) verified).",
+                wiki.files_scanned, wiki.citations_verified, wiki.citations_found
+            );
+            let combined = ConsistencyWithWikiReport {
+                consistency: report,
+                wiki_provenance: wiki.clone(),
+            };
+            println!("{}", serde_json::to_string_pretty(&combined)?);
+        } else {
+            eprintln!("No consistency issues found.");
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         return Ok(());
     }
 
@@ -5641,7 +5695,54 @@ fn cmd_consistency(owner: Option<&str>, stale_after_days: i64, config: &Config) 
         }
     }
 
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    let wiki_has_errors = wiki_report
+        .as_ref()
+        .is_some_and(minutes_core::wiki_lint::WikiLintReport::has_errors);
+
+    if let Some(wiki) = wiki_report {
+        eprintln!(
+            "\nWiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
+            wiki.files_scanned,
+            wiki.citations_verified,
+            wiki.citations_found,
+            wiki.errors,
+            wiki.warnings,
+            wiki.infos
+        );
+        for finding in &wiki.findings {
+            let sev = match finding.severity {
+                minutes_core::wiki_lint::WikiLintSeverity::Error => "ERROR",
+                minutes_core::wiki_lint::WikiLintSeverity::Warning => "WARN",
+                minutes_core::wiki_lint::WikiLintSeverity::Info => "INFO",
+            };
+            eprintln!(
+                "  [{sev}] {}:{} ({:?}) — {}",
+                finding.wiki_file.display(),
+                finding.line,
+                finding.kind,
+                finding.detail
+            );
+            if let Some(rem) = &finding.remediation {
+                eprintln!("    fix: {}", rem);
+            }
+        }
+        let has_conflicts = !report.decision_conflicts.is_empty();
+        let combined = ConsistencyWithWikiReport {
+            consistency: report,
+            wiki_provenance: wiki,
+        };
+        println!("{}", serde_json::to_string_pretty(&combined)?);
+        if fail_on_error && (wiki_has_errors || has_conflicts) {
+            anyhow::bail!("consistency/wiki provenance check failed (--fail-on-error)");
+        }
+    } else {
+        let has_conflicts = !report.decision_conflicts.is_empty();
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if fail_on_error && has_conflicts {
+            anyhow::bail!("consistency check found decision conflicts (--fail-on-error)");
+        }
+    }
+
     Ok(())
 }
 
@@ -12139,6 +12240,26 @@ life (qmd://life/)
                 ref model,
                 ..
             } if model.as_deref() == Some("large-v3")
+        ));
+    }
+
+    #[test]
+    fn consistency_wiki_flags_parse_cleanly() {
+        let parsed = parse_cli([
+            "minutes",
+            "consistency",
+            "--wiki",
+            "/tmp/my-wiki",
+            "--fail-on-error",
+        ])
+        .expect("consistency --wiki --fail-on-error must parse");
+        assert!(matches!(
+            parsed.command,
+            Commands::Consistency {
+                wiki: Some(ref path),
+                fail_on_error: true,
+                ..
+            } if path == Path::new("/tmp/my-wiki")
         ));
     }
 

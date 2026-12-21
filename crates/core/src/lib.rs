@@ -258,6 +258,7 @@ pub mod voice;
 #[cfg(feature = "voice-live")]
 pub mod voice_live;
 pub mod watch;
+pub mod wiki_lint;
 pub mod word_timing;
 pub mod workspace;
 

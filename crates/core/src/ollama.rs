@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Ceiling for loading the model into memory (cold start of a multi-GB model).
+const PREWARM_MIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long Ollama keeps the model resident after prewarm.
+const PREWARM_KEEP_ALIVE: &str = "30m";
+
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
@@ -131,8 +136,12 @@ impl OllamaAdapter {
     }
 
     fn agent(&self) -> ureq::Agent {
+        self.agent_with_timeout(self.timeout)
+    }
+
+    fn agent_with_timeout(&self, timeout: Duration) -> ureq::Agent {
         let mut builder = ureq::config::Config::builder()
-            .timeout_global(Some(self.timeout))
+            .timeout_global(Some(timeout))
             .http_status_as_error(false);
         if self.no_redirects {
             builder = builder.max_redirects(0).proxy(None);
@@ -170,10 +179,12 @@ impl OllamaAdapter {
             "model": self.model,
             "prompt": "",
             "stream": false,
-            "keep_alive": "10m"
+            "keep_alive": PREWARM_KEEP_ALIVE
         });
+        // Loading weights cold (multi-GB) takes far longer than a request's
+        // latency budget, so the prewarm gets its own, longer ceiling.
         let mut response = self
-            .agent()
+            .agent_with_timeout(self.timeout.max(PREWARM_MIN_TIMEOUT))
             .post(&url)
             .header("Content-Type", "application/json")
             .send_json(&body)

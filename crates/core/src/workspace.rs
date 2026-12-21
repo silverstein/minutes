@@ -1985,6 +1985,13 @@ description: Debrief a completed or wrapping-up Minutes meeting. Synthesize deci
    - When an exact phrasing matters (pricing, legal, commitments), suggest or cut a
      clip with `minutes clip <meeting> <START-END> --json`. If raw audio was pruned
      by retention cleanup or the meeting is restricted, state that honestly.
+6. Compiling into a user-owned Markdown wiki / memory repo:
+   - Treat `~/meetings/` as immutable raw sources (schema via `minutes schema`).
+   - Cite spoken claims with deterministic provenance URIs (`minutes://<slug>@MM:SS`
+     or `[[<slug>#MM:SS]]`) plus an optional `rev:<sha256-prefix>` digest pin.
+   - Run `minutes consistency --wiki <wiki-dir>` after updating wiki pages to catch
+     missing sources, out-of-range timestamps, speaker/quote mismatches, revision
+     drift, or cited decisions superseded by newer meetings.
 "#
     .to_string()
 }

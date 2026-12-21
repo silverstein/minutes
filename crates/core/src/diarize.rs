@@ -536,7 +536,11 @@ pub struct EmbeddingModelInfo {
 static CAM_PP: EmbeddingModelInfo = EmbeddingModelInfo {
     filename: "wespeaker_en_voxceleb_CAM++.onnx",
     url: "https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/wespeaker_en_voxceleb_CAM++.onnx",
-    version: "wespeaker_en_voxceleb_CAM++_v0.3",
+    // v0.4: disables ORT 1.22 Level1/Level3 Pad->AveragePool fusion that
+    // silently corrupted Legacy CAM++ embeddings at 3 s / 5 s / 13 s lengths
+    // (bead minutes-04fi). Bumping from v0.3 keeps prior corrupted voices.db
+    // profiles isolated and triggers clean re-enrollment guidance.
+    version: "wespeaker_en_voxceleb_CAM++_v0.4",
     input_name: "feats",
     output_name: "embs",
     contract: EmbeddingContract::LegacyCamPlusPlus,
@@ -545,7 +549,7 @@ static CAM_PP: EmbeddingModelInfo = EmbeddingModelInfo {
 static CAM_PP_LM: EmbeddingModelInfo = EmbeddingModelInfo {
     filename: "voxceleb_CAM++_LM.onnx",
     url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus-LM/resolve/main/voxceleb_CAM%2B%2B_LM.onnx",
-    version: "wespeaker_voxceleb_CAM++_LM_v0.3",
+    version: "wespeaker_voxceleb_CAM++_LM_v0.4",
     input_name: "feats",
     output_name: "embs",
     contract: EmbeddingContract::LegacyCamPlusPlus,
@@ -622,16 +626,41 @@ pub fn embedding_model_for_config(config: &Config) -> &'static EmbeddingModelInf
         .unwrap_or_else(|| embedding_model_info("cam++").unwrap())
 }
 
+/// Select a safe ONNX Runtime graph optimization level for the embedding model.
+///
+/// ONNX Runtime 1.22 (`ort 2.0.0-rc.10`) `Level1`/`Level3` `PadFusion` silently
+/// corrupts `wespeaker_en_voxceleb_CAM++.onnx`'s 52 `Pad -> AveragePool(ceil_mode=1,
+/// kernel_shape=100, strides=100)` blocks whenever post-stride-2 frames have a
+/// partial 100-frame tail (e.g., 3.0 s `T=298`, 5.0 s `T=498`, 13.0 s `T=1298`),
+/// exploding embedding norm from ~22 to 55-84 and collapsing distinct speakers
+/// to >0.85 cosine similarity. `Disable` avoids that fusion bug while matching
+/// reference ORT 1.32 outputs. Community-1 ResNet34 has no `Pad`/`AveragePool`
+/// ops and stays on `Level3`.
 #[cfg(feature = "diarize")]
-fn community_embedding_features(
+fn embedding_graph_optimization_level(
+    contract: EmbeddingContract,
+) -> ort::session::builder::GraphOptimizationLevel {
+    use ort::session::builder::GraphOptimizationLevel;
+
+    match contract {
+        EmbeddingContract::LegacyCamPlusPlus => GraphOptimizationLevel::Disable,
+        EmbeddingContract::Community1ResNet34 => GraphOptimizationLevel::Level3,
+    }
+}
+
+#[cfg(feature = "diarize")]
+fn embedding_fbank_features(
     samples: &[i16],
+    contract: EmbeddingContract,
 ) -> Result<ndarray::Array3<f32>, Box<dyn std::error::Error>> {
     use ndarray::Axis;
 
     let mut samples_f32 = zeroize::Zeroizing::new(vec![0.0; samples.len()]);
     knf_rs::convert_integer_to_float_audio(samples, &mut samples_f32);
-    for sample in samples_f32.iter_mut() {
-        *sample *= 32768.0;
+    if contract == EmbeddingContract::Community1ResNet34 {
+        for sample in samples_f32.iter_mut() {
+            *sample *= 32768.0;
+        }
     }
     Ok(knf_rs::compute_fbank(&samples_f32)?.insert_axis(Axis(0)))
 }
@@ -643,16 +672,8 @@ fn community_embedding_features(
 /// reloading the model on every turn.
 #[cfg(feature = "diarize")]
 pub struct SpeakerEmbeddingSession {
-    inner: SpeakerEmbeddingSessionInner,
-}
-
-#[cfg(feature = "diarize")]
-enum SpeakerEmbeddingSessionInner {
-    Legacy(pyannote_rs::EmbeddingExtractor),
-    Community1 {
-        session: ort::session::Session,
-        output_name: &'static str,
-    },
+    session: ort::session::Session,
+    info: &'static EmbeddingModelInfo,
 }
 
 #[cfg(feature = "diarize")]
@@ -668,30 +689,13 @@ impl SpeakerEmbeddingSession {
             )
             .into());
         }
-        match info.contract {
-            EmbeddingContract::LegacyCamPlusPlus => {
-                let extractor = pyannote_rs::EmbeddingExtractor::new(&model_path)?;
-                Ok(Self {
-                    inner: SpeakerEmbeddingSessionInner::Legacy(extractor),
-                })
-            }
-            EmbeddingContract::Community1ResNet34 => {
-                use ort::session::builder::GraphOptimizationLevel;
-
-                let session = ort::session::Session::builder()?
-                    .with_optimization_level(GraphOptimizationLevel::Level3)?
-                    .with_intra_threads(1)?
-                    .with_inter_threads(1)?
-                    .commit_from_file(&model_path)?;
-                validate_embedding_contract(&session, info)?;
-                Ok(Self {
-                    inner: SpeakerEmbeddingSessionInner::Community1 {
-                        session,
-                        output_name: info.output_name,
-                    },
-                })
-            }
-        }
+        let session = ort::session::Session::builder()?
+            .with_optimization_level(embedding_graph_optimization_level(info.contract))?
+            .with_intra_threads(1)?
+            .with_inter_threads(1)?
+            .commit_from_file(&model_path)?;
+        validate_embedding_contract(&session, info)?;
+        Ok(Self { session, info })
     }
 
     /// Compute one raw speaker embedding for a pre-normalized 16 kHz mono PCM window.
@@ -699,25 +703,22 @@ impl SpeakerEmbeddingSession {
         &mut self,
         window: &[i16],
     ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-        match &mut self.inner {
-            SpeakerEmbeddingSessionInner::Legacy(extractor) => {
-                Ok(extractor.compute(window)?.collect())
-            }
-            SpeakerEmbeddingSessionInner::Community1 {
-                session,
-                output_name,
-            } => {
-                use ort::value::Tensor;
+        use ort::value::Tensor;
 
-                let features = community_embedding_features(window)?;
-                let outputs = session.run(ort::inputs![Tensor::from_array(features)?])?;
-                let embedding = outputs
-                    .get(*output_name)
-                    .ok_or("embedding model output is missing")?
-                    .try_extract_tensor::<f32>()?;
-                Ok(embedding.1.to_vec())
-            }
-        }
+        let features = embedding_fbank_features(window, self.info.contract)?;
+        let outputs = match self.info.contract {
+            EmbeddingContract::LegacyCamPlusPlus => self
+                .session
+                .run(ort::inputs!["feats" => Tensor::from_array(features)?])?,
+            EmbeddingContract::Community1ResNet34 => self
+                .session
+                .run(ort::inputs!["fbank_features" => Tensor::from_array(features)?])?,
+        };
+        let embedding = outputs
+            .get(self.info.output_name)
+            .ok_or("embedding model output is missing")?
+            .try_extract_tensor::<f32>()?;
+        Ok(embedding.1.to_vec())
     }
 }
 
@@ -3852,9 +3853,8 @@ impl BoundedEmbeddingExtractor {
         model_path: &Path,
         info: &'static EmbeddingModelInfo,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        use ort::session::builder::GraphOptimizationLevel;
         let session = ort::session::Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_optimization_level(embedding_graph_optimization_level(info.contract))?
             .with_intra_threads(1)?
             .with_inter_threads(1)?
             .commit_from_file(model_path)?;
@@ -3867,17 +3867,9 @@ impl BoundedEmbeddingExtractor {
         samples: &[i16],
         options: &ort::session::run_options::RunOptions,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-        use ndarray::Axis;
         use ort::value::Tensor;
 
-        let mut samples_f32 = zeroize::Zeroizing::new(vec![0.0_f32; samples.len()]);
-        knf_rs::convert_integer_to_float_audio(samples, &mut samples_f32);
-        if self.info.contract == EmbeddingContract::Community1ResNet34 {
-            for sample in samples_f32.iter_mut() {
-                *sample *= 32768.0;
-            }
-        }
-        let features = knf_rs::compute_fbank(&samples_f32)?.insert_axis(Axis(0));
+        let features = embedding_fbank_features(samples, self.info.contract)?;
         let outputs = match self.info.contract {
             EmbeddingContract::LegacyCamPlusPlus => self.session.run_with_options(
                 ort::inputs!["feats" => Tensor::from_array(features)?],
@@ -6834,7 +6826,7 @@ mod tests {
         assert_eq!(embedding.filename, "wespeaker_en_voxceleb_CAM++.onnx");
         assert_eq!(
             crate::voice::model_version(&config),
-            "wespeaker_en_voxceleb_CAM++_v0.3"
+            "wespeaker_en_voxceleb_CAM++_v0.4"
         );
     }
 

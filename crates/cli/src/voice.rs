@@ -177,18 +177,44 @@ fn enroll(seconds: u64, config: &Config) -> Result<()> {
 
 fn status(config: &Config) -> Result<()> {
     let conn = open_voice_db()?;
+    let active_model_id = voice::model_version(config);
     let summaries = voice::list_voice_enrollments(&conn).map_err(|error| anyhow::anyhow!(error))?;
     let self_slug = config.identity.name.as_deref().map(voice::person_slug);
     let self_rows = summaries
         .iter()
         .filter(|summary| Some(&summary.person_slug) == self_slug.as_ref())
         .collect::<Vec<_>>();
+    let active_self_rows = self_rows
+        .iter()
+        .copied()
+        .filter(|summary| summary.model_id == active_model_id)
+        .collect::<Vec<_>>();
+    let stale_self_rows = self_rows
+        .iter()
+        .copied()
+        .filter(|summary| summary.model_id != active_model_id)
+        .collect::<Vec<_>>();
+    println!("Active embedding model: {active_model_id}");
     if let Some(name) = config.identity.name.as_deref() {
-        if self_rows.is_empty() {
-            println!("You ({name}) are not enrolled.");
+        if !active_self_rows.is_empty() {
+            println!("You ({name}) are enrolled for the active model.");
+            for summary in &active_self_rows {
+                print_summary(summary);
+            }
+        } else if !stale_self_rows.is_empty() {
+            println!(
+                "You ({name}) need to re-enroll for {active_model_id} (older profile(s) use a different model):"
+            );
+            for summary in &stale_self_rows {
+                print_summary(summary);
+            }
+            println!("Run `minutes voice enroll` to create an active voiceprint.");
         } else {
-            println!("You ({name}) are enrolled.");
-            for summary in &self_rows {
+            println!("You ({name}) are not enrolled.");
+        }
+        if !active_self_rows.is_empty() && !stale_self_rows.is_empty() {
+            println!("Older/inactive self profile(s):");
+            for summary in &stale_self_rows {
                 print_summary(summary);
             }
         }

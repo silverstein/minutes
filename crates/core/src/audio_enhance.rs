@@ -520,7 +520,8 @@ pub fn extract_target_speaker(
         return Err(EnhanceError::ModelMissing(model_path.to_path_buf()));
     }
 
-    let mut emb_session = TseEmbeddingSession::load(config)?;
+    let mut emb_session = crate::diarize::SpeakerEmbeddingSession::load(config)
+        .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
 
     // Voiceprint pre-gate: skip expensive separation on clean solo speech that
     // already strongly matches the enrolled user.
@@ -598,8 +599,12 @@ pub fn extract_target_speaker(
         // overlap-add synthesis.
         let s0_raw = &spk0_data[..orig_len];
         let s1_raw = &spk1_data[..orig_len];
-        let e0 = emb_session.extract_window(&f32_to_normalized_i16(s0_raw))?;
-        let e1 = emb_session.extract_window(&f32_to_normalized_i16(s1_raw))?;
+        let e0 = emb_session
+            .extract_window(&f32_to_normalized_i16(s0_raw))
+            .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
+        let e1 = emb_session
+            .extract_window(&f32_to_normalized_i16(s1_raw))
+            .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
 
         let c0 = crate::voice::cosine_similarity(&e0, target_embedding);
         let c1 = crate::voice::cosine_similarity(&e1, target_embedding);
@@ -684,31 +689,45 @@ pub fn extract_target_speaker(
 
 /// Resolve the local user's enrolled voiceprint embedding from `~/.minutes/voices.db`.
 ///
-/// Follows "Every Name, Right": matches `config.identity.name` first; falls back
-/// to the sole enrolled profile only when exactly one profile exists; abstains
-/// (`Ok(None)`) when ambiguous.
+/// Follows "Every Name, Right":
+/// - When `config.identity.name` is configured, matches ONLY that identity for
+///   the active embedding model and abstains (`Ok(None)`) if not found (never
+///   substituting another person's profile after a model version upgrade).
+/// - When `config.identity.name` is unset/blank, falls back to the sole enrolled
+///   profile only when exactly one active profile exists; abstains otherwise.
 pub fn load_enrolled_self_embedding(config: &Config) -> Result<Option<Vec<f32>>, EnhanceError> {
     let conn = crate::voice::open_db().map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
     let model_id = crate::voice::model_version(config);
     let profiles = crate::voice::list_active_profiles(&conn, model_id)
         .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
+    Ok(select_self_embedding_from_profiles(
+        &profiles,
+        config.identity.name.as_deref(),
+    ))
+}
+
+fn select_self_embedding_from_profiles(
+    profiles: &[crate::voice::ActiveProfile],
+    identity_name: Option<&str>,
+) -> Option<Vec<f32>> {
     if profiles.is_empty() {
-        return Ok(None);
+        return None;
     }
-    if let Some(identity_name) = config.identity.name.as_deref() {
-        let needle = identity_name.trim();
-        if !needle.is_empty() {
-            if let Some(found) = profiles.iter().find(|p| {
-                p.name.eq_ignore_ascii_case(needle) || p.person_slug.eq_ignore_ascii_case(needle)
-            }) {
-                return Ok(Some(found.embedding.clone()));
-            }
-        }
+    if let Some(needle) = identity_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle_slug = crate::voice::person_slug(needle);
+        return profiles
+            .iter()
+            .find(|p| {
+                p.name.eq_ignore_ascii_case(needle)
+                    || p.person_slug.eq_ignore_ascii_case(needle)
+                    || (!needle_slug.is_empty() && p.person_slug == needle_slug)
+            })
+            .map(|p| p.embedding.clone());
     }
     if profiles.len() == 1 {
-        return Ok(Some(profiles[0].embedding.clone()));
+        return Some(profiles[0].embedding.clone());
     }
-    Ok(None)
+    None
 }
 
 /// Best-effort voiceprint-gated TSE when `transcription.target_speaker_extraction`
@@ -761,78 +780,6 @@ pub fn try_extract_enrolled_target(samples_16k: &[f32], config: &Config) -> Opti
         Err(error) => {
             tracing::warn!(%error, "target speaker extraction failed; falling back to raw audio");
             None
-        }
-    }
-}
-
-/// Speaker embedding session for TSE window scoring.
-///
-/// For Legacy WeSpeaker CAM++, builds the ONNX session with
-/// `GraphOptimizationLevel::Disable` to avoid an ONNX Runtime 1.22
-/// Level1/Level3 optimizer bug on CAM++ segment pooling that corrupts
-/// embeddings for variable-length chunks (e.g., 1.5 s, 3.0 s, 5.0 s;
-/// tracked in bead `minutes-04fi`). Community-1 ResNet34 delegates to
-/// `SpeakerEmbeddingSession`.
-#[cfg(feature = "diarize")]
-enum TseEmbeddingSession {
-    CamPlusPlusSafe { session: ort::session::Session },
-    Shared(crate::diarize::SpeakerEmbeddingSession),
-}
-
-#[cfg(feature = "diarize")]
-impl TseEmbeddingSession {
-    fn load(config: &Config) -> Result<Self, EnhanceError> {
-        let diar_model = crate::diarize::diarization_model_for_config(config);
-        if diar_model.name == crate::diarize::DIARIZATION_MODEL_COMMUNITY_1 {
-            let shared = crate::diarize::SpeakerEmbeddingSession::load(config)
-                .map_err(|e| EnhanceError::Voiceprint(e.to_string()))?;
-            return Ok(Self::Shared(shared));
-        }
-        let emb_info = crate::diarize::embedding_model_for_config(config);
-        let model_path = config.diarization.model_path.join(emb_info.filename);
-        if !model_path.is_file() {
-            return Err(EnhanceError::ModelMissing(model_path));
-        }
-        let session = ort::session::Session::builder()
-            .map_err(|e| EnhanceError::Voiceprint(format!("embedding session builder: {e}")))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
-            .map_err(|e| EnhanceError::Voiceprint(format!("embedding opt level: {e}")))?
-            .with_intra_threads(1)
-            .map_err(|e| EnhanceError::Voiceprint(format!("embedding intra threads: {e}")))?
-            .with_inter_threads(1)
-            .map_err(|e| EnhanceError::Voiceprint(format!("embedding inter threads: {e}")))?
-            .commit_from_file(&model_path)
-            .map_err(|e| EnhanceError::Voiceprint(format!("load {}: {e}", model_path.display())))?;
-        Ok(Self::CamPlusPlusSafe { session })
-    }
-
-    fn extract_window(&mut self, window: &[i16]) -> Result<Vec<f32>, EnhanceError> {
-        match self {
-            Self::Shared(shared) => shared
-                .extract_window(window)
-                .map_err(|e| EnhanceError::Voiceprint(e.to_string())),
-            Self::CamPlusPlusSafe { session } => {
-                use ndarray::Axis;
-                use ort::value::Tensor;
-
-                let mut samples_f32 = vec![0.0f32; window.len()];
-                knf_rs::convert_integer_to_float_audio(window, &mut samples_f32);
-                let features = knf_rs::compute_fbank(&samples_f32)
-                    .map_err(|e| EnhanceError::Voiceprint(format!("fbank: {e}")))?
-                    .insert_axis(Axis(0));
-                let outputs = session
-                    .run(ort::inputs![
-                        "feats" => Tensor::from_array(features)
-                            .map_err(|e| EnhanceError::Voiceprint(format!("feats tensor: {e}")))?
-                    ])
-                    .map_err(|e| EnhanceError::Voiceprint(format!("cam++ run: {e}")))?;
-                let (_, emb) = outputs
-                    .get("embs")
-                    .ok_or_else(|| EnhanceError::Voiceprint("missing embs output".into()))?
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| EnhanceError::Voiceprint(format!("extract embs: {e}")))?;
-                Ok(emb.to_vec())
-            }
         }
     }
 }
@@ -1268,6 +1215,34 @@ mod tests {
         assert_eq!(passthrough, raw);
     }
 
+    #[test]
+    fn select_self_embedding_abstains_when_explicit_identity_lacks_active_profile() {
+        let guest = crate::voice::ActiveProfile {
+            person_slug: "alice-guest".into(),
+            name: "Alice Guest".into(),
+            model_id: "wespeaker_en_voxceleb_CAM++_v0.4".into(),
+            embedding: vec![0.1, 0.2, 0.3],
+            embedding_dim: 3,
+            sample_count: 1,
+        };
+        // Explicit identity configured as "Mat Silverstein" must NOT fall back to Alice.
+        assert!(select_self_embedding_from_profiles(
+            std::slice::from_ref(&guest),
+            Some("Mat Silverstein")
+        )
+        .is_none());
+        // Matching identity name or slug returns the profile.
+        assert_eq!(
+            select_self_embedding_from_profiles(std::slice::from_ref(&guest), Some("Alice Guest")),
+            Some(vec![0.1, 0.2, 0.3])
+        );
+        // Unset identity falls back when exactly one profile exists.
+        assert_eq!(
+            select_self_embedding_from_profiles(std::slice::from_ref(&guest), None),
+            Some(vec![0.1, 0.2, 0.3])
+        );
+    }
+
     #[cfg(feature = "diarize")]
     #[test]
     #[ignore = "requires local ONNX models and real-speech fixtures via MINUTES_ENHANCE_DOGFOOD_DIR"]
@@ -1419,14 +1394,37 @@ mod tests {
         assert!(verify_sha256(&mf_model, MOSSFORMER2_SS_SHA256).unwrap());
         let config = Config::default();
 
-        // Enroll target speaker from full held-out clean enrollment stem (spk_6930_0_16k.wav).
+        // Enroll target speaker through production `voice::embed_solo_samples`
+        // (3.0 s windows = T=298) and confirm clean cross-speaker separation
+        // against LibriSpeech speaker 260 (regression test for minutes-04fi).
         let enroll_path = root.join("fixtures/human_stems/spk_6930_0_16k.wav");
         assert!(enroll_path.is_file(), "missing held-out enrollment stem");
         let (_, enroll_samples) = read_wav(&enroll_path);
-        let mut probe_sess = TseEmbeddingSession::load(&config).unwrap();
-        let target_emb = probe_sess
-            .extract_window(&f32_to_normalized_i16(&enroll_samples))
-            .unwrap();
+        let (_, spk260_samples) = read_wav(&root.join("fixtures/human_stems/spk_260_0_16k.wav"));
+        let enroll_solo = crate::voice::embed_solo_samples(&enroll_samples, &config)
+            .expect("enroll speaker 6930 via voice::embed_solo_samples");
+        let clean_solo = crate::voice::embed_solo_samples(&clean_16k, &config)
+            .expect("embed clean target via voice::embed_solo_samples");
+        let spk260_solo = crate::voice::embed_solo_samples(&spk260_samples, &config)
+            .expect("embed interferer 260 via voice::embed_solo_samples");
+        let same_spk_cos =
+            crate::voice::cosine_similarity(&enroll_solo.embedding, &clean_solo.embedding);
+        let diff_spk_cos =
+            crate::voice::cosine_similarity(&enroll_solo.embedding, &spk260_solo.embedding);
+        println!(
+            "RUST voice::embed_solo_samples ({}): same_spk={:.4}, diff_spk={:.4}",
+            enroll_solo.model_id, same_spk_cos, diff_spk_cos
+        );
+        assert!(
+            same_spk_cos > 0.75,
+            "expected same-speaker solo cosine > 0.75, got {same_spk_cos:.4}"
+        );
+        assert!(
+            diff_spk_cos < 0.45,
+            "expected different-speaker solo cosine < 0.45, got {diff_spk_cos:.4}"
+        );
+        let target_emb = enroll_solo.embedding;
+        let mut probe_sess = crate::diarize::SpeakerEmbeddingSession::load(&config).unwrap();
 
         for (label, wav_path) in [
             ("clean_solo", audio_dir.join("target_clean_16k.wav")),

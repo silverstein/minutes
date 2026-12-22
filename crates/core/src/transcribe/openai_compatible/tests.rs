@@ -149,6 +149,7 @@ fn multipart_success_keeps_precise_segments_and_anonymous_filename() {
         let (mut config, audio) = fixture(root, 1);
         let (base, handle) = server(vec![(200, OK)], |_| {});
         config.transcription.openai_compatible_base_url = base;
+        config.save().unwrap();
         let result = super::super::transcribe_meeting(&audio, &config).unwrap();
         assert_eq!(result.segments[0].start, 0.125);
         assert_eq!(result.segments[0].end, 0.75);
@@ -179,6 +180,7 @@ fn chunk_limit_includes_multipart_and_offsets_use_source_samples() {
             prefix.len() + suffix.len() + 44 + 32000;
         let (base, handle) = server(vec![(200, OK), (200, OK)], |_| {});
         config.transcription.openai_compatible_base_url = base;
+        config.save().unwrap();
         let result = super::super::transcribe_meeting(&audio, &config).unwrap();
         assert_eq!(result.segments.len(), 2);
         assert_eq!(result.segments[1].start, 1.125);
@@ -320,6 +322,7 @@ fn survivor_stems_without_mov_use_capture_group_policy() {
             assert!(!survivor.with_extension("md").exists());
             let (base, handle) = server(vec![(200, OK)], |_| {});
             config.transcription.openai_compatible_base_url = base;
+            config.save().unwrap();
             let result = super::super::transcribe_meeting(&survivor, &config).unwrap();
             assert_eq!(result.segments[0].text, "hello from server");
             assert_eq!(handle.join().unwrap().len(), 1);
@@ -379,6 +382,59 @@ fn survivor_stems_keep_group_sensitivity_capture_and_corpus_checks() {
 }
 
 #[test]
+fn saved_meeting_stops_uploading_when_settings_change() {
+    for change in ["opt-out", "destination", "key"] {
+        with_remote_home(|root| {
+            let (mut config, audio) = fixture(root, 2);
+            let (prefix, suffix, _) = multipart_parts(&config).unwrap();
+            config.transcription.openai_compatible_max_upload_bytes =
+                prefix.len() + suffix.len() + 44 + 32000;
+            let (base, handle) = server(vec![(200, OK)], move |_| {
+                let mut live = Config::load_strict().unwrap();
+                match change {
+                    "opt-out" => live.transcription.engine = "whisper".into(),
+                    "destination" => live
+                        .transcription
+                        .openai_compatible_base_url
+                        .push_str("/other"),
+                    _ => live.transcription.openai_compatible_api_key_env = "OTHER_KEY".into(),
+                }
+                live.save().unwrap();
+            });
+            config.transcription.openai_compatible_base_url = base;
+            config.save().unwrap();
+            let error = super::super::transcribe(&audio, &config).unwrap_err();
+            assert!(
+                error.to_string().contains("remote settings changed"),
+                "{change}: {error}"
+            );
+            assert_eq!(handle.join().unwrap().len(), 1);
+        });
+    }
+}
+
+#[test]
+fn relative_paths_bind_to_the_same_active_and_archived_job() {
+    with_remote_home(|_| {
+        // Keep the process working directory unchanged for other test threads.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let _data = EnvOverride::set("MINUTES_DATA_DIR", &data);
+        let (config, job) = desktop_job(&data, 1, "http://127.0.0.1:8123/v1");
+        config.save().unwrap();
+        let relative = Path::new(dir.path().file_name().unwrap())
+            .join("jobs")
+            .join(Path::new(&job.audio_path).file_name().unwrap());
+        assert!(relative.is_relative());
+        authorize_audio(&relative, &config).unwrap();
+        crate::jobs::update_job_state(&job.id, |job| job.state = crate::jobs::JobState::Failed)
+            .unwrap()
+            .unwrap();
+        authorize_audio(&relative.with_extension("voice.wav"), &config).unwrap();
+    });
+}
+
+#[test]
 fn policy_is_rechecked_between_chunks() {
     with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 2);
@@ -391,6 +447,7 @@ fn policy_is_rechecked_between_chunks() {
             std::fs::write(&path, content.replace("normal", "restricted")).unwrap();
         });
         config.transcription.openai_compatible_base_url = base;
+        config.save().unwrap();
         let error = super::super::transcribe(&audio, &config)
             .unwrap_err()
             .to_string();
@@ -466,6 +523,7 @@ fn redirect_and_invalid_segments_fail_without_retry() {
         ] {
             let (base, handle) = server(vec![(status, response)], |_| {});
             config.transcription.openai_compatible_base_url = base;
+            config.save().unwrap();
             assert!(super::super::transcribe(&audio, &config).is_err());
             assert_eq!(handle.join().unwrap().len(), 1);
             assert!(audio.exists());
@@ -507,6 +565,7 @@ fn bearer_key_is_read_only_from_named_env_and_never_persisted_or_echoed() {
             |_| {},
         );
         config.transcription.openai_compatible_base_url = base;
+        config.save().unwrap();
         let result = super::super::transcribe(&audio, &config);
         assert!(
             result.is_err(),
@@ -903,6 +962,7 @@ fn no_speech_is_an_empty_source_and_other_stem_completes() {
         let (mut config, audio) = fixture(root, 1);
         let (base, handle) = server(vec![(200, r#"{"segments":[]}"#)], |_| {});
         config.transcription.openai_compatible_base_url = base;
+        config.save().unwrap();
         assert!(matches!(
             super::super::transcribe(&audio, &config),
             Err(TranscribeError::EmptyTranscript(_))

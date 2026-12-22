@@ -36,7 +36,7 @@ const document = {
     if (!elements.has(id)) {
       const classes = new Set();
       elements.set(id, {
-        id, value: '', hidden: false, textContent: '', handlers: {},
+        id, value: '', hidden: false, textContent: '', handlers: {}, dataset: {}, querySelector: () => null,
         classList: {
           toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
           contains(name) { return classes.has(name); },
@@ -54,22 +54,24 @@ const fields = [
   ['settings-transcription-upload-limit', 'openai_compatible_max_upload_bytes', '1234567'],
 ];
 const state = { live_transcript: { backend: 'inherit', resolved_backend: 'whisper', fallback_order: ['whisper'] }, transcription: { engine: 'whisper', resolved_engine: 'whisper', model: 'small' } };
-const renderBegin = html.indexOf('        const remoteTranscription =');
-const renderEnd = html.indexOf('        refreshParakeetInstall();', renderBegin);
-const modelBegin = html.indexOf('        const batchUsesWhisper =', renderEnd);
-const modelEnd = html.indexOf("        document.getElementById('settings-parakeet-section')", modelBegin);
-assert(renderBegin > 0 && renderEnd > renderBegin && modelEnd > modelBegin);
-const render = new Function('s', 'document', `
-  const resolvedBatchEngine = s.transcription.resolved_engine;
-  const engineDetail = {};
-  ${html.slice(renderBegin, renderEnd)}
-  ${html.slice(modelBegin, modelEnd)}
-`);
-const renderSettings = async () => render(state, document);
+const renderBegin = html.indexOf('    function renderTranscriptionEngine(');
+const renderEnd = html.indexOf('    async function loadSettings()', renderBegin);
+const fieldsBegin = html.indexOf('        renderTranscriptionEngine(s, true);', renderEnd);
+const fieldsEnd = html.indexOf("        document.getElementById('settings-whisper-model').value", fieldsBegin);
+assert(renderBegin > 0 && renderEnd > renderBegin && fieldsEnd > fieldsBegin);
+const renderTranscriptionEngine = new Function('document', 'describeLiveBackendSelection', 'settingsSelectOption',
+  'refreshParakeetInstall', 'renderParakeetSettingsStatus', `${html.slice(renderBegin, renderEnd)}
+return renderTranscriptionEngine;`)(
+  document, describe, () => null, () => {}, () => {},
+);
+const render = new Function('s', 'document', 'renderTranscriptionEngine', html.slice(fieldsBegin, fieldsEnd));
+const renderSettings = async () => render(state, document, renderTranscriptionEngine);
 const calls = [];
 const toasts = [];
+let rejectEngine = false;
 const invoke = async (command, args) => {
   if (command === 'cmd_get_settings') return state;
+  if (args.key === 'engine' && rejectEngine) throw new Error('Engine save failed');
   if (args.value === 'bad-url') throw new Error('Invalid URL');
   if (args.key === 'openai_compatible_base_url') {
     state.transcription.openai_compatible_api_key_env = '';
@@ -84,8 +86,8 @@ const invoke = async (command, args) => {
 const handlerBegin = html.indexOf('    let remoteSave =', html.indexOf('    // Settings change handlers'));
 const handlerEnd = html.indexOf("    document.getElementById('settings-parakeet-model').addEventListener", handlerBegin);
 assert(handlerBegin > 0 && handlerEnd > handlerBegin);
-new Function('document', 'invoke', 'loadSettings', 'checkSetup', 'showActionToast', 'describeLiveBackendSelection', html.slice(handlerBegin, handlerEnd))(
-  document, invoke, renderSettings, async () => {}, (msg, options) => toasts.push([msg, options]), describe,
+new Function('document', 'invoke', 'loadSettings', 'checkSetup', 'showActionToast', 'renderTranscriptionEngine', html.slice(handlerBegin, handlerEnd))(
+  document, invoke, renderSettings, async () => {}, (msg, options) => toasts.push([msg, options]), renderTranscriptionEngine,
 );
 const change = async (id, value) => {
   const element = document.getElementById(id);
@@ -123,4 +125,23 @@ await change('settings-transcription-base-url', 'bad-url');
 assert.equal(toasts.at(-1)[1].tone, 'error');
 assert.equal(document.getElementById('settings-transcription-base-url').value, 'https://other.invalid/v1');
 assert.equal(model.value, 'typing');
+const rejectedUrl = change('settings-transcription-base-url', 'bad-url');
+const queuedKey = change('settings-transcription-key-env', 'OTHER_PROVIDER');
+await Promise.all([rejectedUrl, queuedKey]);
+assert.equal(state.transcription.openai_compatible_api_key_env, '', 'do not save a key against a rejected destination');
+assert.equal(document.getElementById('settings-transcription-key-env').value, '');
+assert.match(toasts.at(-1)[0], /key/i);
+await change('settings-transcription-key-env', 'RECONFIRMED_KEY');
+assert.equal(state.transcription.openai_compatible_api_key_env, 'RECONFIRMED_KEY');
+rejectEngine = true;
+const count = toasts.length;
+await change('settings-transcription-engine', 'whisper');
+assert.equal(toasts.length, count + 1);
+assert.equal(toasts.at(-1)[1].tone, 'error');
+assert.equal(document.getElementById('settings-transcription-engine').value, 'openai-compatible');
+assert.equal(document.getElementById('settings-remote-transcription').hidden, false);
+rejectEngine = false;
+await change('settings-transcription-engine', 'whisper');
+assert.equal(model.value, 'typing', 'switching engine must preserve edits');
+assert.equal(document.getElementById('settings-remote-transcription').hidden, true);
 console.log('Remote Settings behavior: engine switching, all four setter calls, reload persistence, batch-model visibility, and switching back pass (mock IPC).');

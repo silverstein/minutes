@@ -202,6 +202,7 @@ fn job_policy_path(id: &str) -> Option<std::path::PathBuf> {
 
 impl AudioPolicy {
     fn reauthorize(&self, config: &Config) -> Result<(), TranscribeError> {
+        check_current_destination(config)?;
         let valid = match self {
             Self::Meeting(snapshot) => snapshot.reauthorize_exact(config, false).is_ok(),
             Self::Job {
@@ -209,7 +210,6 @@ impl AudioPolicy {
                 content,
                 meeting,
             } => {
-                check_current_destination(config)?;
                 let current = path
                     .file_stem()
                     .and_then(|id| id.to_str())
@@ -258,15 +258,17 @@ pub(super) fn authorize_audio(
     // Only exact job audio (including its named stems) can use a job policy.
     // Unknown job metadata must never fall through to a nearby Markdown file.
     let jobs_dir = crate::jobs::jobs_dir();
-    let in_jobs = audio.parent().is_some_and(|parent| {
-        parent == jobs_dir
-            || parent
-                .canonicalize()
-                .ok()
-                .zip(jobs_dir.canonicalize().ok())
-                .is_some_and(|(a, b)| a == b)
-    });
-    if in_jobs {
+    let in_jobs = |path: &Path| {
+        path.parent().is_some_and(|parent| {
+            parent == jobs_dir
+                || parent
+                    .canonicalize()
+                    .ok()
+                    .zip(jobs_dir.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b)
+        })
+    };
+    if in_jobs(audio) {
         let stem = audio.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let id = stem
             .strip_suffix(".voice")
@@ -279,13 +281,16 @@ pub(super) fn authorize_audio(
         let job: crate::jobs::ProcessingJob = serde_json::from_slice(&content)
             .map_err(|_| failed("egress policy refused: job policy is malformed"))?;
         let original = Path::new(&job.audio_path);
-        let matches_audio = [
-            original.to_path_buf(),
-            original.with_extension("voice.wav"),
-            original.with_extension("system.wav"),
-        ]
-        .iter()
-        .any(|p| p == audio);
+        // Compare directories by identity after checking the actual input and
+        // sibling stems above. Never resolve a symlink in the filename itself.
+        let matches_audio = in_jobs(original)
+            && [
+                original.to_path_buf(),
+                original.with_extension("voice.wav"),
+                original.with_extension("system.wav"),
+            ]
+            .iter()
+            .any(|p| p.file_name() == audio.file_name());
         if job.id != id || !matches_audio {
             return Err(failed(
                 "egress policy refused: job audio binding does not match",

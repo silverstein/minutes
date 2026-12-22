@@ -115,3 +115,37 @@ test("compile:dry passes clean generated skills and rejects drift", async (t) =>
   assert.match(drifted.stdout, /"status":"drift"/);
   assert.match(drifted.stdout, /minutes-fixture\/SKILL\.md/);
 });
+
+test("portable hosts rewrite Claude-only AskUserQuestion and emit global Skill Path fallbacks", async () => {
+  const { renderSkillForHost } = await import("./render.js");
+  const { getHostConfig } = await import("../hosts/index.js");
+  const skill = {
+    id: "minutes-portable-test",
+    sourceDir: "/tmp/minutes-portable-test",
+    sourcePath: "/tmp/minutes-portable-test/skill.md",
+    frontmatter: {
+      name: "minutes-portable-test",
+      description: "Test skill for portable host rendering.",
+      triggers: ["test portable host"],
+      user_invocable: true,
+      assets: {
+        scripts: ["scripts/run.sh"],
+        templates: [],
+        references: [],
+      },
+    },
+    body: 'Run `bash "${CLAUDE_PLUGIN_ROOT}/skills/minutes-portable-test/scripts/run.sh"` then ask via AskUserQuestion.\n',
+  };
+
+  const claude = renderSkillForHost(skill, getHostConfig("claude"));
+  assert.match(claude.body, /AskUserQuestion/);
+  assert.doesNotMatch(claude.body, /## Skill Path/);
+
+  for (const host of ["codex", "opencode"] as const) {
+    const rendered = renderSkillForHost(skill, getHostConfig(host));
+    assert.doesNotMatch(rendered.body, /AskUserQuestion/);
+    assert.match(rendered.body, /ask the user directly/);
+    assert.match(rendered.body, /## Skill Path/);
+    assert.match(rendered.body, /git rev-parse --show-toplevel 2>\/dev\/null \|\| true/);
+  }
+});

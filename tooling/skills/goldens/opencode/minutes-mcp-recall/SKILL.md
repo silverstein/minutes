@@ -6,10 +6,17 @@ compatibility: opencode
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.opencode/skills"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.opencode/skills" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.opencode/skills"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.config/opencode/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-mcp-recall"
 ```
 
@@ -33,6 +40,9 @@ table does not cover the request.
 | "What do I still owe?" or "Who owes me?" | `track_commitments` |
 | "What is my history with this person?" | `get_person_profile` or `relationship_map` |
 | "Have I contradicted myself?" or "Which decisions are stale?" | `consistency_report` |
+| "Lint my Markdown wiki citations against meeting truth." | `consistency_report` with `wiki_dir` |
+| "Did Whisper mishear any names, prices, or commitments in this meeting?" | `get_acoustic_doubts` (read-only) |
+| "Pull the exact audio clip around 01:25–01:45 to verify what was said." | `extract_audio_clip` (after `get_acoustic_doubts` or a known timestamp) |
 | Broad research across many meetings | `research_topic` |
 
 ## Tool-name prefix by host
@@ -52,6 +62,7 @@ Apply the same prefix rule to every tool in the decision table and tool map.
 - Do not call `read_live_transcript` without a cursor after one is available.
   Replaying the whole transcript wastes tokens and duplicates content already
   in context.
+- Do not call `extract_audio_clip` speculatively on wide ranges or before checking `get_acoustic_doubts`. Inspect doubted spans first so you clip only the short window that matters.
 - Do not use capture, dictation, processing, annotation, or speaker-mutation
   tools for a recall question.
 

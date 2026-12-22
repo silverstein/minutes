@@ -6,10 +6,17 @@ compatibility: opencode
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.opencode/skills"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.opencode/skills" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.opencode/skills"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.config/opencode/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-tag"
 ```
 
@@ -47,7 +54,7 @@ Pick the most recent. If ambiguous, ask once.
 
 If the user already named the outcome in their message ("tag that as a win"), use it directly. Don't ask again — they already told you.
 
-If they haven't, ask via AskUserQuestion with these standard options:
+If they haven't, ask the user directly with these standard options:
 
 - **won** — got the outcome you wanted (deal closed, decision made, agreement reached)
 - **lost** — didn't get what you wanted (deal lost, idea rejected, no decision)

@@ -5,10 +5,19 @@ description: Start or stop recording a meeting, call, or voice memo. Use this wh
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-record"
 ```
 
@@ -27,7 +36,7 @@ minutes record
 minutes record --title "Weekly standup with Alex"
 ```
 
-The process runs in the foreground. It captures audio from whatever input device is active — the built-in MacBook mic for in-person conversations, or a BlackHole virtual audio device for system audio (Zoom, Meet, Teams calls).
+The process runs in the foreground. For in-person conversations it captures from the active microphone; for Zoom, Google Meet, Teams, or Slack calls on macOS 14.2+, pass `--call` (`minutes record --call`) or use the Desktop app to capture both microphone and system audio natively via Core Audio Tap (no virtual driver required).
 
 **Stop recording:**
 ```bash
@@ -86,7 +95,7 @@ send users through the Parakeet setup guide as a recording prerequisite.
 - **"model not found"** → Run `minutes setup --model small`. This is the most common first-run error.
 - **"already recording"** → Run `minutes stop` first, or `minutes status` to check. If the PID file is stale (process crashed), `minutes stop` will clean it up.
 - **No audio captured / empty transcript** → Check that the right input device is selected in System Settings > Sound. On MacBooks, the default mic works for in-person conversations but won't capture system audio.
-- **For Zoom/Meet/Teams audio** → You need BlackHole to capture system audio. See `references/audio-devices.md` in this skill folder for the full setup guide.
+- **For Zoom/Meet/Teams audio** → Use `minutes record --call` (native Core Audio Tap on macOS 14.2+, no virtual driver required) or the Minutes Desktop app. For older macOS or custom loopback routing, see `references/audio-devices.md` for BlackHole setup.
 - **Recording runs but transcription is garbage** → The `tiny` model is fast but low quality. Upgrade to `small` or `medium` for real meetings: `minutes setup --model small`.
 - **"permission denied" on output file** → Output files are `0600` (owner-only). This is intentional — transcripts contain sensitive content. Don't chmod them to be world-readable.
 - **Long meetings (>2 hours)** → Transcription time scales with duration. A 2-hour meeting with the `small` model takes ~3-5 minutes on Apple Silicon. The `tiny` model is ~4x faster but much less accurate.

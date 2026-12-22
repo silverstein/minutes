@@ -71,6 +71,16 @@ If the meeting has a `speaker_map:` field in frontmatter, check the confidence l
 
 This nudge is brief (one line) — don't make it a blocker.
 
+### Phase 2c: Acoustic doubt check (high-stakes calls)
+
+When the meeting contains high-stakes commitments, pricing/numbers, or unfamiliar proper names, run a read-only acoustic doubt scan before locking decisions into follow-ups or a wiki:
+
+```bash
+minutes clip "<exact path>" --doubt --json
+```
+
+(Or call `get_acoustic_doubts` over MCP.) If high-stakes doubted spans are returned, surface the top 1–3 with their exact `minutes clip` verification command (or `extract_audio_clip`) so the user can verify wording directly from audio instead of trusting an uncertain ASR token. Skip silently if zero spans are flagged or audio is no longer retained.
+
 ### Phase 3: Check for matching prep
 
 Look for a prep file that matches this meeting:
@@ -199,7 +209,7 @@ End with three beats:
    "Send Alex the pricing doc tonight while the conversation is fresh."
    "Update the roadmap doc with today's Q2 timeline change."
 
-3. **Next skill nudge** — "At the end of the week, run `/minutes-weekly` to see how all your meetings connect and what still needs attention."
+3. **Next skill nudge** — If the user maintains a Markdown wiki citing meetings (`minutes://`), suggest `minutes consistency --wiki <wiki-dir>` (or `/minutes-lint`) to verify new/updated citations; otherwise suggest `/minutes-weekly` at the end of the week.
 
 ## Gotchas
 

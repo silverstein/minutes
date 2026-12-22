@@ -117,15 +117,28 @@ function applyHostFrontmatter(
   return `${lines.join("\n")}\n\n`;
 }
 
+function rewriteHostInteractions(body: string, host: HostConfig): string {
+  if (host.name !== "codex" && host.name !== "opencode") return body;
+  return body
+    .replaceAll("ask the user via AskUserQuestion", "ask the user directly")
+    .replaceAll("Ask the user via AskUserQuestion", "Ask the user directly")
+    .replaceAll("ask via AskUserQuestion", "ask the user directly")
+    .replaceAll("Ask via AskUserQuestion", "Ask the user directly")
+    .replaceAll("Present via AskUserQuestion", "Present the options and ask the user")
+    .replaceAll("Use AskUserQuestion", "Ask the user directly")
+    .replaceAll("using AskUserQuestion", "directly with concise options")
+    .replaceAll("from their AskUserQuestion answers", "from their answers")
+    .replaceAll("→ AskUserQuestion to pick", "→ ask the user to pick");
+}
+
 function makeSkillRootNote(host: HostConfig, skillName: string): string {
-  const root =
-    host.name === "codex"
-      ? ".agents/skills/minutes"
-      : host.name === "opencode"
-        ? ".opencode/skills"
-        : null;
-  if (!root) return "";
-  return `## Skill Path\n\nBefore running helper scripts or opening bundled references, set:\n\n\`\`\`bash\nexport MINUTES_SKILLS_ROOT=\"$(git rev-parse --show-toplevel)/${root}\"\nexport MINUTES_SKILL_ROOT=\"$MINUTES_SKILLS_ROOT/${skillName}\"\n\`\`\`\n\n`;
+  if (host.name === "codex") {
+    return `## Skill Path\n\nBefore running helper scripts or opening bundled references, resolve where this skill pack is installed:\n\n\`\`\`bash\nif [ -z "\${MINUTES_SKILLS_ROOT:-}" ]; then\n  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"\n  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then\n    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"\n  elif [ -d "$HOME/.agents/skills/minutes" ]; then\n    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"\n  else\n    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"\n  fi\nfi\nexport MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/${skillName}"\n\`\`\`\n\n`;
+  }
+  if (host.name === "opencode") {
+    return `## Skill Path\n\nBefore running helper scripts or opening bundled references, resolve where this skill pack is installed:\n\n\`\`\`bash\nif [ -z "\${MINUTES_SKILLS_ROOT:-}" ]; then\n  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"\n  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.opencode/skills" ]; then\n    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.opencode/skills"\n  else\n    export MINUTES_SKILLS_ROOT="$HOME/.config/opencode/skills"\n  fi\nfi\nexport MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/${skillName}"\n\`\`\`\n\n`;
+  }
+  return "";
 }
 
 function makeOpenCodeCommand(skill: CanonicalSkillSource, host: HostConfig): {
@@ -156,9 +169,12 @@ export function renderSkillForHost(
   host: HostConfig,
 ): CompiledSkillArtifact {
   const override = skill.frontmatter.host_overrides?.[host.name];
-  const rewrittenBody = rewriteSkillScopedAssetPaths(
-    rewritePaths(skill.body.trimStart(), host),
-    skill,
+  const rewrittenBody = rewriteHostInteractions(
+    rewriteSkillScopedAssetPaths(
+      rewritePaths(skill.body.trimStart(), host),
+      skill,
+      host,
+    ),
     host,
   );
   const extraNotes = override?.extra_notes?.trim();

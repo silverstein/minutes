@@ -251,7 +251,7 @@
     "displayName": "Minutes Lint",
     "category": "Knowledge",
     "shortDescription": "Health-check your meeting knowledge for contradictions, stale commitments, and decision conflicts.",
-    "description": "Health-check your meeting knowledge for contradictions, stale commitments, and decision conflicts. Use when the user asks \"any conflicts in my meetings\", \"check for stale action items\", \"lint my meetings\", \"consistency check\", \"are there contradictions\", or wants to audit their decision history.",
+    "description": "Health-check your meeting knowledge for contradictions, stale commitments, decision conflicts, and Markdown wiki `minutes://` provenance drift. Use when the user asks \"any conflicts in my meetings\", \"check for stale action items\", \"lint my meetings\", \"lint my wiki\", \"check wiki citations\", \"consistency check\", \"are there contradictions\", or wants to audit their decision history.",
     "bestFor": "Audit meeting memory for contradictions, stale commitments, and decision conflicts.",
     "example": "/minutes-lint",
     "triggers": [

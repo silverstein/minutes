@@ -1,6 +1,6 @@
 ---
 name: minutes-lint
-description: Health-check your meeting knowledge for contradictions, stale commitments, and decision conflicts. Use when the user asks "any conflicts in my meetings", "check for stale action items", "lint my meetings", "consistency check", "are there contradictions", or wants to audit their decision history.
+description: Health-check your meeting knowledge for contradictions, stale commitments, decision conflicts, and Markdown wiki `minutes://` provenance drift. Use when the user asks "any conflicts in my meetings", "check for stale action items", "lint my meetings", "lint my wiki", "check wiki citations", "consistency check", "are there contradictions", or wants to audit their decision history.
 ---
 
 # /minutes-lint
@@ -19,6 +19,7 @@ this agent workflow by default and must never be described as absent evidence.
    Optional filters:
    - `--owner <name>` — limit to commitments assigned to a specific person
    - `--stale-after-days <N>` — change the staleness threshold (default: 7)
+   - `--wiki <path>` — read-only deterministic provenance lint of a Markdown wiki directory against authorized meetings (checks `missing_source`, `ambiguous_source`, `revision_drifted`, `timestamp_out_of_range`, `speaker_mismatch`, `quote_not_found`, `decision_superseded`, and `stale_cited_commitment`; add `--fail-on-error` for CI/hooks). Over MCP, call `consistency_report` with `wiki_dir`.
 
 2. **Parse the JSON output** and present it as readable markdown.
 
@@ -57,6 +58,13 @@ For each stale item, show:
 - [ ] **@{who}**: {task} (due {due_date}, {age_days} days overdue)
   - Last discussed: *{meeting title}* ({date})
 ```
+
+### Wiki Provenance Findings (when `--wiki` / `wiki_dir` is used)
+
+If `wiki_provenance` is present in the JSON output:
+- Always check `scan_truncated` and `files_skipped` first — if either is non-zero/true, report clearly that the wiki scan was incomplete instead of claiming a clean bill of health.
+- Group findings by severity (`error`, `warning`, `info`) showing `wiki_file:line`, `kind`, `detail`, and the exact `remediation` command (often a surgical `minutes clip` command to verify disputed audio).
+- Never point `--wiki` at the meetings directory itself or at `~/.minutes/restricted/` (both fail closed).
 
 ### Clean bill of health
 

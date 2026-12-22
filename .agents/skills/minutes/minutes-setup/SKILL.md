@@ -5,10 +5,19 @@ description: Guided first-time setup for Minutes — download whisper model, cre
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-setup"
 ```
 
@@ -27,19 +36,28 @@ bash "$MINUTES_SKILLS_ROOT/minutes-verify/scripts/verify-setup.sh"
 
 Skip any steps that already pass.
 
-### 2. Build the binary (if needed)
+### 2. Install Minutes (if missing)
 
-```bash
-cd ~/Sites/minutes
-export CXXFLAGS="-I$(xcrun --show-sdk-path)/usr/include/c++/v1"
-cargo build --release
-```
+Choose the install method that fits the user's machine:
 
-The binary lands at `target/release/minutes`. The user should add it to their PATH or create a symlink.
+- **macOS Desktop app (includes bundled CLI & native call capture):**
+  ```bash
+  brew install --cask silverstein/tap/minutes
+  ```
+- **Standalone CLI (macOS Homebrew or cross-platform Cargo):**
+  ```bash
+  brew install silverstein/tap/minutes
+  # or:
+  cargo install minutes-cli
+  ```
+- **MCP Server (for Claude Desktop, Codex, Cursor, OpenCode):**
+  ```bash
+  npx -y minutes-mcp
+  ```
 
-### 3. Download a whisper model
+### 3. Download speech & optional audio models
 
-Ask the user which quality level they want using AskUserQuestion:
+Ask the user which Whisper quality level they want directly with concise options:
 
 | Model | Size | Speed | Quality | Best for |
 |-------|------|-------|---------|----------|
@@ -53,23 +71,23 @@ Then run:
 minutes setup --model <chosen-model>
 ```
 
+**Optional SOTA audio add-ons (ask if the user wants them):**
+- **Offline speaker diarization (~34 MB):** `minutes setup --diarization`
+- **Live 1.04s streaming diarization (`Sortformer v2.1-LL`, ~469 MB):** `minutes setup --diarization --model sortformer-ll`
+- **Neural speech enhancement (`DeepFilterNet3-ONNX`, 8.6 MB, MIT):** `minutes setup --enhance`
+- **Voiceprint-gated target speaker extraction (`MossFormer2-SS-16K` INT8, ~91 MB):** `minutes setup --enhance --model mossformer2-tse` (or `--enhance --model all`)
+
 ### 4. Create directories
 
 ```bash
 mkdir -p ~/meetings/memos
 ```
 
-### 5. Audio input (if recording calls)
+### 5. Audio input & call capture
 
-For in-person conversations, the built-in mic works fine. For Zoom/Meet/Teams:
-
-1. Install BlackHole: `brew install blackhole-2ch`
-2. Open Audio MIDI Setup (Spotlight → "Audio MIDI Setup")
-3. Create a Multi-Output Device combining speakers + BlackHole
-4. Set the Multi-Output Device as system output
-5. Set BlackHole as Minutes' input (or system default input)
-
-See `minutes-record/references/audio-devices.md` for the full guide.
+- **In-person conversations:** The built-in microphone works out of the box.
+- **Zoom / Google Meet / Teams / Slack Huddles on macOS 14.2+:** Minutes captures both your microphone and system call audio **natively** via Core Audio Tap / ScreenCaptureKit (`minutes record --call` or the Desktop app) — no virtual audio driver needed. Grant Microphone and Screen/System Audio Recording permission when macOS prompts.
+- **Optional fallback (older macOS or custom routing):** BlackHole 2ch (`brew install blackhole-2ch` + Multi-Output Device in Audio MIDI Setup). See `minutes-record/references/audio-devices.md` if needed.
 
 ### 6. Verify
 
@@ -90,7 +108,7 @@ Check the output file exists in `~/meetings/` and has a transcript.
 
 ## Gotchas
 
-- **macOS 26 (Tahoe) requires CXXFLAGS** — The whisper.cpp build needs the C++ include path set explicitly. This is a known Apple SDK issue.
 - **First model download can be slow** — The `small` model is 466 MB. On slow connections, `tiny` is a good starting point (75 MB).
-- **BlackHole setup is the hardest part** — Most users struggle with the Audio MIDI Setup step. Offer to walk through it if they get stuck.
+- **Use the Desktop Readiness Center for macOS TCC permissions** — Shell-context checks can disagree with the signed `Minutes.app` permission identity.
+- **Voiceprint re-enrollment after v0.46.0** — If the user previously enrolled a Legacy CAM++ voiceprint before v0.46.0, run `minutes voice status` to check if it is flagged as stale (`v0.3`) and re-enroll cleanly under `v0.4`.
 

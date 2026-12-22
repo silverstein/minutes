@@ -13,17 +13,20 @@ npm install minutes-sdk
 ## Quick start
 
 ```typescript
-import { listMeetings, searchMeetings, findOpenActions } from 'minutes-sdk';
+import { defaultDir, listMeetings, searchMeetings, findOpenActions } from 'minutes-sdk';
+
+// ~/meetings, or MEETINGS_DIR when it is set
+const dir = defaultDir();
 
 // List recent meetings
-const meetings = await listMeetings('~/meetings');
+const meetings = await listMeetings(dir);
 // → [{ frontmatter: { title, date, action_items, decisions, ... }, body, path }]
 
 // Search policy-authorized meetings within the supported corpus bounds
-const results = await searchMeetings('~/meetings', 'pricing strategy');
+const results = await searchMeetings(dir, 'pricing strategy');
 
 // Find open action items
-const actions = await findOpenActions('~/meetings', 'alex');
+const actions = await findOpenActions(dir, 'alex');
 // → [{ path: '...', item: { assignee: 'alex', task: '...', status: 'open' } }]
 ```
 
@@ -36,7 +39,7 @@ through `SDK_MEETING_RESULT_MAX` (10,000). Restricted meetings are excluded by
 default; pass `{ includeRestricted: true }` only for an explicit override.
 
 ```typescript
-const meetings = await listMeetings('~/meetings', 50);
+const meetings = await listMeetings(defaultDir(), 50);
 ```
 
 ### `searchMeetings(dir, query, limit?, options?)`
@@ -63,7 +66,7 @@ does not authorize reading or playing any inferred audio file. Changing source
 bytes invalidates segment IDs. Restricted stubs contain no evidence identifiers.
 
 ```typescript
-const results = await searchMeetings('~/meetings', 'Q2 roadmap');
+const results = await searchMeetings(defaultDir(), 'Q2 roadmap');
 ```
 
 ### `getDecisionHistory(dir, options?)`
@@ -106,7 +109,9 @@ or out-of-root paths return `null`. A restricted meeting returns a path-free
 logged override.
 
 ```typescript
-const meeting = await getMeeting('~/meetings/2026-03-24-planning.md');
+import { join } from 'node:path';
+
+const meeting = await getMeeting(join(defaultDir(), '2026-03-24-planning.md'));
 if (!meeting) {
   console.log('Meeting unavailable');
 } else if (meeting.restricted_stub) {
@@ -124,9 +129,9 @@ default to that hard cap. Restricted meetings are excluded unless
 `options.includeRestricted` is explicitly set.
 
 ```typescript
-const allOpen = await findOpenActions('~/meetings');
-const mine = await findOpenActions('~/meetings', 'mat');
-const firstTen = await findOpenActions('~/meetings', undefined, { limit: 10 });
+const allOpen = await findOpenActions(defaultDir());
+const mine = await findOpenActions(defaultDir(), 'mat');
+const firstTen = await findOpenActions(defaultDir(), undefined, { limit: 10 });
 ```
 
 ### `getPersonProfile(dir, name, options?)`
@@ -137,7 +142,7 @@ The three returned collections are independently bounded. Use `meetingLimit`,
 exported 1,000-item cap. `includeRestricted` defaults to false.
 
 ```typescript
-const profile = await getPersonProfile('~/meetings', 'alex');
+const profile = await getPersonProfile(defaultDir(), 'alex');
 // → { name, meetings: [...], openActions: [...], topics: ['pricing', 'api'] }
 ```
 
@@ -193,13 +198,13 @@ const meeting = parseFrontmatter(markdownString, '/path/to/file.md');
 ```typescript
 import { tool } from 'ai';
 import { z } from 'zod';
-import { searchMeetings } from 'minutes-sdk';
+import { defaultDir, searchMeetings } from 'minutes-sdk';
 
 const meetingSearch = tool({
   description: 'Search past meeting transcripts and decisions',
-  parameters: z.object({ query: z.string() }),
+  inputSchema: z.object({ query: z.string() }),
   execute: async ({ query }) => {
-    const results = await searchMeetings('~/meetings', query, 5);
+    const results = await searchMeetings(defaultDir(), query, 5);
     return results.map(m => ({
       title: m.frontmatter.title,
       date: m.frontmatter.date,
@@ -214,13 +219,13 @@ const meetingSearch = tool({
 
 ```typescript
 import { DynamicTool } from '@langchain/core/tools';
-import { searchMeetings } from 'minutes-sdk';
+import { defaultDir, searchMeetings } from 'minutes-sdk';
 
 const meetingTool = new DynamicTool({
   name: 'search_meetings',
   description: 'Search meeting transcripts for decisions and context',
   func: async (query) => {
-    const results = await searchMeetings('~/meetings', query, 5);
+    const results = await searchMeetings(defaultDir(), query, 5);
     return JSON.stringify(results.map(m => ({
       title: m.frontmatter.title,
       date: m.frontmatter.date,

@@ -55,10 +55,10 @@ npm install minutes-sdk
 ```
 
 ```typescript
-import { listMeetings, searchMeetings, parseFrontmatter } from "minutes-sdk";
+import { defaultDir, listMeetings, searchMeetings, parseFrontmatter } from "minutes-sdk";
 
-const meetings = await listMeetings("~/meetings", 20);
-const results = await searchMeetings("~/meetings", "pricing");
+const meetings = await listMeetings(defaultDir(), 20);
+const results = await searchMeetings(defaultDir(), "pricing");
 ```
 
 **Built with:** Rust, [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (transcription), [pyannote-rs](https://github.com/pdeljanov/pyannote-rs) (speaker diarization), [Silero VAD](https://github.com/snakers4/silero-vad) (voice activity detection), [hound](https://github.com/ruuda/hound) (bounded WAV decoding), [cpal](https://github.com/RustAudio/cpal) (audio capture), [Tauri v2](https://v2.tauri.app/) (desktop app), [ureq](https://github.com/algesten/ureq) (HTTP), and [ffmpeg](https://ffmpeg.org/) (bounded compressed-audio decoding).

@@ -85,20 +85,23 @@ Opening the assistant Terminal automatically exposes the bundled Minutes skills,
 including `/minutes-brief`, `/minutes-prep`, `/minutes-search`, and
 `/minutes-weekly`. No marketplace installation is required inside the app.
 
-Minutes refreshes a managed project-skill directory at
-`~/.minutes/assistant/.minutes-skill-pack/.claude/skills` from the generated
-portable pack, including its scripts and references. It passes the pack's root
-to Claude Code with `--add-dir`. Helpers resolve from the assistant workspace's
-`.agents/skills/minutes` mirror. Your workspace and global `.claude` settings,
-custom skills, and legacy configuration symlinks remain user-owned.
+Minutes installs the skills in `~/.minutes/assistant/.claude/skills`, so they
+also load when you run `claude` yourself in `~/.minutes/assistant`, or in a
+shell tab. Each installed skill contains a `.minutes-managed` file. Minutes
+updates or removes only skills with that marker; delete the marker to keep your
+own edited copy. Your other skills and your global `.claude` stay untouched.
+Helpers resolve from the workspace's `.agents/skills/minutes` mirror.
 
-This uses Claude Code's documented [additional-directory skill discovery](https://code.claude.com/docs/en/skills#load-skills-from-a-directory-outside-the-project).
-The pack does not register another MCP server or enable plugin hooks. Private
+If `.claude` or `.claude/skills` is a symlink, Minutes doesn't write through it.
+A managed copy at `~/.minutes/assistant/.minutes-skill-pack` remains available
+through Claude Code's documented [`--add-dir` option](https://code.claude.com/docs/en/skills#load-skills-from-a-directory-outside-the-project).
+
+The bundled skills do not register another MCP server or enable plugin hooks. Private
 Recall Chat retains its separate provider isolation. To use Minutes in Claude
 Code outside the desktop app, install the [Minutes plugin](agent-integrations.md).
 
 After upgrading from a version affected by missing skills, end the assistant
-session and open a new Terminal session once so it receives the added directory.
+session and open a new Terminal session once so it loads the skills.
 If your configured Claude arguments exclude the `project` setting source or
 enable safe/bare mode, Claude intentionally does not load project skills.
 

@@ -1,5 +1,7 @@
-//! Claude project skills in a Minutes-owned additional directory. The user's
-//! `.claude` can be a symlink to their global configuration; never write there.
+//! Bundled Claude skills. They are installed as project skills in the shared
+//! assistant root, so a Claude session started by hand there finds them too.
+//! `.claude` can be a symlink to the user's global configuration: never write
+//! through one. Those roots get the managed additional directory instead.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +26,7 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
 }
 
 // Refresh only changed bytes so reopening Recall doesn't cause a skill reload.
-// This entire tree is app-managed. User skills live in the untouched .claude.
+// Everything below `target` is app-managed, apart from its ownership marker.
 fn sync_tree(source: &Path, target: &Path) -> Result<(), String> {
     reject_symlink(target)?;
     fs::create_dir_all(target).map_err(|e| e.to_string())?;
@@ -47,6 +49,9 @@ fn sync_tree(source: &Path, target: &Path) -> Result<(), String> {
     }
     for entry in fs::read_dir(target).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name() == OWNER_FILE {
+            continue;
+        }
         if !entries
             .iter()
             .any(|source| source.file_name() == entry.file_name())
@@ -81,22 +86,99 @@ pub(crate) fn sync_claude_skills(workspace: &Path, source: &Path) -> Result<(), 
     sync_tree(source, &root.join(".claude/skills"))
 }
 
-/// Preserve configured arguments and add project skills only for Claude's
-/// interactive terminal. Private Recall Chat deliberately keeps its isolation.
-pub(crate) fn terminal_args(agent: &str, mut args: Vec<String>, workspace: &Path) -> Vec<String> {
+fn is_managed(directory: &Path) -> bool {
+    fs::read_to_string(directory.join(OWNER_FILE))
+        .ok()
+        .as_deref()
+        == Some(OWNER)
+}
+
+/// Names of the real skills in a pack. `_runtime` only holds helper scripts,
+/// which skills resolve from the workspace's `.agents` mirror.
+fn skill_names(pack: &Path) -> Result<Vec<std::ffi::OsString>, String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(pack).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.path().join("SKILL.md").is_file() {
+            names.push(entry.file_name());
+        }
+    }
+    Ok(names)
+}
+
+/// Install the bundled skills into `root/.claude/skills`, where Claude finds
+/// them however it was started. Each installed skill carries an ownership
+/// marker: only marked skills are refreshed or retired, and a user's own skill
+/// keeps its place even when it has the same name as a bundled one.
+pub(crate) fn sync_project_skills(root: &Path, source: &Path) -> Result<(), String> {
+    let claude = root.join(".claude");
+    let skills = claude.join("skills");
+    reject_symlink(&claude)?;
+    reject_symlink(&skills)?;
+    let names = skill_names(source)?;
+    fs::create_dir_all(&skills).map_err(|e| e.to_string())?;
+    for name in &names {
+        let target = skills.join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            if reject_symlink(&target).is_err() || !is_managed(&target) {
+                continue;
+            }
+        } else {
+            // Mark first, so an interrupted copy is repaired on the next run
+            // instead of being mistaken for the user's own skill.
+            fs::create_dir(&target).map_err(|e| e.to_string())?;
+            fs::write(target.join(OWNER_FILE), OWNER).map_err(|e| e.to_string())?;
+        }
+        sync_tree(&source.join(name), &target)?;
+    }
+    for entry in fs::read_dir(&skills).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let retired = !names.contains(&entry.file_name());
+        if retired && reject_symlink(&entry.path()).is_ok() && is_managed(&entry.path()) {
+            fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether Claude started in `root` already sees every skill in the pack.
+fn project_skills_available(root: &Path, pack: &Path) -> bool {
+    let skills = root.join(".claude/skills");
+    reject_symlink(&root.join(".claude")).is_ok()
+        && reject_symlink(&skills).is_ok()
+        && skill_names(pack).is_ok_and(|names| {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| skills.join(name).join("SKILL.md").is_file())
+        })
+}
+
+/// Preserve configured arguments and wire up Claude's interactive terminal.
+/// The managed pack is added only when `root`, where Claude starts, lacks the
+/// skills, so none is listed twice. Private Recall Chat keeps its isolation.
+pub(crate) fn terminal_args(
+    agent: &str,
+    mut args: Vec<String>,
+    root: &Path,
+    workspace: &Path,
+) -> Vec<String> {
     if Path::new(agent)
         .file_stem()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("claude"))
     {
-        let root = claude_skill_directory(workspace);
-        if root.join(".claude/skills").is_dir() {
+        let pack_root = claude_skill_directory(workspace);
+        let pack = pack_root.join(".claude/skills");
+        if pack.is_dir() {
             // A user's own --settings wins; that session keeps typed notices.
             let user_settings = args
                 .iter()
                 .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-            args.push("--add-dir".into());
-            args.push(root.to_string_lossy().into_owned());
+            if !project_skills_available(root, &pack) {
+                args.push("--add-dir".into());
+                args.push(pack_root.to_string_lossy().into_owned());
+            }
             if cfg!(unix) && !user_settings {
                 if let Ok(path) = write_focus_settings(workspace) {
                     args.push("--settings".into());
@@ -313,7 +395,7 @@ mod tests {
         let (_temp, workspace, source) = fixture();
         let user_args = vec!["--add-dir".into(), "/my other project".into()];
         assert_eq!(
-            terminal_args("claude", user_args.clone(), &workspace),
+            terminal_args("claude", user_args.clone(), &workspace, &workspace),
             user_args
         );
         sync_claude_skills(&workspace, &source).unwrap();
@@ -324,7 +406,7 @@ mod tests {
             "claude.cmd",
             "claude.exe",
         ] {
-            let args = terminal_args(agent, user_args.clone(), &workspace);
+            let args = terminal_args(agent, user_args.clone(), &workspace, &workspace);
             assert_eq!(&args[..2], &user_args);
             assert_eq!(args[2], "--add-dir");
             assert_eq!(
@@ -334,7 +416,7 @@ mod tests {
         }
         for agent in ["codex", "opencode", "gemini", "bash"] {
             assert_eq!(
-                terminal_args(agent, user_args.clone(), &workspace),
+                terminal_args(agent, user_args.clone(), &workspace, &workspace),
                 user_args
             );
         }
@@ -345,7 +427,7 @@ mod tests {
     fn claude_gets_the_focus_hook_unless_the_user_passes_settings() {
         let (_temp, workspace, source) = fixture();
         sync_claude_skills(&workspace, &source).unwrap();
-        let args = terminal_args("claude", vec![], &workspace);
+        let args = terminal_args("claude", vec![], &workspace, &workspace);
         assert!(has_focus_hook(&args, &workspace), "{args:?}");
         let settings: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(focus_settings_path(&workspace)).unwrap())
@@ -365,12 +447,12 @@ mod tests {
             vec!["--settings".to_string(), "/mine.json".to_string()],
             vec!["--settings=/mine.json".to_string()],
         ] {
-            let args = terminal_args("claude", user_args, &workspace);
+            let args = terminal_args("claude", user_args, &workspace, &workspace);
             assert!(!has_focus_hook(&args, &workspace), "{args:?}");
         }
         for agent in ["codex", "opencode", "zsh"] {
             assert!(!has_focus_hook(
-                &terminal_args(agent, vec![], &workspace),
+                &terminal_args(agent, vec![], &workspace, &workspace),
                 &workspace
             ));
         }
@@ -441,5 +523,110 @@ mod tests {
             fs::read_to_string(global.join("settings.json")).unwrap(),
             "user settings"
         );
+    }
+
+    #[test]
+    fn hand_started_claude_finds_project_skills_and_the_app_does_not_add_them_twice() {
+        let (_temp, root, source) = fixture();
+        fs::create_dir_all(source.join("_runtime/hooks")).unwrap();
+        let tab = root.join("tabs/one");
+        fs::create_dir_all(&tab).unwrap();
+        sync_claude_skills(&tab, &source).unwrap();
+        let adds_pack = |root: &Path| {
+            terminal_args("claude", vec![], root, &tab).contains(&"--add-dir".to_string())
+        };
+        assert!(adds_pack(&root), "nothing installed yet");
+
+        sync_project_skills(&root, &source).unwrap();
+        let skills = root.join(".claude/skills");
+        assert_eq!(
+            fs::read_to_string(skills.join("minutes-prep/SKILL.md")).unwrap(),
+            "prep v1"
+        );
+        assert!(skills.join("minutes-prep/scripts/helper.mjs").is_file());
+        assert!(!skills.join("_runtime").exists());
+        assert!(
+            !tab.join(".claude").exists(),
+            "tabs never get a second copy"
+        );
+        assert!(!adds_pack(&root));
+
+        fs::create_dir_all(source.join("minutes-new")).unwrap();
+        fs::write(source.join("minutes-new/SKILL.md"), "new").unwrap();
+        sync_claude_skills(&tab, &source).unwrap();
+        assert!(adds_pack(&root), "an incomplete install falls back");
+    }
+
+    #[test]
+    fn project_skill_upgrades_touch_only_skills_minutes_installed() {
+        let (_temp, root, source) = fixture();
+        let skills = root.join(".claude/skills");
+        for name in ["minutes-old", "minutes-brief"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("SKILL.md"), "bundled").unwrap();
+        }
+        // The user's own skill shares a bundled name; another only looks bundled.
+        for name in ["minutes-brief", "minutes-mine"] {
+            fs::create_dir_all(skills.join(name)).unwrap();
+            fs::write(skills.join(name).join("SKILL.md"), "mine").unwrap();
+        }
+        sync_project_skills(&root, &source).unwrap();
+        assert!(skills.join("minutes-old").exists());
+
+        fs::remove_dir_all(source.join("minutes-old")).unwrap();
+        fs::remove_file(source.join("minutes-prep/scripts/helper.mjs")).unwrap();
+        fs::write(source.join("minutes-prep/SKILL.md"), "prep v2").unwrap();
+        sync_project_skills(&root, &source).unwrap();
+        let read = |name: &str| fs::read_to_string(skills.join(name).join("SKILL.md")).unwrap();
+        assert!(!skills.join("minutes-old").exists());
+        assert!(!skills.join("minutes-prep/scripts/helper.mjs").exists());
+        assert_eq!(read("minutes-prep"), "prep v2");
+        assert_eq!(read("minutes-brief"), "mine");
+        assert_eq!(read("minutes-mine"), "mine");
+        assert_eq!(read("my-skill"), "custom");
+        assert_eq!(
+            fs::read_to_string(root.join(".claude/settings.json")).unwrap(),
+            "user settings"
+        );
+    }
+
+    #[test]
+    fn interrupted_project_skill_install_is_repaired() {
+        let (_temp, root, source) = fixture();
+        let target = root.join(".claude/skills/minutes-prep");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join(OWNER_FILE), OWNER).unwrap();
+        sync_project_skills(&root, &source).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "prep v1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skills_never_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        for linked in [".claude", ".claude/skills", ".claude/skills/minutes-prep"] {
+            let (temp, root, source) = fixture();
+            sync_claude_skills(&root, &source).unwrap();
+            let global = temp.path().join("global");
+            let link = root.join(linked);
+            if link.exists() {
+                fs::rename(&link, &global).unwrap();
+            } else {
+                fs::create_dir_all(&global).unwrap();
+            }
+            symlink(&global, &link).unwrap();
+            let before = fs::read_dir(&global).unwrap().count();
+            let _ = sync_project_skills(&root, &source);
+            assert!(link.is_symlink(), "{linked}");
+            assert_eq!(fs::read_dir(&global).unwrap().count(), before, "{linked}");
+            assert!(!global.join("skills/minutes-prep").exists(), "{linked}");
+            assert!(
+                terminal_args("claude", vec![], &root, &root).contains(&"--add-dir".to_string()),
+                "{linked}"
+            );
+        }
     }
 }

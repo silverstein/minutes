@@ -267,6 +267,19 @@ fn sync_assistant_skill_mirrors(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Refresh the bundled skills Claude discovers in the shared assistant root.
+/// Best effort: without them, launches from the app add the managed pack.
+pub(crate) fn refresh_project_skills(root: &Path) {
+    let Some(bundle) = resolve_assistant_skill_bundle() else {
+        return;
+    };
+    if let Err(error) =
+        assistant_skills::sync_project_skills(root, &bundle.agents_skills.join("minutes"))
+    {
+        eprintln!("[assistant] Claude project skills not refreshed: {error}");
+    }
+}
+
 /// Ensure the shared assistant asset root exists and return its path.
 pub fn create_workspace(config: &Config) -> Result<PathBuf, String> {
     create_workspace_at(config, &workspace_dir())
@@ -329,10 +342,10 @@ fn create_workspace_inner(
     // trees so Recall sees the same Minutes lifecycle skills as the repo.
     sync_assistant_skill_mirrors(&workspace)?;
 
-    // .claude stays user-owned, including legacy global-config symlinks.
-    // Claude loads the managed skill pack via --add-dir at terminal spawn.
-
+    // Tabs start Claude in the shared root, so only the root gets project
+    // skills; a second copy in a tab would list every skill twice.
     if initialize_git {
+        refresh_project_skills(&workspace);
         ensure_workspace_repository(&workspace)?;
     }
 

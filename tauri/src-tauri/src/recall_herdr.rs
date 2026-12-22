@@ -502,6 +502,7 @@ fn open(app: &tauri::AppHandle, id: &str, confirmed: bool) -> Result<TabStore, S
                 latest = saved.clone();
             }
         }
+        crate::context::refresh_project_skills(&root);
         let (agent_name, args) = launch_spec(&config, &latest, &root, &workspace);
         let agent =
             crate::commands::resolve_agent_binary(&agent_name).map_err(|e| e.user_message())?;
@@ -550,7 +551,7 @@ fn launch_spec(config: &Config, tab: &Tab, root: &Path, workspace: &Path) -> (St
             ),
         )
     };
-    let mut args = crate::context::assistant_skills::terminal_args(agent, args, workspace);
+    let mut args = crate::context::assistant_skills::terminal_args(agent, args, root, workspace);
     if crate::commands::command_is_claude(agent) {
         args = crate::commands::recall_tab_claude_args(args, workspace, resume);
     }

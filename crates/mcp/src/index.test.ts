@@ -7163,8 +7163,8 @@ describe("Bets 2 & 4 MCP grounding and wiki provenance guards", () => {
       }
     );
     expect(invocations).toBe(1);
-    expect(seen.canonicalPath).toBe(realpathSync(normalPath));
-    expect(seen.canonicalRoot).toBe(realpathSync(meetingsDir));
+    expect(seen.canonicalPath).toBe(realpathSync.native(normalPath));
+    expect(seen.canonicalRoot).toBe(realpathSync.native(meetingsDir));
 
     await expect(
       withPolicyBoundMeetingTarget(restrictedPath, meetingsDir, async () => {

@@ -73,7 +73,7 @@ import {
   realpathSync,
   statSync,
 } from "fs";
-import { access, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
+import { access, mkdir, readFile, realpath, rm, stat, writeFile } from "fs/promises";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 import { homedir } from "os";
@@ -1256,8 +1256,8 @@ export function validateWikiDirPath(raw: string): string {
     throw new Error("wiki_dir must be a valid non-empty directory path.");
   }
   const expanded = expandHomeLikePath(trimmed);
-  const canonicalWiki = canonicalizeRoot(expanded);
-  const restrictedRoot = canonicalizeRoot(
+  const canonicalWiki = canonicalizePathNative(expanded);
+  const restrictedRoot = canonicalizePathNative(
     join(expandHomeLikePath(process.env.MINUTES_HOME || join(homedir(), ".minutes")), "restricted")
   );
   if (
@@ -1267,6 +1267,14 @@ export function validateWikiDirPath(raw: string): string {
     throw new Error("wiki_dir cannot point to Minutes' restricted directory.");
   }
   return expanded;
+}
+
+function canonicalizePathNative(target: string): string {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    return canonicalizeRoot(target);
+  }
 }
 
 export async function withPolicyBoundMeetingTarget<TResult>(
@@ -1282,7 +1290,8 @@ export async function withPolicyBoundMeetingTarget<TResult>(
   if (!requestedPath || requestedPath.includes("\0")) {
     throw new Error("Meeting path is invalid.");
   }
-  const canonicalPath = canonicalizeRoot(requestedPath);
+  const expanded = expandHomeLikePath(requestedPath);
+  const canonicalPath = await realpath(expanded).catch(() => canonicalizeRoot(expanded));
   return withStableCorpusLease(
     meetingsDir,
     async (snapshot, _attempt, signal) => {

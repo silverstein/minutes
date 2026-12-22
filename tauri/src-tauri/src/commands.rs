@@ -11227,10 +11227,20 @@ pub fn spawn_terminal(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn recall_tab_claude_args(
     args: Vec<String>,
     workspace: &Path,
     resume: Option<&str>,
+) -> Vec<String> {
+    recall_tab_claude_args_with_hooks(args, workspace, resume, true)
+}
+
+pub(crate) fn recall_tab_claude_args_with_hooks(
+    args: Vec<String>,
+    workspace: &Path,
+    resume: Option<&str>,
+    strip_managed_focus_settings: bool,
 ) -> Vec<String> {
     let managed = crate::context::assistant_skills::claude_skill_directory(workspace)
         .join("claude-focus-settings.json");
@@ -11247,15 +11257,16 @@ pub(crate) fn recall_tab_claude_args(
         {
             continue;
         }
-        if arg == "--settings" {
+        if strip_managed_focus_settings && arg == "--settings" {
             if let Some(value) = iter.next() {
                 if Path::new(&value) != managed {
                     result.extend([arg, value]);
                 }
             }
-        } else if arg
-            .strip_prefix("--settings=")
-            .is_some_and(|value| Path::new(value) == managed)
+        } else if strip_managed_focus_settings
+            && arg
+                .strip_prefix("--settings=")
+                .is_some_and(|value| Path::new(value) == managed)
         {
             continue;
         } else {
@@ -11328,7 +11339,7 @@ pub(crate) fn spawn_terminal_tab(
         );
         // Claude discovers these project-local hooks even when started manually
         // inside a configured shell. Never modify ~/.claude or duplicate --settings hooks.
-        crate::recall_tabs::settings(&root)?;
+        let hooks_installed = crate::recall_tabs::ensure_settings_for_launch(&root)?.is_some();
         crate::recall_tabs::private_write(
             &workspace.join(".recall-tab"),
             b"Minutes Recall tab v1\n",
@@ -11341,10 +11352,19 @@ pub(crate) fn spawn_terminal_tab(
             metadata.process_exited = false;
         }
         if command_is_claude(agent_name) {
-            agent_args =
-                recall_tab_claude_args(agent_args, &workspace, tab.claude_session_id.as_deref());
+            agent_args = recall_tab_claude_args_with_hooks(
+                agent_args,
+                &workspace,
+                tab.claude_session_id.as_deref(),
+                hooks_installed,
+            );
         }
-        let focus_hook = command_is_claude(agent_name) || shell;
+        let focus_hook = if hooks_installed {
+            command_is_claude(agent_name) || shell
+        } else {
+            command_is_claude(agent_name)
+                && crate::context::assistant_skills::has_focus_hook(&agent_args, &workspace)
+        };
         crate::context::assistant_skills::clear_focus_notices(&workspace);
         if let Some(note) = &tab.note {
             crate::context::assistant_skills::queue_focus_notice(
@@ -27092,9 +27112,24 @@ mod recall_shell_launch_tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            recall_tab_claude_args(vec!["--settings".into(), managed], workspace, None),
+            recall_tab_claude_args(vec!["--settings".into(), managed.clone()], workspace, None),
             Vec::<String>::new()
         );
+        // When project-local .claude/settings.json hooks were skipped (symlinked .claude),
+        // direct Claude launches keep the managed --settings focus hook instead of dropping it.
+        assert_eq!(
+            recall_tab_claude_args_with_hooks(
+                vec!["--settings".into(), managed.clone()],
+                workspace,
+                None,
+                false
+            ),
+            vec!["--settings".to_string(), managed.clone()]
+        );
+        assert!(crate::context::assistant_skills::has_focus_hook(
+            &[format!("--settings={managed}")],
+            workspace
+        ));
     }
 }
 

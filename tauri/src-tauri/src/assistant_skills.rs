@@ -263,13 +263,15 @@ fn write_focus_settings(workspace: &Path) -> Result<PathBuf, String> {
 }
 
 /// Whether these spawn arguments wire Minutes' focus hook into Claude.
-#[cfg(test)]
 pub(crate) fn has_focus_hook(args: &[String], workspace: &Path) -> bool {
     let path = focus_settings_path(workspace)
         .to_string_lossy()
         .into_owned();
     args.windows(2)
         .any(|pair| pair[0] == "--settings" && pair[1] == path)
+        || args
+            .iter()
+            .any(|arg| arg.strip_prefix("--settings=") == Some(path.as_str()))
 }
 
 /// Queue a focus notice for the agent's next prompt, replacing any earlier

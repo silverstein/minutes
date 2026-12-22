@@ -748,8 +748,29 @@ fn append_focus_preview(context: &mut String, path: &Path, text: &str, limit: us
     ));
 }
 
-pub fn settings(workspace: &Path) -> Result<PathBuf, String> {
+fn path_symlink_status(path: &Path) -> Result<Option<bool>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type().is_symlink())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_settings(workspace: &Path) -> Result<Option<PathBuf>, String> {
     private_write(&workspace.join(".recall-root"), b"Minutes Recall root v1\n")?;
+    let directory = workspace.join(".claude");
+    // Installed once at the shared starting directory, never in individual tabs.
+    // Existing tab-local settings remain user-owned and are not rewritten.
+    let path = directory.join("settings.json");
+    let path_exists = match path_symlink_status(&directory)? {
+        Some(true) => return Ok(None),
+        Some(false) => match path_symlink_status(&path)? {
+            Some(true) => return Ok(None),
+            Some(false) => true,
+            None => false,
+        },
+        None => false,
+    };
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut hooks = serde_json::Map::new();
     for event in [
@@ -765,15 +786,6 @@ pub fn settings(workspace: &Path) -> Result<PathBuf, String> {
     ] {
         hooks.insert(event.into(), serde_json::json!([{ "hooks": [{ "type": "command", "command": executable, "args": ["--recall-hook", workspace, event], "timeout": if event == "UserPromptSubmit" { 15 } else { 5 } }] }]));
     }
-    let directory = workspace.join(".claude");
-    // Installed once at the shared starting directory, never in individual tabs.
-    // Existing tab-local settings remain user-owned and are not rewritten.
-    let path = directory.join("settings.json");
-    for target in [&directory, &path] {
-        if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err("Recall will not write through a .claude settings symlink".into());
-        }
-    }
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -781,7 +793,7 @@ pub fn settings(workspace: &Path) -> Result<PathBuf, String> {
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     }
-    let mut settings: serde_json::Value = if path.exists() {
+    let mut settings: serde_json::Value = if path_exists {
         serde_json::from_slice(&read_small(&path)?).map_err(|e| e.to_string())?
     } else {
         serde_json::json!({})
@@ -824,7 +836,30 @@ pub fn settings(workspace: &Path) -> Result<PathBuf, String> {
         &path,
         &serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?,
     )?;
-    Ok(path)
+    Ok(Some(path))
+}
+
+#[cfg(test)]
+pub fn settings(workspace: &Path) -> Result<PathBuf, String> {
+    write_settings(workspace)?
+        .ok_or_else(|| "Recall will not write through a .claude settings symlink".into())
+}
+
+/// Prepare Recall's root marker and project-local Claude hooks before launching
+/// a Recall tab. Legacy layouts where `.claude` or `.claude/settings.json` is a
+/// symlink to the user's global Claude config are never written through; launch
+/// degrades cleanly to `Ok(None)` instead of blocking the tab from opening.
+pub fn ensure_settings_for_launch(workspace: &Path) -> Result<Option<PathBuf>, String> {
+    match write_settings(workspace)? {
+        Some(path) => Ok(Some(path)),
+        None => {
+            eprintln!(
+                "[recall] Skipping project-local Claude hooks: {}/.claude or settings.json is a symlink",
+                workspace.display()
+            );
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2237,6 +2272,67 @@ mod shell_tests {
             fs::read_to_string(global.join("settings.json")).unwrap(),
             "untouched"
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn launch_settings_skips_symlinked_claude_dir_and_settings_file_without_blocking() {
+        // Case 1: .claude directory is a legacy symlink to global config.
+        let temp = tempfile::tempdir().unwrap();
+        let global = temp.path().join("global");
+        let root_dir_link = temp.path().join("root-dir-link");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&root_dir_link).unwrap();
+        fs::write(global.join("settings.json"), "untouched").unwrap();
+        std::os::unix::fs::symlink(&global, root_dir_link.join(".claude")).unwrap();
+
+        assert_eq!(ensure_settings_for_launch(&root_dir_link).unwrap(), None);
+        assert!(root_dir_link.join(".recall-root").is_file());
+        assert!(root_dir_link.join(".claude").is_symlink());
+        assert_eq!(
+            fs::read_to_string(global.join("settings.json")).unwrap(),
+            "untouched"
+        );
+
+        // Case 2: .claude is a real directory, .claude/settings.json is a symlink.
+        let root_file_link = temp.path().join("root-file-link");
+        fs::create_dir_all(root_file_link.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(
+            global.join("settings.json"),
+            root_file_link.join(".claude/settings.json"),
+        )
+        .unwrap();
+
+        assert_eq!(ensure_settings_for_launch(&root_file_link).unwrap(), None);
+        assert!(root_file_link.join(".recall-root").is_file());
+        assert_eq!(
+            fs::read_to_string(global.join("settings.json")).unwrap(),
+            "untouched"
+        );
+
+        // Case 3: dangling .claude symlink is also skipped cleanly without error.
+        let root_dangling = temp.path().join("root-dangling");
+        fs::create_dir_all(&root_dangling).unwrap();
+        std::os::unix::fs::symlink(
+            temp.path().join("nonexistent"),
+            root_dangling.join(".claude"),
+        )
+        .unwrap();
+        assert_eq!(ensure_settings_for_launch(&root_dangling).unwrap(), None);
+        assert!(root_dangling.join(".recall-root").is_file());
+    }
+    #[test]
+    fn launch_settings_writes_normal_dir_and_propagates_corrupt_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let normal = temp.path().join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let path = ensure_settings_for_launch(&normal).unwrap().unwrap();
+        assert_eq!(path, normal.join(".claude/settings.json"));
+        assert!(path.is_file());
+
+        let corrupt = temp.path().join("corrupt");
+        fs::create_dir_all(corrupt.join(".claude")).unwrap();
+        fs::write(corrupt.join(".claude/settings.json"), "{not-json").unwrap();
+        assert!(ensure_settings_for_launch(&corrupt).is_err());
     }
     #[test]
     fn manual_claude_defers_context_until_real_authenticated_prompt() {

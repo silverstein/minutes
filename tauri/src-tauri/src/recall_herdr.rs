@@ -441,7 +441,8 @@ fn open(app: &tauri::AppHandle, id: &str, confirmed: bool) -> Result<TabStore, S
         (tab, manager.session_theme_dark(id))
     };
     let workspace = crate::recall_tabs::workspace(id)?;
-    let (agent_name, _) = launch_spec(&config, &tab, &root, &workspace);
+    let hooks_installed = crate::recall_tabs::ensure_settings_for_launch(&root)?.is_some();
+    let (agent_name, _) = launch_spec_with_hooks(&config, &tab, &root, &workspace, hooks_installed);
     // Resolve before stopping the local process, including Claude inside a shell.
     crate::commands::resolve_agent_binary(&agent_name).map_err(|e| e.user_message())?;
     let mut name = terminal_name(id);
@@ -503,11 +504,11 @@ fn open(app: &tauri::AppHandle, id: &str, confirmed: bool) -> Result<TabStore, S
             }
         }
         crate::context::refresh_project_skills(&root);
-        let (agent_name, args) = launch_spec(&config, &latest, &root, &workspace);
+        let (agent_name, args) =
+            launch_spec_with_hooks(&config, &latest, &root, &workspace, hooks_installed);
         let agent =
             crate::commands::resolve_agent_binary(&agent_name).map_err(|e| e.user_message())?;
         let cwd = crate::recall_tabs::launch_directory(&root, &workspace, &agent_name);
-        crate::recall_tabs::settings(&root)?;
         Ok((latest, agent, args, cwd))
     })();
     let (latest, agent, args, cwd) =
@@ -528,7 +529,18 @@ fn open(app: &tauri::AppHandle, id: &str, confirmed: bool) -> Result<TabStore, S
     }
 }
 
+#[cfg(test)]
 fn launch_spec(config: &Config, tab: &Tab, root: &Path, workspace: &Path) -> (String, Vec<String>) {
+    launch_spec_with_hooks(config, tab, root, workspace, true)
+}
+
+fn launch_spec_with_hooks(
+    config: &Config,
+    tab: &Tab,
+    root: &Path,
+    workspace: &Path,
+    hooks_installed: bool,
+) -> (String, Vec<String>) {
     let resume = tab.claude_session_id.as_deref().filter(|id| {
         crate::recall_tabs::transcript_available(
             root,
@@ -553,7 +565,12 @@ fn launch_spec(config: &Config, tab: &Tab, root: &Path, workspace: &Path) -> (St
     };
     let mut args = crate::context::assistant_skills::terminal_args(agent, args, root, workspace);
     if crate::commands::command_is_claude(agent) {
-        args = crate::commands::recall_tab_claude_args(args, workspace, resume);
+        args = crate::commands::recall_tab_claude_args_with_hooks(
+            args,
+            workspace,
+            resume,
+            hooks_installed,
+        );
     }
     (agent.to_string(), args)
 }
@@ -947,6 +964,34 @@ mod tests {
         assert_eq!(
             launch_spec(&config, &tab, dir.path(), &workspace),
             ("zsh".into(), vec!["-l".into()])
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn launch_spec_with_hooks_keeps_managed_focus_settings_when_project_hooks_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("tab");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("minutes-prep")).unwrap();
+        std::fs::write(source.join("minutes-prep/SKILL.md"), "prep").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        crate::context::assistant_skills::sync_claude_skills(&workspace, &source).unwrap();
+
+        let mut config = Config::default();
+        config.assistant.agent = "claude".into();
+        let tab = tab();
+
+        let (_, with_hooks) = launch_spec_with_hooks(&config, &tab, dir.path(), &workspace, true);
+        assert!(
+            !crate::context::assistant_skills::has_focus_hook(&with_hooks, &workspace),
+            "normal project-hook launch should not duplicate --settings: {with_hooks:?}"
+        );
+
+        let (_, without_hooks) =
+            launch_spec_with_hooks(&config, &tab, dir.path(), &workspace, false);
+        assert!(
+            crate::context::assistant_skills::has_focus_hook(&without_hooks, &workspace),
+            "symlinked .claude fallback should keep managed focus --settings: {without_hooks:?}"
         );
     }
     #[test]

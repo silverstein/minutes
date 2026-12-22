@@ -467,3 +467,112 @@ test("restore activates freshly discovered shell metadata instead of the pre-spa
   await restore(); assert.equal(selected.length, 1); assert.equal(selected[0].shell, true);
   assert.equal(updated.at(-1).tabs[0].shell, true);
 });
+
+test("re-entering Terminal preserves the shadow line while the PTY stays alive", async () => {
+  let recallDevMode = true;
+  let recallModePreferenceExplicit = false;
+  const tab = {
+    id: "recall",
+    alive: true,
+    meetingPath: "/meetings/private.md",
+    pending: true,
+    draft: "unsent draft",
+    reliable: false,
+    inBracketedPaste: false,
+  };
+  const requestMode = vm.runInNewContext(`(${extractFunction("requestRecallMode")})`, {
+    refreshRecallReadiness: async () => ({ nativeAvailable: true, terminalAvailable: true, terminalAuthenticated: true }),
+    syncRecallModeControls() {},
+    setRecallProviderNotice() {},
+    terminalNoticeForReadiness: () => "",
+    applyRecallMode: async () => {},
+    localStorage: { setItem() {} },
+    recallExpanded: false,
+    recallSelectedMeetingPath: "/meetings/private.md",
+    activeRecallState: () => tab,
+    get recallDevMode() { return recallDevMode; },
+    set recallDevMode(v) { recallDevMode = v; },
+    get recallModePreferenceExplicit() { return recallModePreferenceExplicit; },
+    set recallModePreferenceExplicit(v) { recallModePreferenceExplicit = v; },
+  });
+
+  await requestMode(false);
+  await requestMode(true);
+  assert.equal(tab.draft, "unsent draft");
+  assert.equal(tab.reliable, false);
+
+  tab.alive = false;
+  await requestMode(true);
+  assert.equal(tab.draft, "");
+  assert.equal(tab.reliable, true);
+});
+
+test("Ctrl-U distrusts the shadow line instead of claiming an empty buffer", async () => {
+  const harness = createHarness();
+  await harness.send("line 1\nline 2", true);
+  await harness.send("\x15", true);
+
+  const afterKill = harness.state();
+  assert.equal(afterKill.reliable, false);
+
+  await harness.send("\r", true);
+  const afterSubmit = harness.state();
+  assert.equal(commands(harness, "cmd_prepare_recall_terminal_meeting").length, 1);
+  assert.equal(afterSubmit.calls.at(-1).args.data, "\r");
+});
+
+test("SGR mouse clicks and private-prefix CSI sequences distrust without corrupting the shadow draft", async () => {
+  const harness = createHarness();
+  await harness.send("question", true);
+  await harness.send("\x1b[<0;3;30M", true);
+  assert.equal(harness.state().reliable, false);
+  assert.equal(harness.state().draft, "question");
+
+  await harness.send("\x1b[>0;276;0c", true);
+  assert.equal(harness.state().reliable, false);
+  assert.equal(harness.state().draft, "question");
+});
+
+test("multiline bracketed paste is not treated as multiple submissions and stays terminated", async () => {
+  const harness = createHarness();
+  await harness.send("\x1b[200~line 1\rline 2\x1b[201~", true);
+
+  let state = harness.state();
+  assert.equal(commands(harness, "cmd_prepare_recall_terminal_meeting").length, 0);
+  assert.equal(state.pending, "/meetings/private.md");
+  assert.deepEqual(
+    commands(harness, "cmd_pty_input").map((call) => call.args.data),
+    ["\x1b[200~line 1\rline 2\x1b[201~"],
+  );
+
+  await harness.send("\r", true);
+  state = harness.state();
+  assert.equal(commands(harness, "cmd_prepare_recall_terminal_meeting").length, 1);
+  assert.equal(state.pending, null);
+  assert.equal(state.calls.at(-1).args.data, "\r");
+});
+
+test("bracketed paste with a leading CR or preparation error never leaves paste unterminated", async () => {
+  const leadingCr = createHarness();
+  await leadingCr.send("\x1b[200~\rline 2\x1b[201~", true);
+  assert.equal(commands(leadingCr, "cmd_prepare_recall_terminal_meeting").length, 0);
+  assert.equal(leadingCr.state().notices.length, 0);
+  assert.deepEqual(
+    commands(leadingCr, "cmd_pty_input").map((call) => call.args.data),
+    ["\x1b[200~\rline 2\x1b[201~"],
+  );
+
+  const failingPrepare = createHarness();
+  failingPrepare.setPrepareError("not signed in");
+  await failingPrepare.send("\x1b[200~line 1\rline 2\x1b[201~\r", true);
+  const ptyWrites = commands(failingPrepare, "cmd_pty_input").map((call) => call.args.data);
+  assert.deepEqual(ptyWrites, ["\x1b[200~line 1\rline 2\x1b[201~"]);
+  assert.equal(failingPrepare.state().pending, "/meetings/private.md");
+
+  const chunked = createHarness();
+  await chunked.send("\x1b[200~line 1\r", true);
+  await chunked.send("line 2\x1b[201~", true);
+  assert.equal(commands(chunked, "cmd_prepare_recall_terminal_meeting").length, 0);
+  await chunked.send("\r", true);
+  assert.equal(commands(chunked, "cmd_prepare_recall_terminal_meeting").length, 1);
+});

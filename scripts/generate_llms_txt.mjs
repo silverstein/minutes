@@ -227,6 +227,8 @@ function categorizeTool(name) {
       "search_context",
       "get_moment",
       "get_screen_context",
+      "get_acoustic_doubts",
+      "extract_audio_clip",
       "research_topic",
     ]),
     "People and relationships": new Set(["get_person_profile", "relationship_map", "track_commitments", "consistency_report"]),

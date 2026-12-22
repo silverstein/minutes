@@ -3,7 +3,7 @@
 > Generated from `manifest.json` by `node scripts/generate_llms_txt.mjs`.
 > Do not edit by hand.
 
-This manifest contains 37 MCP tools.
+This manifest contains 39 MCP tools.
 
 | Tool | Description |
 |---|---|
@@ -18,9 +18,11 @@ This manifest contains 37 MCP tools.
 | `search_context` | Search desktop-context events bound to one exact normal meeting source |
 | `get_moment` | Show the local desktop-context rewind bound to one exact normal meeting source |
 | `get_screen_context` | Retrieve bounded, verified screenshots bound to one exact normal meeting source |
+| `get_acoustic_doubts` | Inspect one exact normal meeting for high-stakes acoustically doubted spans and suggested clip commands |
+| `extract_audio_clip` | Extract a surgical timestamped WAV clip from one exact normal meeting into Minutes' default clips folder |
 | `process_audio` | On macOS and Linux, process bounded inbox or Downloads WAV audio; compressed/private containers and Windows fail closed without reading audio; retained library recordings are unavailable |
 | `add_note` | Add a timestamped note to the current active recording; existing meeting files are not mutable from this assistant tool |
-| `consistency_report` | Flag conflicting decisions and stale commitments |
+| `consistency_report` | Flag conflicting decisions, stale commitments, and optional Markdown wiki provenance drift |
 | `get_person_profile` | Build a profile from policy-authorized meetings within supported corpus bounds |
 | `research_topic` | Research a topic across policy-authorized meetings within supported corpus bounds |
 | `start_dictation` | Start dictation mode — speech to clipboard and daily notes |

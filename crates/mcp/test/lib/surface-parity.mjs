@@ -60,6 +60,8 @@ export const CAPABILITY_GATED_TOOLS = Object.freeze({
   search_context: "search_context",
   get_moment: "get_moment",
   get_screen_context: "screen_context",
+  get_acoustic_doubts: "acoustic_doubt",
+  extract_audio_clip: "extract_audio_clip",
   start_copilot: "copilot_realtime",
   stop_copilot: "copilot_realtime",
   copilot_status: "copilot_realtime",
@@ -85,7 +87,7 @@ const GATED_FEATURE_KEYS = new Set([
 ]);
 
 /** Number of inline `if (hasFeature(...))` tool gates the maps above account for. */
-const INLINE_GATED_TOOL_COUNT = 4;
+const INLINE_GATED_TOOL_COUNT = 6;
 
 /**
  * Resolve the binary the server will pick, replicating `findMinutesBinary`'s

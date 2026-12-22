@@ -282,7 +282,15 @@ test("a feature reported false hides exactly its tools", () => {
   assert(expected.has("get_moment"), "unrelated gated tools should stay");
   assertOwnStateGatedSurface({
     label: "partial",
-    names: [...CORE, "activity_summary", "search_context", "get_moment", "get_screen_context"],
+    names: [
+      ...CORE,
+      "activity_summary",
+      "search_context",
+      "get_moment",
+      "get_screen_context",
+      "get_acoustic_doubts",
+      "extract_audio_clip",
+    ],
     gatedMap: CAPABILITY_GATED_TOOLS,
     state,
     report: partial,
@@ -346,6 +354,8 @@ test("a new unmodelled capability gate fails the drift guard", () => {
           `if (hasFeature(CLI_CAPABILITIES, "search_context"))\n` +
           `if (hasFeature(CLI_CAPABILITIES, "get_moment"))\n` +
           `if (hasFeature(CLI_CAPABILITIES, "screen_context"))\n` +
+          `if (hasFeature(CLI_CAPABILITIES, "acoustic_doubt"))\n` +
+          `if (hasFeature(CLI_CAPABILITIES, "extract_audio_clip"))\n` +
           `const A = hasFeature(CLI_CAPABILITIES, "events_since_seq");\n` +
           `const B = hasFeature(CLI_CAPABILITIES, "copilot_realtime");\n` +
           `const C = hasFeature(CLI_CAPABILITIES, "brand_new_thing");\n`
@@ -363,11 +373,13 @@ test("a new inline gate reusing a known key still fails the drift guard", () => 
           `if (hasFeature(CLI_CAPABILITIES, "search_context"))\n` +
           `if (hasFeature(CLI_CAPABILITIES, "get_moment"))\n` +
           `if (hasFeature(CLI_CAPABILITIES, "screen_context"))\n` +
+          `if (hasFeature(CLI_CAPABILITIES, "acoustic_doubt"))\n` +
+          `if (hasFeature(CLI_CAPABILITIES, "extract_audio_clip"))\n` +
           `if (hasFeature(CLI_CAPABILITIES, "get_moment"))\n` +
           `const A = hasFeature(CLI_CAPABILITIES, "events_since_seq");\n` +
           `const B = hasFeature(CLI_CAPABILITIES, "copilot_realtime");\n`
       ),
-    "a fifth inline gate"
+    "an extra inline gate"
   );
   assert(error.message.includes("inline"), error.message);
 });

@@ -46,6 +46,8 @@ const toolGroups = [
       ["activity_summary", "Summarize desktop context bound to one exact normal meeting source."],
       ["search_context", "Search opted-in desktop context bound to one exact normal meeting source."],
       ["get_moment", "Show the local desktop-context rewind bound to one exact normal meeting source."],
+      ["get_acoustic_doubts", "Inspect one exact normal meeting for high-stakes acoustically doubted spans and suggested clip commands."],
+      ["extract_audio_clip", "Extract a surgical timestamped WAV clip from one exact normal meeting into Minutes' default clips folder."],
     ],
   },
   {
@@ -54,7 +56,7 @@ const toolGroups = [
       ["get_person_profile", "Build a profile from policy-authorized meetings within supported corpus bounds."],
       ["relationship_map", "Rank relationships from the bounded process-private policy-safe graph projection."],
       ["track_commitments", "Open and stale commitments, optionally filtered by person."],
-      ["consistency_report", "Flag contradicting decisions and stale commitments."],
+      ["consistency_report", "Flag contradicting decisions, stale commitments, and optional Markdown wiki provenance drift."],
     ],
   },
   {

@@ -771,11 +771,18 @@ function renderCommitments(data: any) {
 function renderReport(data: any) {
   const conflicts: any[] = data.decision_conflicts || [];
   const stale: any[] = data.stale_commitments || [];
+  const wiki: any = data.wiki_provenance || null;
+  const wikiFindings: any[] = Array.isArray(wiki?.findings) ? wiki.findings : [];
+  const wikiIncomplete =
+    Boolean(wiki?.scan_truncated) || (typeof wiki?.files_skipped === "number" && wiki.files_skipped > 0);
 
   setInner($("report-header"), `<h1>Consistency Report</h1>`);
 
-  if (conflicts.length === 0 && stale.length === 0) {
-    setInner($("report-body"), `<div class="report-empty">No consistency issues found.</div>`);
+  if (conflicts.length === 0 && stale.length === 0 && wikiFindings.length === 0 && !wikiIncomplete) {
+    const emptyText = wiki
+      ? `No consistency or wiki provenance issues found (${wiki.files_scanned ?? 0} file(s), ${wiki.citations_verified ?? 0}/${wiki.citations_found ?? 0} citation(s) verified).`
+      : "No consistency issues found.";
+    setInner($("report-body"), `<div class="report-empty">${escapeHtml(emptyText)}</div>`);
     showView("report");
     return;
   }
@@ -808,6 +815,36 @@ function renderReport(data: any) {
             ${s.entry?.who ? `<div class="intent-who">@${escapeHtml(s.entry.who)}</div>` : ""}
             <div class="intent-reasons">${escapeHtml(Array.isArray(s.reasons) ? s.reasons.join(", ") : `${s.age_days || "?"} days old`)}</div>
             ${s.latest_follow_up ? `<div class="intent-source">Latest: ${escapeHtml(s.latest_follow_up.title || "")}</div>` : ""}
+          </div>`,
+          )
+          .join("")}
+      </div>`);
+  }
+
+  if (wiki && (wikiFindings.length > 0 || wikiIncomplete)) {
+    const incompleteHtml = wikiIncomplete
+      ? `<div class="intent-item stale">
+          <div class="intent-what">Wiki scan incomplete</div>
+          <div class="intent-reasons">${escapeHtml(
+            [
+              wiki.scan_truncated ? "scan limit reached (results truncated)" : "",
+              wiki.files_skipped > 0 ? `${wiki.files_skipped} file(s) skipped` : "",
+            ]
+              .filter(Boolean)
+              .join("; ")
+          )}</div>
+        </div>`
+      : "";
+    sections.push(`
+      <div class="report-section"><h3>Wiki Provenance (${escapeHtml(String(wiki.citations_verified ?? 0))}/${escapeHtml(String(wiki.citations_found ?? 0))} verified)</h3>
+        ${incompleteHtml}
+        ${wikiFindings
+          .map(
+            (f: any) => `
+          <div class="intent-item ${f.severity === "error" ? "conflict" : "stale"}">
+            <div class="intent-what">[${escapeHtml(String(f.severity || "info").toUpperCase())}] ${escapeHtml(String(f.wiki_file || ""))}:${escapeHtml(String(f.line ?? ""))} (${escapeHtml(String(f.kind || ""))})</div>
+            <div class="intent-reasons">${escapeHtml(String(f.detail || ""))}</div>
+            ${f.remediation ? `<div class="intent-source">Fix: ${escapeHtml(String(f.remediation))}</div>` : ""}
           </div>`,
           )
           .join("")}

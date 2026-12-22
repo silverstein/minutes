@@ -2520,7 +2520,6 @@ fn transcribe_prepared_input_with_hints(
     checkpoint_path: Option<&Path>,
 ) -> Result<PreparedTranscriptionResult, crate::error::TranscribeError> {
     use crate::transcript_checkpoint::{self as checkpoints, CheckpointSource};
-    let decode_hints = decode_hints.with_remote_policy(original, config)?;
     // Checkpoints apply to ambient meeting sources only; an authorized
     // capability is always transcribed in full.
     let ambient_meeting = input_authority.is_none()
@@ -5221,6 +5220,7 @@ fn transcribe_to_artifact_with_authority(
 
     // Use the same native-source preparation as foreground processing. Meeting
     // sources remain independent; other content retains the MOV decode workaround.
+    let mut decode_hints = decode_hints.with_remote_policy(audio_path, config)?;
     let prepared_input =
         prepare_transcription_input_for_content(audio_path, authorized_format, content_type)?;
     if let Some(format_extension) = prepared_input.format_extension() {
@@ -6418,6 +6418,7 @@ where
     on_progress(PipelineStage::Transcribing);
     // Preserve separately captured meeting sources through final ASR. The
     // original single-survivor recovery and typed MOV decode guard still apply.
+    let mut decode_hints = decode_hints.with_remote_policy(audio_path, config)?;
     let prepared_input =
         prepare_transcription_input_for_content(audio_path, authorized_format, content_type)?;
     if let Some(format_extension) = prepared_input.format_extension() {

@@ -36,7 +36,7 @@ const document = {
     if (!elements.has(id)) {
       const classes = new Set();
       elements.set(id, {
-        value: '', hidden: false, textContent: '', handlers: {},
+        id, value: '', hidden: false, textContent: '', handlers: {},
         classList: {
           toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
           contains(name) { return classes.has(name); },
@@ -53,7 +53,7 @@ const fields = [
   ['settings-transcription-key-env', 'openai_compatible_api_key_env', 'SYNTHETIC_TRANSCRIPTION_KEY'],
   ['settings-transcription-upload-limit', 'openai_compatible_max_upload_bytes', '1234567'],
 ];
-const state = { transcription: { engine: 'whisper', resolved_engine: 'whisper', model: 'small' } };
+const state = { live_transcript: { backend: 'inherit', resolved_backend: 'whisper', fallback_order: ['whisper'] }, transcription: { engine: 'whisper', resolved_engine: 'whisper', model: 'small' } };
 const renderBegin = html.indexOf('        const remoteTranscription =');
 const renderEnd = html.indexOf('        refreshParakeetInstall();', renderBegin);
 const modelBegin = html.indexOf('        const batchUsesWhisper =', renderEnd);
@@ -67,18 +67,25 @@ const render = new Function('s', 'document', `
 `);
 const renderSettings = async () => render(state, document);
 const calls = [];
+const toasts = [];
 const invoke = async (command, args) => {
+  if (command === 'cmd_get_settings') return state;
+  if (args.value === 'bad-url') throw new Error('Invalid URL');
+  if (args.key === 'openai_compatible_base_url') {
+    state.transcription.openai_compatible_api_key_env = '';
+    state.transcription.remote_notice = `Remote: ${new URL(args.value).hostname}`;
+  }
   assert.equal(command, 'cmd_set_setting');
   calls.push(args);
   assert.equal(args.section, 'transcription');
   state.transcription[args.key] = args.value;
   if (args.key === 'engine') state.transcription.resolved_engine = args.value;
 };
-const handlerBegin = html.indexOf("    document.getElementById('settings-transcription-base-url').addEventListener", html.indexOf('    // Settings change handlers'));
+const handlerBegin = html.indexOf('    let remoteSave =', html.indexOf('    // Settings change handlers'));
 const handlerEnd = html.indexOf("    document.getElementById('settings-parakeet-model').addEventListener", handlerBegin);
 assert(handlerBegin > 0 && handlerEnd > handlerBegin);
-new Function('document', 'invoke', 'loadSettings', 'checkSetup', html.slice(handlerBegin, handlerEnd))(
-  document, invoke, renderSettings, async () => {},
+new Function('document', 'invoke', 'loadSettings', 'checkSetup', 'showActionToast', 'describeLiveBackendSelection', html.slice(handlerBegin, handlerEnd))(
+  document, invoke, renderSettings, async () => {}, (msg, options) => toasts.push([msg, options]), describe,
 );
 const change = async (id, value) => {
   const element = document.getElementById(id);
@@ -104,4 +111,16 @@ assert.equal(document.getElementById('settings-remote-transcription').hidden, tr
 assert.equal(document.getElementById('settings-whisper-section').classList.contains('is-hidden'), false);
 assert.equal(document.getElementById('settings-whisper-model-label').textContent, 'Whisper model');
 for (const [id, key, value] of fields) assert.equal(state.transcription[key], value);
+await change('settings-transcription-engine', 'openai-compatible');
+const model = document.getElementById('settings-transcription-remote-model');
+const saving = change('settings-transcription-base-url', 'https://other.invalid/v1');
+model.value = 'typing';
+await saving;
+assert.equal(model.value, 'typing', 'field saves must not reload the whole form');
+assert.equal(document.getElementById('settings-transcription-key-env').value, '');
+assert.match(document.getElementById('settings-transcription-engine-detail').textContent, /other.invalid/);
+await change('settings-transcription-base-url', 'bad-url');
+assert.equal(toasts.at(-1)[1].tone, 'error');
+assert.equal(document.getElementById('settings-transcription-base-url').value, 'https://other.invalid/v1');
+assert.equal(model.value, 'typing');
 console.log('Remote Settings behavior: engine switching, all four setter calls, reload persistence, batch-model visibility, and switching back pass (mock IPC).');

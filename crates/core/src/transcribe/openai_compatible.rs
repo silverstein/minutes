@@ -45,6 +45,49 @@ fn endpoint(config: &Config) -> Result<(String, String, bool), TranscribeError> 
     Ok((url, host.to_owned(), local))
 }
 
+pub(crate) fn remote_destination(config: &Config) -> Option<String> {
+    if !config
+        .transcription
+        .engine
+        .eq_ignore_ascii_case("openai-compatible")
+    {
+        return None;
+    }
+    endpoint(config).ok().map(|(url, _, _)| url)
+}
+
+fn check_current_destination(config: &Config) -> Result<(), TranscribeError> {
+    let current = Config::load_strict()
+        .map_err(|_| failed("egress policy refused: cannot read current settings"))?;
+    let destination = remote_destination(config);
+    if destination.is_none()
+        || remote_destination(&current) != destination
+        || current.transcription.openai_compatible_api_key_env
+            != config.transcription.openai_compatible_api_key_env
+    {
+        return Err(failed("egress policy refused: remote settings changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_queued_upload(
+    policy: Option<&crate::sensitive::RecordingPolicy>,
+    config: &Config,
+) -> Result<(), TranscribeError> {
+    let policy = policy
+        .ok_or_else(|| failed("egress policy refused: capture-time restriction is unknown"))?;
+    if !policy.capture_enabled
+        || policy.sensitivity != crate::markdown::Sensitivity::Normal
+        || policy.remote_destination.is_none()
+        || policy.remote_destination != remote_destination(config)
+    {
+        return Err(failed(
+            "egress policy refused: capture did not authorize this destination",
+        ));
+    }
+    check_current_destination(config)
+}
+
 fn api_key(config: &Config, local: bool) -> Result<Option<Zeroizing<String>>, TranscribeError> {
     let name = config.transcription.openai_compatible_api_key_env.trim();
     if name.is_empty() && local {
@@ -146,6 +189,7 @@ impl AudioPolicy {
                 content,
                 meeting,
             } => {
+                check_current_destination(config)?;
                 std::fs::read(path).is_ok_and(|bytes| bytes == *content)
                     && meeting
                         .as_ref()
@@ -164,6 +208,28 @@ pub(super) fn authorize_audio(
     audio: &Path,
     config: &Config,
 ) -> Result<AudioPolicy, TranscribeError> {
+    // Check the original namespace before preparation canonicalizes or repairs
+    // a stem. Missing siblings are normal; dangling links are not.
+    let group = if crate::jobs::native_stem_role(audio).is_some() {
+        audio.with_extension("")
+    } else {
+        audio.to_owned()
+    };
+    for path in [
+        audio,
+        &group.with_extension("voice.wav"),
+        &group.with_extension("system.wav"),
+    ] {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => (),
+            Err(e) if path != audio && e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => {
+                return Err(failed(
+                    "egress policy refused: audio or stem is not a regular file",
+                ))
+            }
+        }
+    }
     // Only exact job audio (including its named stems) can use a job policy.
     // Unknown job metadata must never fall through to a nearby Markdown file.
     let jobs_dir = crate::jobs::jobs_dir();
@@ -199,17 +265,7 @@ pub(super) fn authorize_audio(
                 "egress policy refused: job audio binding does not match",
             ));
         }
-        let policy = job
-            .recording_policy
-            .ok_or_else(|| failed("egress policy refused: capture-time restriction is unknown"))?;
-        if !policy.capture_enabled {
-            return Err(failed(
-                "egress policy refused: conversation has capture disabled",
-            ));
-        }
-        if policy.sensitivity != crate::markdown::Sensitivity::Normal {
-            return Err(failed("egress policy refused: restricted recording"));
-        }
+        authorize_queued_upload(job.recording_policy.as_ref(), config)?;
         // A saved artifact may have been restricted since capture. Its live
         // policy is an additional veto, never a way to authorize an unknown job.
         let meeting = job
@@ -313,8 +369,12 @@ pub(super) fn transcribe(
     if samples.is_empty() {
         return Err(failed("audio is empty"));
     }
+    let mut builder = ureq::config::Config::builder();
+    if local {
+        builder = builder.proxy(None);
+    }
     let agent = ureq::Agent::new_with_config(
-        ureq::config::Config::builder()
+        builder
             .timeout_global(Some(Duration::from_secs(120)))
             .max_redirects(0)
             .http_status_as_error(false)
@@ -356,6 +416,19 @@ pub(super) fn transcribe(
             .limit(8_000_000)
             .read_json()
             .map_err(|_| failed("invalid or oversized verbose_json response"))?;
+        if let Some(key) = &key {
+            if response
+                .segments
+                .iter()
+                .any(|segment| segment.text.contains(key.as_str()))
+                || response
+                    .language
+                    .as_deref()
+                    .is_some_and(|language| language.contains(key.as_str()))
+            {
+                return Err(failed("credential echo in provider response"));
+            }
+        }
         let offset = (index * capacity) as f64 / 16000.0;
         let duration = chunk.len() as f64 / 16000.0;
         let mut previous = 0.0;

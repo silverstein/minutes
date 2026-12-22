@@ -1,4 +1,5 @@
 mod openai_compatible;
+pub(crate) use openai_compatible::{authorize_queued_upload, remote_destination};
 
 pub use openai_compatible::{
     remote_transcription_host, remote_transcription_notice, remote_transcription_status,

@@ -16,6 +16,8 @@ Set the named environment variable in the process that runs Minutes. Store
 only its **name** in configuration; never paste a key into configuration or
 Settings. An empty variable name permits unauthenticated loopback servers.
 Non-loopback endpoints require HTTPS and a key from the named variable.
+Loopback uploads ignore environment proxies. Changing the base URL in Settings
+clears the key variable name. Set it again for the new destination.
 There is no desktop keychain or summarization-key fallback for transcription.
 The base URL may also end in `/audio/transcriptions`.
 
@@ -40,6 +42,12 @@ a valid sensitive session means restricted sensitivity with capture disabled.
 Unreadable or malformed state means unknown. Missing policy on a legacy or
 imported job also means unknown, never permission to upload. Calendar events
 currently carry no restriction flags and do not grant upload permission.
+
+A queued recording can only go to the exact transcription endpoint selected
+at capture. Switching from local to remote does not authorize older jobs.
+The worker checks the saved settings at dispatch and before each upload.
+Opting out, changing the destination or key variable, or making the settings
+unreadable stops further uploads. Audio and stem files must not be symlinks.
 
 Before transcription, the engine requires the exact job's saved policy to
 say normal sensitivity and capture enabled. Restricted, capture-disabled,
@@ -66,7 +74,8 @@ recording checkpoints do not upload audio. The engine has no retries,
 redirects, or fallback. Any request, response, or policy error fails the job
 and leaves the recording and stems on disk. A dead remote worker also requires
 manual recovery rather than an automatic repeat upload. Provider error bodies
-and transport diagnostics are not copied into errors or job files.
+and transport diagnostics are not copied into errors or job files. Responses
+that echo the active credential in segment text or language are rejected.
 
 `minutes health`, desktop Settings → Transcription, and recording disclosure
 text identify the remote host. The option is absent from onboarding. Health

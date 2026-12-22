@@ -3866,6 +3866,7 @@ fn cmd_record(
     minutes_core::pid::write_recording_metadata_with_context(
         capture_mode,
         context_session_id.as_deref(),
+        config,
     )
     .ok();
     let _desktop_context_collector = context_session_id.as_ref().and_then(|session_id| {

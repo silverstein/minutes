@@ -739,6 +739,11 @@ fn link_preserved_capture_into_job(
     job_id: &str,
     preserved_audio_path: &Path,
 ) -> std::io::Result<PathBuf> {
+    if !fs::symlink_metadata(preserved_audio_path)?.is_file() {
+        return Err(std::io::Error::other(
+            "preserved audio must be a regular file",
+        ));
+    }
     let destination = job_capture_path_for_source(job_id, preserved_audio_path);
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
@@ -1846,6 +1851,16 @@ fn process_pending_jobs_with_transcriber(
         // C++-static-teardown abort during process exit; the two together
         // are what stop SIGABRT from reaching the UI (issue #229).
         let transcribe_outcome = catch_unwind(AssertUnwindSafe(|| {
+            // A drain can outlive a Settings change. The worker snapshot alone
+            // never grants permission to upload a newly queued recording.
+            if crate::transcribe::effective_batch_engine(&transcription_config)
+                == "openai-compatible"
+            {
+                crate::transcribe::authorize_queued_upload(
+                    job.recording_policy.as_ref(),
+                    &transcription_config,
+                )?;
+            }
             transcribe(
                 &audio_path,
                 job.content_type,

@@ -152,12 +152,13 @@ pub struct ProcessingStatus {
 }
 
 pub fn write_recording_metadata(mode: CaptureMode) -> std::io::Result<()> {
-    write_recording_metadata_with_context(mode, None)
+    write_recording_metadata_with_context(mode, None, &Config::default())
 }
 
 pub fn write_recording_metadata_with_context(
     mode: CaptureMode,
     context_session_id: Option<&str>,
+    config: &Config,
 ) -> std::io::Result<()> {
     let path = recording_meta_path();
     if let Some(parent) = path.parent() {
@@ -166,7 +167,7 @@ pub fn write_recording_metadata_with_context(
 
     let metadata = RecordingMetadata {
         policy_recorded_at: Some(chrono::Local::now()),
-        recording_policy: crate::sensitive::recording_policy(),
+        recording_policy: crate::sensitive::recording_policy(config),
         mode,
         context_session_id: context_session_id.map(str::to_string),
     };

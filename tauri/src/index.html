@@ -16113,7 +16113,10 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           ['settings-transcription-remote-model', 'openai_compatible_model'],
           ['settings-transcription-key-env', 'openai_compatible_api_key_env'],
           ['settings-transcription-upload-limit', 'openai_compatible_max_upload_bytes'],
-        ]) document.getElementById(id).value = s.transcription[key] ?? '';
+        ]) {
+          const input = document.getElementById(id);
+          input.defaultValue = input.value = s.transcription[key] ?? '';
+        }
         refreshParakeetInstall();
         if (engineAppleOpt) {
           engineAppleOpt.disabled = true;
@@ -16889,24 +16892,49 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         button.disabled = false;
       }
     });
-    document.getElementById('settings-transcription-base-url').addEventListener('change', async (e) => {
-      await invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_base_url', value: e.target.value });
-      await loadSettings();
-    });
-    document.getElementById('settings-transcription-remote-model').addEventListener('change', async (e) => {
-      await invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_model', value: e.target.value });
-      await loadSettings();
-    });
-    document.getElementById('settings-transcription-key-env').addEventListener('change', async (e) => {
-      await invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_api_key_env', value: e.target.value });
-      await loadSettings();
-    });
-    document.getElementById('settings-transcription-upload-limit').addEventListener('change', async (e) => {
-      await invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_max_upload_bytes', value: e.target.value });
-      await loadSettings();
-    });
+    // Serialize the read/modify/write commands, but never reload unrelated inputs.
+    let remoteSave = Promise.resolve();
+    function saveRemoteField(input, save) {
+      const value = input.value;
+      remoteSave = remoteSave.then(async () => {
+        try {
+          await save(value);
+          input.defaultValue = value;
+        } catch (error) {
+          if (input.value === value) input.value = input.defaultValue;
+          showActionToast('Could not save transcription setting: ' + error, { tone: 'error' });
+          return;
+        }
+        if (input.id !== 'settings-transcription-base-url') return;
+        try {
+          const { transcription, live_transcript: live } = await invoke('cmd_get_settings');
+          const key = document.getElementById('settings-transcription-key-env');
+          if (key.value === key.defaultValue) key.value = transcription.openai_compatible_api_key_env;
+          key.defaultValue = transcription.openai_compatible_api_key_env;
+          if (transcription.resolved_engine !== 'openai-compatible') return;
+          document.getElementById('settings-transcription-engine-detail').textContent = transcription.remote_notice;
+          document.getElementById('settings-live-backend-detail').textContent = describeLiveBackendSelection(
+            live.backend, live.resolved_backend, live.fallback_order, transcription.resolved_engine,
+            Boolean(transcription.apple_speech_status?.selectable), transcription.remote_notice,
+          );
+        } catch (error) {
+          showActionToast('Could not refresh transcription settings: ' + error, { tone: 'error' });
+        }
+      });
+      return remoteSave;
+    }
+    document.getElementById('settings-transcription-base-url').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_base_url', value })));
+    document.getElementById('settings-transcription-remote-model').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_model', value })));
+    document.getElementById('settings-transcription-key-env').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_api_key_env', value })));
+    document.getElementById('settings-transcription-upload-limit').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_max_upload_bytes', value })));
     document.getElementById('settings-transcription-engine').addEventListener('change', async (e) => {
-      await invoke('cmd_set_setting', { section: 'transcription', key: 'engine', value: e.target.value });
+      const value = e.target.value;
+      await remoteSave;
+      await invoke('cmd_set_setting', { section: 'transcription', key: 'engine', value });
       await checkSetup();
       await loadSettings();
     });

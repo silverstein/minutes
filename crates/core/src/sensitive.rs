@@ -113,9 +113,12 @@ pub fn lock_path() -> PathBuf {
 }
 
 /// Policy known before transcription, captured with recording metadata.
-/// Both fields are required when present; missing/invalid policy is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Missing or invalid policy never authorizes an upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingPolicy {
+    /// None for local-only captures and legacy jobs. Never store credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_destination: Option<String>,
     pub sensitivity: Sensitivity,
     pub capture_enabled: bool,
 }
@@ -126,12 +129,13 @@ pub struct RecordingPolicy {
 /// First-party capture callers must snapshot this before starting capture
 /// and carry it to the queue. Reading it at promotion time would lose the
 /// original restriction when a sensitive session has ended.
-pub fn recording_policy() -> Option<RecordingPolicy> {
+pub fn recording_policy(config: &Config) -> Option<RecordingPolicy> {
     let path = session_path();
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(RecordingPolicy {
             sensitivity: Sensitivity::Normal,
             capture_enabled: true,
+            remote_destination: crate::transcribe::remote_destination(config),
         }),
         Ok(metadata) if metadata.is_file() => fs::read(path)
             .ok()
@@ -139,6 +143,7 @@ pub fn recording_policy() -> Option<RecordingPolicy> {
             .map(|_| RecordingPolicy {
                 sensitivity: Sensitivity::Restricted,
                 capture_enabled: false,
+                remote_destination: None,
             }),
         _ => None,
     }

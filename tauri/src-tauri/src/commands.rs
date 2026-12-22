@@ -3990,8 +3990,12 @@ fn start_native_call_recording(
     if let Ok(mut health) = call_capture_health.lock() {
         *health = Some(session.source_health());
     }
-    minutes_core::pid::write_recording_metadata_with_context(mode, context_session_id.as_deref())
-        .ok();
+    minutes_core::pid::write_recording_metadata_with_context(
+        mode,
+        context_session_id.as_deref(),
+        config,
+    )
+    .ok();
     crate::sync_tray_state(app_handle);
     minutes_core::notes::save_recording_start().ok();
     maybe_save_and_show_recording_consent(app_handle, mode, config);
@@ -7224,8 +7228,12 @@ pub fn start_recording(
     let recall_capture_id = context_session_id
         .clone()
         .or_else(crate::recall_tabs::recording_capture_id);
-    minutes_core::pid::write_recording_metadata_with_context(mode, context_session_id.as_deref())
-        .ok();
+    minutes_core::pid::write_recording_metadata_with_context(
+        mode,
+        context_session_id.as_deref(),
+        &config,
+    )
+    .ok();
     crate::sync_tray_state(&app_handle);
 
     minutes_core::notes::save_recording_start().ok();
@@ -14951,10 +14959,17 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
             config.transcription.engine = value.clone();
         }
         ("transcription", "openai_compatible_base_url") => {
-            config.transcription.openai_compatible_base_url = value.clone();
-            minutes_core::transcribe::remote_transcription_host(&config)?;
+            // A new port or path can also select a different provider.
+            if config.transcription.openai_compatible_base_url != value {
+                config.transcription.openai_compatible_base_url = value.clone();
+                minutes_core::transcribe::remote_transcription_host(&config)?;
+                config.transcription.openai_compatible_api_key_env.clear();
+            }
         }
         ("transcription", "openai_compatible_model") => {
+            if value.trim().is_empty() || value.contains(['\r', '\n']) {
+                return Err("Enter a remote transcription model".into());
+            }
             config.transcription.openai_compatible_model = value.clone()
         }
         ("transcription", "openai_compatible_api_key_env") => {
@@ -14971,6 +14986,11 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
             config.transcription.openai_compatible_max_upload_bytes = value
                 .parse()
                 .map_err(|_| "Enter an upload limit in bytes")?;
+            if !(1024..=100_000_000)
+                .contains(&config.transcription.openai_compatible_max_upload_bytes)
+            {
+                return Err("Enter an upload limit between 1024 and 100000000 bytes".into());
+            }
         }
         ("transcription", "model") => config.transcription.model = value.clone(),
         ("transcription", "parakeet_model") => {
@@ -18251,6 +18271,16 @@ mod tests {
                 local.transcription.openai_compatible_base_url,
                 loaded.transcription.openai_compatible_base_url
             );
+            cmd_set_setting(
+                "transcription".into(),
+                "openai_compatible_base_url".into(),
+                "https://other.invalid/v1".into(),
+            )
+            .unwrap();
+            assert!(Config::load()
+                .transcription
+                .openai_compatible_api_key_env
+                .is_empty());
         });
     }
 
@@ -24010,8 +24040,8 @@ fn run_live_session(app: tauri::AppHandle, active: Arc<AtomicBool>, stop_flag: A
 
     // Keep the capture-time restriction even if sensitive-session state
     // changes before the saved WAV is promoted on stop.
-    let recording_policy = minutes_core::sensitive::recording_policy();
     let mut config = Config::load();
+    let recording_policy = minutes_core::sensitive::recording_policy(&config);
     // Re-validate the pinned input device for mid-session disconnects
     // (#189). In-memory only; startup-side persistence is in main.rs.
     minutes_core::capture::auto_heal_missing_recording_device(&mut config);

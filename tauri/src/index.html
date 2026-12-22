@@ -641,16 +641,18 @@
     .recall-header .recall-context-chip-label {
       max-width: 24ch;
     }
-    /* The meeting chip names the meeting, so the context title would repeat
-       it, and the phase that remains is short and says where the
-       conversation is, so it keeps its width. */
-    .recall-header:has(.recall-context-chips:not([hidden]) [data-context-item="meeting"]) .recall-context-label {
+    /* When chips sit inline on the tab row, the context title yields so it
+       neither duplicates the meeting chip nor squeezes tabs when only a
+       document chip remains; the short phase indicator keeps its exact width
+       without an empty third grid column. */
+    .recall-header:has(.recall-context-chips:not([hidden])) .recall-context-label {
       display: none;
     }
-    .recall-header:has(.recall-context-chips:not([hidden])) .recall-header-info {
-      flex: 0 1 auto;
+    .recall-header:has(.recall-context-chips:not([hidden])) .recall-header-info.default-phase {
+      display: none;
     }
-    .recall-header:has(.recall-context-chips:not([hidden]) [data-context-item="meeting"]) .recall-header-info {
+    .recall-header:has(.recall-context-chips:not([hidden])) .recall-header-info:not(.default-phase) {
+      grid-template-columns: auto minmax(0, max-content);
       flex: 0 0 auto;
     }
     .recall-context-chips[hidden] {

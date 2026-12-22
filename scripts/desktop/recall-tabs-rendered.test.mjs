@@ -118,14 +118,19 @@ async function testHeaderLayout(page, url) {
     return document.querySelector('.recall-header').getBoundingClientRect().height;
   });
   const meetingOnly = { meeting: meetingTitle };
+  const documentOnly = { document: 'Board deck draft v7 final final.md' };
   const withDocument = { meeting: meetingTitle, document: 'Board deck draft v7 final final.md' };
   const chipScenarios = [
     { width: 960, items: meetingOnly, resume: true, inline: true },
+    { width: 960, items: documentOnly, resume: true, inline: true },
     { width: 960, items: withDocument, resume: true, inline: true },
     { width: 720, items: meetingOnly, resume: true },
+    { width: 720, items: documentOnly, resume: true },
     { width: 720, items: withDocument, resume: true },
     { width: 640, items: meetingOnly, resume: false, inline: true },
+    { width: 640, items: documentOnly, resume: false, inline: true },
     { width: 560, items: meetingOnly, resume: true },
+    { width: 560, items: documentOnly, resume: true },
     { width: 560, items: withDocument, resume: true, inline: false },
   ];
   for (const { width, items, resume, inline: expected } of chipScenarios) {
@@ -167,8 +172,8 @@ async function testHeaderLayout(page, url) {
     if (expected !== undefined) assert.equal(layout.inline, expected, scenario + (expected ? ' puts the chips on the tab row' : ' keeps the chips on their own row'));
     assert.ok(Math.abs(layout.height - plainHeight) <= 1, scenario + ' keeps the header one row tall ' + layout.height + ' vs ' + plainHeight);
     if (layout.inline) {
-      assert.ok(layout.tabsWidth >= 150, scenario + ' leaves the tabs room beside the chips ' + layout.tabsWidth);
-      assert.equal(layout.contextShown, false, scenario + ' drops the context title the meeting chip repeats');
+      assert.ok(layout.tabsWidth >= 158, scenario + ' leaves the tabs room beside the chips ' + layout.tabsWidth);
+      assert.equal(layout.contextShown, false, scenario + ' yields the context title while chips are inline');
       assert.equal(layout.phaseWhole, true, scenario + ' keeps the whole phase label');
     } else {
       assert.equal(layout.below, true, scenario + ' puts the chip row under the header');

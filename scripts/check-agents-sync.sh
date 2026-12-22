@@ -82,7 +82,16 @@ normalize_plugin_skill() {
     -e 's|"\${CLAUDE_PLUGIN_ROOT}/hooks/lib/|"$MINUTES_SKILLS_ROOT/_runtime/hooks/lib/|g' \
     -e 's|open the meeting in the Minutes desktop app and use the Confirm buttons in the Speakers section|run: `minutes confirm --meeting <path>`|g' \
     -e 's|open it in the Minutes desktop app and confirm the speakers there|run `minutes confirm --meeting <path>` to tag them|g' \
-    -e 's|suggest confirming the names in the Minutes desktop speaker UI if needed|suggest `minutes confirm` to lock it in|g'
+    -e 's|suggest confirming the names in the Minutes desktop speaker UI if needed|suggest `minutes confirm` to lock it in|g' \
+    -e 's|ask the user via AskUserQuestion|ask the user directly|g' \
+    -e 's|Ask the user via AskUserQuestion|Ask the user directly|g' \
+    -e 's|ask via AskUserQuestion|ask the user directly|g' \
+    -e 's|Ask via AskUserQuestion|Ask the user directly|g' \
+    -e 's|Present via AskUserQuestion|Present the options and ask the user|g' \
+    -e 's|Use AskUserQuestion|Ask the user directly|g' \
+    -e 's|using AskUserQuestion|directly with concise options|g' \
+    -e 's|from their AskUserQuestion answers|from their answers|g' \
+    -e 's|→ AskUserQuestion to pick|→ ask the user to pick|g'
 }
 
 normalize_agents_skill() {

@@ -4100,6 +4100,12 @@ fn start_native_call_recording(
             }
         }
     });
+    let mut screen_capture_handle = minutes_core::capture::start_screen_capture_if_enabled(
+        config,
+        &output_path,
+        stop_flag,
+        context_session_id.as_deref(),
+    );
 
     // Native capture bypasses record_to_wav, so it must supervise its own
     // duration/disk policy. Do not infer silence from missing helper telemetry.
@@ -4331,6 +4337,7 @@ fn start_native_call_recording(
                 status.success(),
                 stop_flag.load(Ordering::Relaxed),
             ) {
+                drop(screen_capture_handle.take());
                 let recording_finished_at = chrono::Local::now();
                 let user_notes = capture_workspace.stop_user_notes();
                 let pre_context = minutes_core::notes::read_context();
@@ -4443,6 +4450,7 @@ fn start_native_call_recording(
         }
     }
 
+    drop(screen_capture_handle.take());
     let checkpoint = checkpoint.map(|worker| worker.finish());
     // Snapshot `live/notes.md` and retire `live/` as soon as capture stops.
     capture_workspace.finish();
@@ -15408,6 +15416,48 @@ mod tests {
         let plan = live_capture_plan(&unavailable, MacPermissionStatus::Granted);
         assert!(!plan.both_sides);
         assert!(plan.reason.unwrap().contains("helper"));
+    }
+
+    #[test]
+    fn native_call_recording_stops_screen_capture_before_queueing() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let commands = fs::read_to_string(format!("{manifest}/src/commands.rs"))
+            .expect("failed to read commands.rs");
+        let start = commands
+            .find("fn start_native_call_recording(")
+            .expect("native call recording function");
+        let end = commands[start..]
+            .find("\npub fn recording_active")
+            .map(|offset| start + offset)
+            .expect("native call recording function end");
+        let body = &commands[start..end];
+
+        let desktop_collector = body
+            .find("DesktopContextCollector::start")
+            .expect("desktop context collector");
+        let screen_start = body
+            .find("start_screen_capture_if_enabled")
+            .expect("screen capture start");
+        let supervision_loop = body
+            .find("while !stop_flag.load(Ordering::Relaxed)")
+            .expect("capture supervision loop");
+        assert!(desktop_collector < screen_start);
+        assert!(screen_start < supervision_loop);
+
+        let drops = body
+            .match_indices("drop(screen_capture_handle.take());")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let queues = body
+            .match_indices("queue_native_call_capture_for_processing(")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(drops.len(), 2);
+        assert_eq!(queues.len(), 3);
+        assert!(drops[0] < queues[0]);
+        assert!(queues[0] < drops[1]);
+        assert!(drops[1] < queues[1]);
+        assert!(drops[1] < queues[2]);
     }
 
     #[test]

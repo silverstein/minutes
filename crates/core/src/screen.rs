@@ -357,11 +357,7 @@ pub fn screens_dir_for(audio_path: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
 
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".minutes")
-        .join("screens")
-        .join(stem)
+    crate::Config::minutes_dir().join("screens").join(stem)
 }
 
 /// List all screenshot files in a directory, sorted by name (chronological).
@@ -543,6 +539,23 @@ mod tests {
             std::env::set_var("USERPROFILE", profile);
         } else {
             std::env::remove_var("USERPROFILE");
+        }
+    }
+
+    #[test]
+    fn screens_dir_for_honors_minutes_data_dir() {
+        let _lock = crate::test_support::home_env_lock();
+        let data_dir = tempfile::tempdir().unwrap();
+        let original = std::env::var_os("MINUTES_DATA_DIR");
+        std::env::set_var("MINUTES_DATA_DIR", data_dir.path());
+
+        let derived = screens_dir_for(Path::new("/tmp/native-call.wav"));
+        assert_eq!(derived, data_dir.path().join("screens").join("native-call"));
+
+        if let Some(prev) = original {
+            std::env::set_var("MINUTES_DATA_DIR", prev);
+        } else {
+            std::env::remove_var("MINUTES_DATA_DIR");
         }
     }
 }

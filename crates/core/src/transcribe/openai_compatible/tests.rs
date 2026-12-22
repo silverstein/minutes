@@ -4,6 +4,37 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
 
+struct EnvOverride(&'static str, Option<std::ffi::OsString>);
+
+impl EnvOverride {
+    fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let guard = Self(name, std::env::var_os(name));
+        std::env::set_var(name, value);
+        guard
+    }
+}
+
+impl Drop for EnvOverride {
+    fn drop(&mut self) {
+        if let Some(value) = &self.1 {
+            std::env::set_var(self.0, value);
+        } else {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+
+fn with_remote_home(f: impl FnOnce(&Path)) {
+    crate::test_support::with_temp_home(|root| {
+        // HOME alone cannot isolate a runner's XDG or explicit Minutes paths.
+        // Restore overrides before releasing the shared home lock, even on panic.
+        let _config = EnvOverride::set("MINUTES_CONFIG_PATH", root.join("config.toml"));
+        let _data = EnvOverride::set("MINUTES_DATA_DIR", root.join(".minutes"));
+        assert_eq!(Config::config_path(), root.join("config.toml"));
+        f(root);
+    });
+}
+
 type CapturedRequest = (String, Vec<u8>);
 type ServerHandle = thread::JoinHandle<Vec<CapturedRequest>>;
 
@@ -114,7 +145,7 @@ fn request_reader_waits_for_delayed_body_on_nonblocking_accepted_socket() {
 
 #[test]
 fn multipart_success_keeps_precise_segments_and_anonymous_filename() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         let (base, handle) = server(vec![(200, OK)], |_| {});
         config.transcription.openai_compatible_base_url = base;
@@ -141,7 +172,7 @@ fn multipart_success_keeps_precise_segments_and_anonymous_filename() {
 
 #[test]
 fn chunk_limit_includes_multipart_and_offsets_use_source_samples() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 2);
         let (prefix, suffix, _) = multipart_parts(&config).unwrap();
         config.transcription.openai_compatible_max_upload_bytes =
@@ -164,7 +195,7 @@ fn chunk_limit_includes_multipart_and_offsets_use_source_samples() {
 
 #[test]
 fn missing_key_refuses_before_connect_and_does_not_echo_env_name() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -183,7 +214,7 @@ fn missing_key_refuses_before_connect_and_does_not_echo_env_name() {
 
 #[test]
 fn http_failure_marks_job_failed_and_preserves_recording_and_both_stems() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (base, handle) = server(
             vec![(503, "provider error content must not reach logs")],
             |_| {},
@@ -213,7 +244,7 @@ fn http_failure_marks_job_failed_and_preserves_recording_and_both_stems() {
 
 #[test]
 fn restriction_or_unknown_policy_refuses_without_connecting() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -246,7 +277,7 @@ fn restriction_or_unknown_policy_refuses_without_connecting() {
 
 #[test]
 fn survivor_stems_without_mov_use_capture_group_policy() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         for role in ["system", "voice"] {
             let (mut config, audio) = fixture(root, 1);
             let survivor = audio.with_extension(format!("{role}.wav"));
@@ -265,7 +296,7 @@ fn survivor_stems_without_mov_use_capture_group_policy() {
 
 #[test]
 fn survivor_stems_keep_group_sensitivity_capture_and_corpus_checks() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         for role in ["system", "voice"] {
             for case in ["restricted", "disabled", "outside_corpus", "missing"] {
                 let (mut config, audio) = fixture(root, 1);
@@ -315,7 +346,7 @@ fn survivor_stems_keep_group_sensitivity_capture_and_corpus_checks() {
 
 #[test]
 fn policy_is_rechecked_between_chunks() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 2);
         let (prefix, suffix, _) = multipart_parts(&config).unwrap();
         config.transcription.openai_compatible_max_upload_bytes =
@@ -389,7 +420,7 @@ fn remote_health_and_disclosure_name_only_the_host() {
 
 #[test]
 fn redirect_and_invalid_segments_fail_without_retry() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         for (status, response) in [
             (307, OK),
@@ -410,21 +441,10 @@ fn redirect_and_invalid_segments_fail_without_retry() {
 
 #[test]
 fn bearer_key_is_read_only_from_named_env_and_never_persisted_or_echoed() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         const NAME: &str = "MINUTES_TEST_TRANSCRIPTION_KEY_1355";
         const KEY: &str = "synthetic-test-key-not-a-credential";
-        struct RestoreEnv(Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                if let Some(value) = &self.0 {
-                    std::env::set_var(NAME, value);
-                } else {
-                    std::env::remove_var(NAME);
-                }
-            }
-        }
-        let _restore = RestoreEnv(std::env::var_os(NAME));
-        std::env::set_var(NAME, KEY);
+        let _key = EnvOverride::set(NAME, KEY);
         let (base, handle) = server(vec![(401, KEY)], |_| {});
         let (mut config, job) = desktop_job(root, 1, &base);
         config.transcription.openai_compatible_api_key_env = NAME.into();
@@ -467,7 +487,7 @@ fn bearer_key_is_read_only_from_named_env_and_never_persisted_or_echoed() {
 
 #[test]
 fn crashed_remote_job_is_not_automatically_reuploaded() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         let job = crate::jobs::enqueue_capture_job(
             crate::CaptureMode::Meeting,
@@ -585,7 +605,7 @@ fn queued_upload_requires_capture_and_current_destination() {
         "live_destination_changed",
         "broken_config",
     ] {
-        crate::test_support::with_temp_home(|root| {
+        with_remote_home(|root| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -630,7 +650,7 @@ fn queued_upload_requires_capture_and_current_destination() {
 #[cfg(unix)]
 #[test]
 fn linked_audio_or_stems_are_refused_before_decode() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (config, audio) = fixture(root, 1);
         let other = root.join("other.wav");
         std::fs::copy(&audio, &other).unwrap();
@@ -651,7 +671,7 @@ fn linked_audio_or_stems_are_refused_before_decode() {
 
 #[test]
 fn desktop_job_with_stems_uploads_and_writes_source_offsets_without_markdown() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (base, handle) = server(vec![(200, OK); 4], |_| {});
         let (mut config, job) = desktop_job(root, 2, &base);
         assert_eq!(
@@ -693,7 +713,7 @@ fn desktop_job_with_stems_uploads_and_writes_source_offsets_without_markdown() {
 
 #[test]
 fn desktop_restricted_disabled_and_unknown_jobs_send_zero_requests() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         for case in [
             "sensitive",
             "restricted",
@@ -765,7 +785,7 @@ fn desktop_restricted_disabled_and_unknown_jobs_send_zero_requests() {
 
 #[test]
 fn opting_out_after_first_upload_stops_the_next_stem() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (base, handle) = server(vec![(200, OK)], |_| {
             let mut current = Config::load_strict().unwrap();
             current.transcription.engine = "whisper".into();
@@ -783,7 +803,7 @@ fn opting_out_after_first_upload_stops_the_next_stem() {
 
 #[test]
 fn desktop_job_policy_is_rechecked_before_next_chunk_and_stem() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         for seconds in [1, 2] {
             let (tx, rx) = std::sync::mpsc::channel::<String>();
             let (base, handle) = server(vec![(200, OK)], move |_| {
@@ -809,7 +829,7 @@ fn desktop_job_policy_is_rechecked_before_next_chunk_and_stem() {
 
 #[test]
 fn desktop_stale_missing_or_mismatched_capture_metadata_is_unknown() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         for case in ["stale", "missing", "mode", "context", "malformed"] {
             let (mut config, job) =
                 desktop_job_with_metadata_edit(root, 1, "http://localhost:8000/v1", |path| {
@@ -845,7 +865,7 @@ fn desktop_stale_missing_or_mismatched_capture_metadata_is_unknown() {
 
 #[test]
 fn no_speech_is_an_empty_source_and_other_stem_completes() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         let (base, handle) = server(vec![(200, r#"{"segments":[]}"#)], |_| {});
         config.transcription.openai_compatible_base_url = base;
@@ -877,7 +897,7 @@ fn no_speech_is_an_empty_source_and_other_stem_completes() {
 
 #[test]
 fn standalone_live_promotion_carries_capture_policy() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);
         std::fs::remove_file(audio.with_extension("md")).unwrap();
         let (base, handle) = server(vec![(200, OK)], |_| {});
@@ -923,7 +943,7 @@ fn standalone_live_promotion_carries_capture_policy() {
 
 #[test]
 fn standalone_live_promotion_keeps_restricted_and_unknown_capture_policy() {
-    crate::test_support::with_temp_home(|root| {
+    with_remote_home(|root| {
         for case in ["restricted", "malformed", "unreadable"] {
             let (mut config, audio) = fixture(root, 1);
             std::fs::remove_file(audio.with_extension("md")).unwrap();

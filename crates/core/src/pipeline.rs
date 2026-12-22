@@ -2702,6 +2702,46 @@ fn transcribe_independent_stems(
 /// same area in the diarization path). Stem discovery, including the empty-stem
 /// check via `stem_has_audio`, reuses [`crate::diarize::discover_stem_plan`] so
 /// a single source of truth governs which side files count as "stems present".
+fn append_over_budget_stem_recovery_hint(base: String, canonical: &Path, reason: &str) -> String {
+    if !reason.contains("capture signal duration budget")
+        && !reason.contains("exceeds the resource budget")
+    {
+        return base;
+    }
+
+    let mut recovery_cmds = Vec::new();
+    if let (Some(dir), Some(stem)) = (
+        canonical.parent(),
+        canonical.file_stem().and_then(|s| s.to_str()),
+    ) {
+        for (suffix, out_suffix) in [
+            ("voice.wav", "voice-recovery"),
+            ("system.wav", "system-recovery"),
+        ] {
+            let candidate = dir.join(format!("{stem}.{suffix}"));
+            if candidate.exists() {
+                let out_dir = dir.join(format!("{stem}-{out_suffix}"));
+                recovery_cmds.push(format!(
+                    "minutes recover-stem \"{}\" --output-dir \"{}\"",
+                    candidate.display(),
+                    out_dir.display()
+                ));
+            }
+        }
+    }
+
+    if recovery_cmds.is_empty() {
+        format!(
+            "{base}. Recordings longer than 4 hours are preserved on disk — split each stem losslessly into 1-hour parts with `minutes recover-stem <stem.wav> --output-dir <new-dir>` and run `minutes process` on each part."
+        )
+    } else {
+        format!(
+            "{base}. Recordings longer than 4 hours are preserved on disk — split each stem losslessly into 1-hour parts and process each part:\n  {}\nThen run `minutes process <part-0001.wav>` on each recovered part.",
+            recovery_cmds.join("\n  ")
+        )
+    }
+}
+
 #[cfg(test)]
 fn prepare_transcription_input(
     audio_path: &Path,
@@ -2774,9 +2814,13 @@ fn prepare_transcription_input_for_content(
             }
             return Err(
                 crate::error::TranscribeError::NativeCaptureStemMixUnavailable {
-                    reason: format!(
-                        "native call stem validation failed for {}: {reason}",
-                        canonical.display()
+                    reason: append_over_budget_stem_recovery_hint(
+                        format!(
+                            "native call stem validation failed for {}: {reason}",
+                            canonical.display()
+                        ),
+                        &canonical,
+                        &reason,
                     ),
                 }
                 .into(),
@@ -2871,9 +2915,13 @@ fn prepare_transcription_input_for_content(
                             }
                             return Err(
                                 crate::error::TranscribeError::NativeCaptureStemMixUnavailable {
-                                    reason: format!(
-                                        "native call voice stem validation failed for {}: {reason}",
-                                        canonical.display()
+                                    reason: append_over_budget_stem_recovery_hint(
+                                        format!(
+                                            "native call voice stem validation failed for {}: {reason}",
+                                            canonical.display()
+                                        ),
+                                        &canonical,
+                                        &reason,
                                     ),
                                 }
                                 .into(),
@@ -15712,6 +15760,41 @@ mod prepare_transcription_input_tests {
             crate::diarize::FailureKind::Other { code }
                 if code == crate::health::NATIVE_CALL_SYSTEM_RECOVERY_CODE
         ));
+    }
+
+    #[test]
+    fn over_budget_stem_validation_error_suggests_exact_recover_stem_commands() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mov = dir.path().join("long-call.mov");
+        let voice = dir.path().join("long-call.voice.wav");
+        let system = dir.path().join("long-call.system.wav");
+        fs::write(&mov, b"x").unwrap();
+        fs::write(&voice, b"v").unwrap();
+        fs::write(&system, b"s").unwrap();
+
+        let reason = "native call has no valid survivor; invalid stems: Voice: stem audio exceeds the capture signal duration budget; System: stem audio exceeds the capture signal duration budget";
+        let msg = append_over_budget_stem_recovery_hint(
+            format!(
+                "native call stem validation failed for {}: {reason}",
+                mov.display()
+            ),
+            &mov,
+            reason,
+        );
+        assert!(msg.contains("minutes recover-stem"));
+        assert!(msg.contains(&voice.display().to_string()));
+        assert!(msg.contains(&system.display().to_string()));
+        assert!(msg.contains("long-call-voice-recovery"));
+        assert!(msg.contains("long-call-system-recovery"));
+        assert!(msg.contains("minutes process"));
+
+        // Unrelated validation errors stay unchanged.
+        let other = append_over_budget_stem_recovery_hint(
+            "native call stem validation failed: bad header".into(),
+            &mov,
+            "bad header",
+        );
+        assert_eq!(other, "native call stem validation failed: bad header");
     }
 
     #[test]

@@ -738,6 +738,7 @@ mod tests {
         };
         fs::create_dir_all(&dir).unwrap();
         let job = ProcessingJob {
+            recording_policy: None,
             id: id.into(),
             mode: CaptureMode::Meeting,
             content_type: ContentType::Meeting,

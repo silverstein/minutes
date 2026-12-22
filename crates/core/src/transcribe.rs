@@ -1379,8 +1379,10 @@ pub(crate) fn should_bypass_meeting_chunk_rotation(
     config: &Config,
     private_audio_available: bool,
 ) -> bool {
-    !private_audio_available
-        && chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::DispatchPerChunk
+    // Remote uploads use their own byte limit and source clock, never VAD spans.
+    effective_batch_engine(config) == "openai-compatible"
+        || (!private_audio_available
+            && chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::DispatchPerChunk)
 }
 
 /// The VAD group target for meeting transcription with `config`: Whisper

@@ -376,6 +376,7 @@ pub(super) fn transcribe(
                     start: offset + segment.start,
                     end: offset + segment.end,
                     text: segment.text.trim().to_owned(),
+                    words: Vec::new(),
                 });
             }
         }
@@ -418,6 +419,7 @@ pub(super) fn transcribe(
             ..Default::default()
         },
         segments,
+        acoustic_confidence: Vec::new(),
         detected_language,
     })
 }

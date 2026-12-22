@@ -16387,6 +16387,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .unwrap();
                 assert!(minutes_core::jobs::load_job(&job.id).is_some());

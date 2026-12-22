@@ -121,6 +121,8 @@ fn multipart_success_keeps_precise_segments_and_anonymous_filename() {
         let result = super::super::transcribe_meeting(&audio, &config).unwrap();
         assert_eq!(result.segments[0].start, 0.125);
         assert_eq!(result.segments[0].end, 0.75);
+        assert!(result.segments[0].words.is_empty());
+        assert!(result.acoustic_confidence.is_empty());
         assert_eq!(result.detected_language.as_deref(), Some("en"));
         assert_eq!(result.text, "[0:00] hello from server\n");
         let requests = handle.join().unwrap();
@@ -368,6 +370,12 @@ fn auto_never_selects_remote_and_live_stays_local() {
     );
     config.transcription.engine = "openai-compatible".into();
     assert_eq!(config.effective_live_transcript_backend(), "whisper");
+    for private_audio in [false, true] {
+        assert!(super::super::should_bypass_meeting_chunk_rotation(
+            &config,
+            private_audio
+        ));
+    }
     assert_eq!(
         super::super::effective_batch_engine(&config),
         "openai-compatible"

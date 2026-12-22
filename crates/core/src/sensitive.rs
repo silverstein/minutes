@@ -588,7 +588,10 @@ mod tests {
             let live_guard = pid::create_pid_guard(&pid::live_transcript_pid_path()).unwrap();
             let result = start(Some("Private discussion"));
             assert!(
-                matches!(result, Err(SensitiveError::CaptureActive("live transcript"))),
+                matches!(
+                    result,
+                    Err(SensitiveError::CaptureActive("live transcript"))
+                ),
                 "sensitive mode must not start while Live captures audio: {result:?}"
             );
             assert!(!session_path().exists());

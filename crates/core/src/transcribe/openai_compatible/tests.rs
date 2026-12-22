@@ -144,6 +144,38 @@ fn request_reader_waits_for_delayed_body_on_nonblocking_accepted_socket() {
 }
 
 #[test]
+fn verbose_language_names_and_codes_report_only_known_whisper_codes() {
+    with_remote_home(|root| {
+        let (mut config, audio) = fixture(root, 1);
+        for (response, expected) in [
+            (
+                r#"{"language":"english","segments":[{"start":0,"end":0.75,"text":"hello from server"}]}"#,
+                Some("en"),
+            ),
+            (
+                r#"{"language":" Serbian ","segments":[{"start":0,"end":0.75,"text":"hello from server"}]}"#,
+                Some("sr"),
+            ),
+            (
+                r#"{"language":"YUE","segments":[{"start":0,"end":0.75,"text":"hello from server"}]}"#,
+                Some("yue"),
+            ),
+            (
+                r#"{"language":"unknown","segments":[{"start":0,"end":0.75,"text":"hello from server"}]}"#,
+                None,
+            ),
+        ] {
+            let (base, handle) = server(vec![(200, response)], |_| {});
+            config.transcription.openai_compatible_base_url = base;
+            config.save().unwrap();
+            let result = super::super::transcribe_meeting(&audio, &config).unwrap();
+            assert_eq!(handle.join().unwrap().len(), 1);
+            assert_eq!(result.detected_language.as_deref(), expected);
+        }
+    });
+}
+
+#[test]
 fn multipart_success_keeps_precise_segments_and_anonymous_filename() {
     with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);

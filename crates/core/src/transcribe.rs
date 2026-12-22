@@ -217,8 +217,7 @@ pub struct TranscribeResult {
     /// `segments` when populated (empty when the engine did not report them).
     pub acoustic_confidence: Vec<SegmentAcousticConfidence>,
     /// Language code detected by the ASR engine (e.g. `"en"`, `"es"`).
-    /// `None` when the engine did not report a language or when the whisper
-    /// feature is disabled.
+    /// `None` when the engine did not report a recognized language.
     pub detected_language: Option<String>,
 }
 

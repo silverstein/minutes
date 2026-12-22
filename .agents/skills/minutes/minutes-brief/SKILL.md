@@ -5,10 +5,19 @@ description: Fast non-interactive briefing before any meeting — auto-detects y
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-brief"
 ```
 

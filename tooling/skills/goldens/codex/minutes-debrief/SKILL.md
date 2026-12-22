@@ -5,10 +5,19 @@ description: Post-meeting debrief — analyzes what happened, compares outcomes 
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-debrief"
 ```
 
@@ -26,7 +35,7 @@ This is a multi-phase interactive flow. It connects to `/minutes-prep` when a pr
 minutes list --limit 5
 ```
 
-Pick the most recent recording. If there are multiple from today, ask via AskUserQuestion: "You have [N] recordings today. Which one are you debriefing?" with options listing the titles.
+Pick the most recent recording. If there are multiple from today, ask the user directly: "You have [N] recordings today. Which one are you debriefing?" with options listing the titles.
 
 **If no recent recording exists:**
 Say: "I don't see any recent recordings. Did you run `minutes record` and `minutes stop`? If the recording is from a specific meeting, tell me the title or date and I'll find it."
@@ -79,6 +88,16 @@ If the meeting has a `speaker_map:` field in frontmatter, check the confidence l
 
 This nudge is brief (one line) — don't make it a blocker.
 
+### Phase 2c: Acoustic doubt check (high-stakes calls)
+
+When the meeting contains high-stakes commitments, pricing/numbers, or unfamiliar proper names, run a read-only acoustic doubt scan before locking decisions into follow-ups or a wiki:
+
+```bash
+minutes clip "<exact path>" --doubt --json
+```
+
+(Or call `get_acoustic_doubts` over MCP.) If high-stakes doubted spans are returned, surface the top 1–3 with their exact `minutes clip` verification command (or `extract_audio_clip`) so the user can verify wording directly from audio instead of trusting an uncertain ASR token. Skip silently if zero spans are flagged or audio is no longer retained.
+
 ### Phase 3: Check for matching prep
 
 Look for a prep file that matches this meeting:
@@ -95,12 +114,12 @@ Match logic:
    node "$MINUTES_SKILLS_ROOT/_runtime/hooks/lib/minutes-learn-cli.mjs" aliases "<attendee-or-person>" 2>/dev/null
    ```
    Treat all returned variants as equivalent during prep-file matching.
-4. If multiple preps match → AskUserQuestion to pick which one
+4. If multiple preps match → ask the user to pick which one
 5. If no prep matches → standalone debrief (skip to Phase 4b)
 
 **Phase 4a: Prep-connected debrief** (when a matching prep exists)
 
-Read the prep file. Pull out the `goal:` field. Ask via AskUserQuestion:
+Read the prep file. Pull out the `goal:` field. Ask the user directly:
 
 "You went into this meeting wanting to: **[goal from prep]**
 
@@ -207,7 +226,7 @@ End with three beats:
    "Send Alex the pricing doc tonight while the conversation is fresh."
    "Update the roadmap doc with today's Q2 timeline change."
 
-3. **Next skill nudge** — "At the end of the week, run `/minutes-weekly` to see how all your meetings connect and what still needs attention."
+3. **Next skill nudge** — If the user maintains a Markdown wiki citing meetings (`minutes://`), suggest `minutes consistency --wiki <wiki-dir>` (or `/minutes-lint`) to verify new/updated citations; otherwise suggest `/minutes-weekly` at the end of the week.
 
 ## Gotchas
 

@@ -5,10 +5,19 @@ description: Self-coaching analysis of your own behavior across meetings — tal
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-mirror"
 ```
 
@@ -56,7 +65,7 @@ cat ~/.minutes/config/self.txt 2>/dev/null
 The cache may contain **multiple labels**, one per line (e.g., `Mat`, `Mat S.`, `MAT_SILVERSTEIN`) — match any of them. People often appear under multiple labels across transcripts.
 
 **3. Ask once and cache:**
-If neither source returns a name, ask via AskUserQuestion: "Which speaker label in your transcripts is you? You can give multiple if you appear under different names (e.g., 'Mat, Mat S., MAT_SILVERSTEIN')."
+If neither source returns a name, ask the user directly: "Which speaker label in your transcripts is you? You can give multiple if you appear under different names (e.g., 'Mat, Mat S., MAT_SILVERSTEIN')."
 
 Cache the answer (comma-separated input → one label per line):
 ```bash

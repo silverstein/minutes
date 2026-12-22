@@ -5,10 +5,19 @@ description: Interactive meeting preparation — builds a relationship brief and
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-prep"
 ```
 
@@ -21,7 +30,7 @@ this agent workflow by default and must never be treated as absent evidence.
 
 ## How it works
 
-This is a multi-phase interactive flow, not a single command. Walk the user through each phase using AskUserQuestion, pushing back on vague answers.
+This is a multi-phase interactive flow, not a single command. Walk the user through each phase directly with concise options, pushing back on vague answers.
 
 ### Phase 0: Calendar auto-detect (optional, runs first)
 
@@ -56,7 +65,7 @@ command -v m365 2>/dev/null && m365 status --output json 2>/dev/null
 ```
 
 - **If not installed**: skip silently to the next source.
-- **If installed but not logged in** (`status` returns `"Logged out"`): ask the user via AskUserQuestion:
+- **If installed but not logged in** (`status` returns `"Logged out"`): ask the user directly:
   > "I found the Microsoft 365 CLI (`m365`) but you're not logged in. Want me to start the login flow so I can pull your Outlook calendar?"
   - If **yes**: run `m365 login --authType browser` and wait. Once done, proceed to fetch events below.
   - If **no**: skip to the next source silently.
@@ -77,7 +86,7 @@ Only use the result if the command exits with code 0 and returns a non-empty JSO
 **5. None available** — skip to Phase 1 and ask manually.
 
 **If upcoming meetings are found:**
-Present via AskUserQuestion: "I see you have these meetings coming up today:
+Present the options and ask the user: "I see you have these meetings coming up today:
 - [time] — [title] with [attendees]
 - [time] — [title] with [attendees]
 
@@ -94,7 +103,7 @@ Silently skip to Phase 1. Don't error or apologize — just ask manually.
 
 If Phase 0 already identified the person, skip this phase.
 
-Otherwise, ask via AskUserQuestion: "Who are you meeting with?"
+Otherwise, ask the user directly: "Who are you meeting with?"
 
 **If the answer is specific** (a name like "Alex" or "Case"):
 → Check for learned aliases first:
@@ -150,7 +159,7 @@ Then skip the relationship brief and go straight to Phase 3 with whatever contex
 
 ### Phase 3: What do you want to accomplish?
 
-Ask via AskUserQuestion: "What's the one thing you'd regret not discussing in this meeting?"
+Ask the user directly: "What's the one thing you'd regret not discussing in this meeting?"
 
 **If the answer is specific** ("finalize the pricing at monthly billing", "get a commitment on the hire"):
 → Frame talking points around that goal. Connect it to relationship data — e.g., "Alex's mentioned pricing 3 times recently. She's ready for this conversation."
@@ -201,7 +210,7 @@ Use the person's first name (lowercase) as the slug — e.g., `sarah`, not `sara
 End with three beats:
 
 1. **Signal reflection** — Quote a specific thing the user said during the session.
-   "You said '[exact quote from their AskUserQuestion answers]' — that's your north star for this call."
+   "You said '[exact quote from their answers]' — that's your north star for this call."
 
 2. **Assignment** — One concrete real-world action before the meeting. Not "go build it" — something specific.
    Examples: "Text Alex before your call that you want to finalize pricing."

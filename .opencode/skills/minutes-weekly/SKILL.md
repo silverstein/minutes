@@ -6,10 +6,17 @@ compatibility: opencode
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.opencode/skills"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.opencode/skills" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.opencode/skills"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.config/opencode/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-weekly"
 ```
 

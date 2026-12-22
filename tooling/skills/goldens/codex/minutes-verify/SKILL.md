@@ -5,10 +5,19 @@ description: Verify that Minutes is properly set up and working — model downlo
 
 ## Skill Path
 
-Before running helper scripts or opening bundled references, set:
+Before running helper scripts or opening bundled references, resolve where this skill pack is installed:
 
 ```bash
-export MINUTES_SKILLS_ROOT="$(git rev-parse --show-toplevel)/.agents/skills/minutes"
+if [ -z "${MINUTES_SKILLS_ROOT:-}" ]; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$REPO_ROOT/.agents/skills/minutes"
+  elif [ -d "$HOME/.agents/skills/minutes" ]; then
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills/minutes"
+  else
+    export MINUTES_SKILLS_ROOT="$HOME/.agents/skills"
+  fi
+fi
 export MINUTES_SKILL_ROOT="$MINUTES_SKILLS_ROOT/minutes-verify"
 ```
 
@@ -43,8 +52,9 @@ The script checks each component and outputs a pass/fail status for each. Read t
 
 If any checks fail, tell the user exactly what to do:
 
-- **Binary missing** → `cargo build --release` in the minutes repo, then add to PATH
+- **Binary missing** → `brew install --cask silverstein/tap/minutes` (macOS desktop + CLI), `brew install silverstein/tap/minutes`, or `cargo install minutes-cli`
 - **No model** → `minutes setup --model small` (recommended) or `--model tiny` (faster, lower quality)
+- **Stale voiceprint (optional)** → Run `minutes voice status`; if a Legacy CAM++ profile is flagged as stale (`v0.3`), re-enroll under `v0.4`
 - **No meetings dir** → `mkdir -p ~/meetings/memos` — will also be created on first recording
 - **Stale PID** → `rm ~/.minutes/recording.pid` — previous recording crashed without cleanup
 - **Audio input warning** → Treat as CLI-context-only. If the signed desktop app's Readiness Center shows Audio input/Microphone as ready, trust the desktop app identity.

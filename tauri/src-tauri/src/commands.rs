@@ -11319,9 +11319,11 @@ pub(crate) fn spawn_terminal_tab(
         crate::context::clear_general_assistant_context(&workspace)?;
         let agent_name = agent_override.unwrap_or(&config.assistant.agent);
         let agent_bin = resolve_agent_binary(agent_name).map_err(|err| err.user_message())?;
+        crate::context::refresh_project_skills(&root);
         let mut agent_args = crate::context::assistant_skills::terminal_args(
             agent_name,
             filtered_agent_args(agent_name, &config.assistant.agent_args),
+            &root,
             &workspace,
         );
         // Claude discovers these project-local hooks even when started manually
@@ -27080,6 +27082,7 @@ mod recall_shell_launch_tests {
         let args = crate::context::assistant_skills::terminal_args(
             "claude",
             vec!["--settings".into(), "user.json".into(), "--continue".into()],
+            workspace,
             workspace,
         );
         let result = recall_tab_claude_args(args, workspace, Some("session-1"));

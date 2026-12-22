@@ -66,3 +66,12 @@ exclude project skills retain their documented behavior.
 After an upgrade, an already-running assistant needs one new Terminal session
 so it receives the added directory. Reopening an existing session cannot
 retroactively change its launch arguments.
+
+## Update, December 2026
+
+`--add-dir` only reached Claude when the app launched it. A `claude` typed in the
+assistant root or in a Recall shell tab had no Minutes skills, with nothing to
+say why. Recall already writes its own hooks to the root's `.claude`, refusing
+symlinks (#1350, #1372), so the skills now go there under the same rule, with a
+per-skill ownership marker. `--add-dir` remains the fallback when the root does
+not have every bundled skill.

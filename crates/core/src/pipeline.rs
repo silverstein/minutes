@@ -4347,6 +4347,7 @@ mod authorized_process_input_tests {
 
     #[test]
     fn descriptor_authority_never_discovers_an_ambient_screen_directory() {
+        let _lock = crate::test_support::home_env_lock();
         let audio_path = Path::new("/synthetic/meeting.wav");
         assert!(resolve_screen_context_directory(None, audio_path, true).is_none());
         assert_eq!(

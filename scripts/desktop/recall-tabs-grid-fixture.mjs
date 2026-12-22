@@ -19,7 +19,7 @@ function productionFunction(source, name) {
 }
 
 export function gridFixture(source, css, controller, { meetingOpen = false } = {}) {
-  const header = source.slice(source.indexOf('    <div class="recall-header"'), source.indexOf('    <div class="recall-context-chips"'));
+  const header = source.slice(source.indexOf('    <div class="recall-header"'), source.indexOf('    <div class="recall-note"'));
   const closeMenuHandler = source.match(/    currentWindow.listen\('minutes:\/\/close-context',[\s\S]+?^    \}\);/m)[0];
   return `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/styles/ui-zoom-tokens.css"><link rel="stylesheet" href="/vendor/xterm/xterm.css"><style>${css}</style></head><body>
 <div id="fixture-meetings" style="position:absolute;left:780px;top:0;width:180px"></div>
@@ -41,7 +41,10 @@ recallExitBanner.id='fixture-exit';recallExitBanner.textContent='Conversation pr
 let recallTabsModel={active:null,tabs:${JSON.stringify(meetingOpen ? ['one','two','three','four'] : ['one','two','three'])}.map((id,index)=>({id,title:'Chat '+(index+1),status:'done',shell:true}))};
 const calls=[],grids=new Map(),getTerminalFontSize=()=>13,isEffectiveDarkTheme=()=>true;
 window.MINUTES_XTERM_THEME_QUERY=matchMedia('(prefers-color-scheme:dark)');
-const applyRecallTerminalTheme=()=>({background:'#171717',foreground:'#fafafa'}),refreshRecallContextChips=()=>{},renderRecallContextChips=()=>{};
+const applyRecallTerminalTheme=()=>({background:'#171717',foreground:'#fafafa'}),refreshRecallContextChips=()=>{},recallContextChips=document.getElementById('recall-context-chips'),dropRecallContextItem=item=>calls.push({command:'drop_context',args:{item}});
+${source.match(/^    const RECALL_TABS_MIN_WIDTH = \d+;$/m)[0]}
+${productionFunction(source, 'placeRecallContextChips')}
+${productionFunction(source, 'renderRecallContextChips')}
 const recallHeaderInfo=document.getElementById('recall-header-info'),recallPhaseLabel=document.getElementById('recall-phase-label');
 const recallContextLabel=document.getElementById('recall-context-label');
 ${productionFunction(source, 'setRecallContextLabel')}
@@ -51,6 +54,7 @@ const setRecallPhase=(phase,title)=>{
   recallHeaderInfo.classList.toggle('default-phase',phase==='recall');
   recallPhaseLabel.textContent=phase[0].toUpperCase()+phase.slice(1);
   setRecallContextLabel(title);
+  placeRecallContextChips();
 };
 const registerPtyListeners=async()=>{},registerRecallTerminalFileDrop=async()=>{};
 const activeSearchQuery='',meetingRowsState=null,setHighlightedText=(node,text)=>{node.textContent=text;},formatTime=()=> '12:00';

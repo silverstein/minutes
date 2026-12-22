@@ -53,6 +53,13 @@ import {
   enforceRestrictedContentPolicy,
   enrichWithFrontmatter,
   extractMarkdownSection,
+  formatDoubtReportSummary,
+  formatWikiIncompleteNote,
+  isContentBearingAgentTool,
+  parseClipTimestampMs,
+  validateClipRange,
+  validateWikiDirPath,
+  withPolicyBoundMeetingTarget,
   findStaleMinutesExtension,
   isClaudeDesktopExtension,
   getEffectiveMeetingsDir,
@@ -7033,5 +7040,146 @@ describe("stale Claude Desktop extension detection (#1220)", () => {
     expect(text).toMatch(/alongside this server \(v\d+\.\d+\.\d+\)/);
     expect(text).toContain("Settings → Extensions");
     expect(text).toMatch(/remove or update/i);
+  });
+});
+
+describe("Bets 2 & 4 MCP grounding and wiki provenance guards", () => {
+  const dirsToClean: string[] = [];
+
+  afterEach(() => {
+    while (dirsToClean.length > 0) {
+      const dir = dirsToClean.pop()!;
+      nodeRmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gates get_acoustic_doubts and extract_audio_clip behind per-call content trust readiness", () => {
+    expect(isContentBearingAgentTool("get_acoustic_doubts")).toBe(true);
+    expect(isContentBearingAgentTool("extract_audio_clip")).toBe(true);
+    expect(isContentBearingAgentTool("consistency_report")).toBe(true);
+  });
+
+  it("validates clip timestamps and ranges matching Rust clip::parse_timestamp", () => {
+    expect(parseClipTimestampMs("85", "start")).toEqual({ trimmed: "85", ms: 85_000 });
+    expect(parseClipTimestampMs(" 01:25 ", "start")).toEqual({ trimmed: "01:25", ms: 85_000 });
+    expect(parseClipTimestampMs("120:00", "start")).toEqual({ trimmed: "120:00", ms: 7_200_000 });
+    expect(parseClipTimestampMs("00:01:25.5", "end")).toEqual({ trimmed: "00:01:25.5", ms: 85_500 });
+    expect(validateClipRange("01:25", "01:45")).toEqual({ start: "01:25", end: "01:45" });
+    for (const bad of ["", "   ", "-5", "01:99", "1:60:00", "--out=/tmp/pwn.wav", "01:25-01:45", "10;rm -rf /"]) {
+      expect(() => parseClipTimestampMs(bad, "start")).toThrow(/Invalid start timestamp/);
+    }
+    expect(() => validateClipRange("02:00", "01:00")).toThrow(/must be after start/);
+    expect(() => validateClipRange("01:00", "01:00")).toThrow(/must be after start/);
+  });
+
+  it("formats Rust DoubtReport spans and incomplete wiki scan notes accurately", () => {
+    const summary = formatDoubtReportSummary({
+      total_segments_scanned: 12,
+      spans: [
+        {
+          id: "doubt-01",
+          start_ms: 85_000,
+          end_ms: 92_000,
+          clip_range_str: "01:23-01:34",
+          clip_command: "minutes clip pricing-sync 01:23-01:34",
+          speaker: "Sarah",
+          text: "Let's cap the enterprise tier at $140k.",
+          reasons: [
+            { kind: "low_token_confidence", min_prob: 0.31, low_words: ["$140k"] },
+            { kind: "speaker_overlap", speakers: ["Sarah", "Alex"] },
+          ],
+        },
+      ],
+    });
+    expect(summary).toContain("01:23-01:34 [Sarah]");
+    expect(summary).toContain("low_token_confidence (min p=0.31): $140k");
+    expect(summary).toContain("speaker_overlap (Sarah, Alex)");
+    expect(summary).toContain("clip: minutes clip pricing-sync 01:23-01:34");
+    expect(summary).not.toContain("[object Object]");
+    expect(summary).not.toContain("?-?");
+
+    expect(formatWikiIncompleteNote({ scan_truncated: false, files_skipped: 0 })).toBeNull();
+    expect(formatWikiIncompleteNote({ scan_truncated: true, files_skipped: 2 })).toContain(
+      "scan limit reached (results truncated); 2 file(s) skipped"
+    );
+  });
+
+  it("rejects empty, NUL, and restricted-root wiki_dir values", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "minutes-wiki-guard-"));
+    dirsToClean.push(tmp);
+    const minutesHome = join(tmp, ".minutes");
+    const restricted = join(minutesHome, "restricted");
+    const nested = join(restricted, "notes");
+    const safeWiki = join(tmp, "wiki");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(safeWiki, { recursive: true });
+
+    const prevHome = process.env.MINUTES_HOME;
+    process.env.MINUTES_HOME = minutesHome;
+    try {
+      expect(validateWikiDirPath(safeWiki)).toBe(safeWiki);
+      expect(() => validateWikiDirPath("")).toThrow(/non-empty/);
+      expect(() => validateWikiDirPath("   ")).toThrow(/non-empty/);
+      expect(() => validateWikiDirPath(`${safeWiki}\0bad`)).toThrow(/non-empty/);
+      expect(() => validateWikiDirPath(restricted)).toThrow(/restricted directory/);
+      expect(() => validateWikiDirPath(nested)).toThrow(/restricted directory/);
+    } finally {
+      if (prevHome === undefined) delete process.env.MINUTES_HOME;
+      else process.env.MINUTES_HOME = prevHome;
+    }
+  });
+
+  it("authorizes only active non-restricted corpus meetings in withPolicyBoundMeetingTarget", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "minutes-clip-policy-"));
+    dirsToClean.push(tmp);
+    const meetingsDir = join(tmp, "meetings");
+    const outsideDir = join(tmp, "outside");
+    mkdirSync(meetingsDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const normalPath = join(meetingsDir, "2026-12-20-pricing.md");
+    const restrictedPath = join(meetingsDir, "2026-12-20-board.md");
+    const outsidePath = join(outsideDir, "2026-12-20-other.md");
+    writeFileSync(
+      normalPath,
+      "---\ntitle: Pricing Sync\ntype: meeting\ndate: 2026-12-20T10:00:00Z\nduration: 5m\n---\n\n## Transcript\n\n[0:05] Hello\n"
+    );
+    writeFileSync(
+      restrictedPath,
+      "---\ntitle: Board\ntype: meeting\ndate: 2026-12-20T11:00:00Z\nduration: 5m\nsensitivity: restricted\n---\n\n## Transcript\n\n[0:05] Secret\n"
+    );
+    writeFileSync(
+      outsidePath,
+      "---\ntitle: Outside\ntype: meeting\ndate: 2026-12-20T12:00:00Z\nduration: 5m\n---\n\n## Transcript\n\n[0:05] Nope\n"
+    );
+
+    let invocations = 0;
+    const seen = await withPolicyBoundMeetingTarget(
+      normalPath,
+      meetingsDir,
+      async (canonicalPath, canonicalRoot) => {
+        invocations += 1;
+        return { canonicalPath, canonicalRoot };
+      }
+    );
+    expect(invocations).toBe(1);
+    expect(seen.canonicalPath).toBe(realpathSync(normalPath));
+    expect(seen.canonicalRoot).toBe(realpathSync(meetingsDir));
+
+    await expect(
+      withPolicyBoundMeetingTarget(restrictedPath, meetingsDir, async () => {
+        invocations += 1;
+        return "should-not-run";
+      })
+    ).rejects.toThrow(/Access denied/);
+
+    await expect(
+      withPolicyBoundMeetingTarget(outsidePath, meetingsDir, async () => {
+        invocations += 1;
+        return "should-not-run";
+      })
+    ).rejects.toThrow(/Access denied/);
+
+    expect(invocations).toBe(1);
   });
 });

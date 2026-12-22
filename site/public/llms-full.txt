@@ -2,7 +2,7 @@
 
 > Generated file. Do not edit by hand.
 > Source: manifest.json + crates/mcp/src/index.ts + site/lib/skills-catalog.json
-> Last generated: 2026-12-21
+> Last generated: 2026-12-22
 
 ## Product
 
@@ -86,9 +86,11 @@ Either way the extension always starts and lists its tools, so if something is m
 - `search_context` — Search desktop-context events bound to one exact normal meeting source Docs: https://useminutes.app/docs/mcp/tools#tool-search-context
 - `get_moment` — Show the local desktop-context rewind bound to one exact normal meeting source Docs: https://useminutes.app/docs/mcp/tools#tool-get-moment
 - `get_screen_context` — Retrieve bounded, verified screenshots bound to one exact normal meeting source Docs: https://useminutes.app/docs/mcp/tools#tool-get-screen-context
+- `get_acoustic_doubts` — Inspect one exact normal meeting for high-stakes acoustically doubted spans and suggested clip commands Docs: https://useminutes.app/docs/mcp/tools#tool-get-acoustic-doubts
+- `extract_audio_clip` — Extract a surgical timestamped WAV clip from one exact normal meeting into Minutes' default clips folder Docs: https://useminutes.app/docs/mcp/tools#tool-extract-audio-clip
 - `process_audio` — On macOS and Linux, process bounded inbox or Downloads WAV audio; compressed/private containers and Windows fail closed without reading audio; retained library recordings are unavailable Docs: https://useminutes.app/docs/mcp/tools#tool-process-audio
 - `add_note` — Add a timestamped note to the current active recording; existing meeting files are not mutable from this assistant tool Docs: https://useminutes.app/docs/mcp/tools#tool-add-note
-- `consistency_report` — Flag conflicting decisions and stale commitments Docs: https://useminutes.app/docs/mcp/tools#tool-consistency-report
+- `consistency_report` — Flag conflicting decisions, stale commitments, and optional Markdown wiki provenance drift Docs: https://useminutes.app/docs/mcp/tools#tool-consistency-report
 - `get_person_profile` — Build a profile from policy-authorized meetings within supported corpus bounds Docs: https://useminutes.app/docs/mcp/tools#tool-get-person-profile
 - `research_topic` — Research a topic across policy-authorized meetings within supported corpus bounds Docs: https://useminutes.app/docs/mcp/tools#tool-research-topic
 - `start_dictation` — Start dictation mode — speech to clipboard and daily notes Docs: https://useminutes.app/docs/mcp/tools#tool-start-dictation

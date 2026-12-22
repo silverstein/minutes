@@ -83,6 +83,8 @@ pub enum WikiLintError {
         "wiki directory ({wiki}) cannot be the same as or nested inside the meetings directory ({meetings})"
     )]
     OverlappingRoots { wiki: PathBuf, meetings: PathBuf },
+    #[error("wiki directory ({wiki}) cannot be inside the restricted directory ({restricted})")]
+    RestrictedWikiRoot { wiki: PathBuf, restricted: PathBuf },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -274,6 +276,21 @@ pub fn lint_wiki(
     config: &Config,
     consistency: Option<&ConsistencyReport>,
 ) -> Result<WikiLintReport, WikiLintError> {
+    lint_wiki_in(
+        wiki_dir,
+        config,
+        consistency,
+        &Config::minutes_dir().join("restricted"),
+    )
+}
+
+/// [`lint_wiki`] with an explicit restricted directory (for unit tests).
+pub fn lint_wiki_in(
+    wiki_dir: &Path,
+    config: &Config,
+    consistency: Option<&ConsistencyReport>,
+    restricted_dir: &Path,
+) -> Result<WikiLintReport, WikiLintError> {
     if !wiki_dir.exists() {
         return Err(WikiLintError::WikiDirNotFound(wiki_dir.to_path_buf()));
     }
@@ -298,6 +315,15 @@ pub fn lint_wiki(
             meetings: canonical_meetings,
         });
     }
+    let canonical_restricted = restricted_dir.canonicalize().ok();
+    if let Some(ref restricted) = canonical_restricted {
+        if canonical_wiki == *restricted || canonical_wiki.starts_with(restricted) {
+            return Err(WikiLintError::RestrictedWikiRoot {
+                wiki: canonical_wiki,
+                restricted: restricted.clone(),
+            });
+        }
+    }
 
     let index = build_meeting_index(&canonical_meetings);
     let superseded_by_path = index_superseded_decisions(consistency);
@@ -316,7 +342,9 @@ pub fn lint_wiki(
         .max_depth(MAX_WIKI_SCAN_DEPTH)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| !should_skip_wiki_entry(e, &canonical_meetings))
+        .filter_entry(|e| {
+            !should_skip_wiki_entry(e, &canonical_meetings, canonical_restricted.as_deref())
+        })
     {
         let Ok(entry) = entry else {
             files_skipped += 1;
@@ -444,7 +472,11 @@ pub fn lint_wiki(
     })
 }
 
-fn should_skip_wiki_entry(entry: &walkdir::DirEntry, canonical_meetings: &Path) -> bool {
+fn should_skip_wiki_entry(
+    entry: &walkdir::DirEntry,
+    canonical_meetings: &Path,
+    canonical_restricted: Option<&Path>,
+) -> bool {
     if entry.depth() == 0 {
         return false;
     }
@@ -454,6 +486,10 @@ fn should_skip_wiki_entry(entry: &walkdir::DirEntry, canonical_meetings: &Path) 
     // Never lint raw meeting transcripts as wiki pages when meetings_dir is
     // nested inside wiki_dir (e.g. an Obsidian vault holding both).
     if entry.path() == canonical_meetings {
+        return true;
+    }
+    // Never descend into Minutes' restricted data directory.
+    if canonical_restricted.is_some_and(|restricted| entry.path() == restricted) {
         return true;
     }
     let name = entry.file_name();
@@ -2034,5 +2070,52 @@ duration: 10m 00s\n\
             .findings
             .iter()
             .any(|f| f.kind == WikiLintKind::StaleCitedCommitment && f.line == 3));
+    }
+
+    #[test]
+    fn rejects_wiki_root_inside_restricted_directory_and_skips_nested_restricted_dir() {
+        let meetings_dir = tempfile::tempdir().unwrap();
+        let restricted_root = tempfile::tempdir().unwrap();
+        let nested_wiki = restricted_root.path().join("notes");
+        std::fs::create_dir_all(&nested_wiki).unwrap();
+        std::fs::write(
+            nested_wiki.join("secret.md"),
+            "See [minutes://2026-12-10-pricing-sync](minutes://2026-12-10-pricing-sync).\n",
+        )
+        .unwrap();
+
+        let config = Config {
+            output_dir: meetings_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            lint_wiki_in(
+                restricted_root.path(),
+                &config,
+                None,
+                restricted_root.path()
+            ),
+            Err(WikiLintError::RestrictedWikiRoot { .. })
+        ));
+        assert!(matches!(
+            lint_wiki_in(&nested_wiki, &config, None, restricted_root.path()),
+            Err(WikiLintError::RestrictedWikiRoot { .. })
+        ));
+
+        // If a parent directory contains the restricted directory, the walk skips it.
+        let parent_dir = tempfile::tempdir().unwrap();
+        let child_restricted = parent_dir.path().join("restricted-vault");
+        std::fs::create_dir_all(&child_restricted).unwrap();
+        std::fs::write(
+            child_restricted.join("private.md"),
+            "See [minutes://missing](minutes://missing).\n",
+        )
+        .unwrap();
+        std::fs::write(parent_dir.path().join("public.md"), "# Clean page\n").unwrap();
+
+        let report = lint_wiki_in(parent_dir.path(), &config, None, &child_restricted).unwrap();
+        assert_eq!(report.files_scanned, 1);
+        assert!(report.findings.is_empty());
     }
 }

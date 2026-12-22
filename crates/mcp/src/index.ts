@@ -16,7 +16,9 @@
  *   - search_context: Search app and captured window-title desktop context
  *   - get_moment: Show the local rewind around a linked artifact, session, or timestamp
  *   - get_screen_context: Retrieve bounded, session-linked screen images
- *   - consistency_report: Flag conflicting decisions and stale commitments
+ *   - get_acoustic_doubts: Inspect high-stakes acoustically doubted transcript spans for a meeting
+ *   - extract_audio_clip: Extract a surgical timestamped WAV clip from a meeting for grounding
+ *   - consistency_report: Flag conflicting decisions, stale commitments, and optional Markdown wiki provenance drift
  *   - get_person_profile: Policy-authorized live profile for a person
  *   - track_commitments: Live open/stale action and intent commitments
  *   - relationship_map: bounded process-private policy-fresh core projection
@@ -72,7 +74,7 @@ import {
   statSync,
 } from "fs";
 import { access, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
-import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "path";
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 import { homedir } from "os";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
@@ -600,6 +602,8 @@ const CONTENT_BEARING_AGENT_TOOLS = new Set([
   "search_context",
   "get_moment",
   "get_screen_context",
+  "get_acoustic_doubts",
+  "extract_audio_clip",
   "consistency_report",
   "get_person_profile",
   "research_topic",
@@ -1112,6 +1116,188 @@ function contextSourceAuthorizationSessionId(
     throw new Error("Desktop context source authorization no longer matches the live meeting.");
   }
   return receipt.session_id;
+}
+
+export function parseClipTimestampMs(raw: string, label: string): { trimmed: string; ms: number } {
+  const trimmed = raw.trim();
+  const invalid = () =>
+    new Error(
+      `Invalid ${label} timestamp "${raw}". Use MM:SS, HH:MM:SS, or non-negative seconds (for example "01:25", "120:00", or "85").`
+    );
+  if (!trimmed) throw invalid();
+  const parts = trimmed.split(":");
+  if (parts.length > 3) throw invalid();
+
+  const secPart = parts[parts.length - 1]!;
+  const dotIdx = secPart.indexOf(".");
+  let secIntStr = secPart;
+  let fracMs = 0;
+  if (dotIdx !== -1) {
+    if (secPart.indexOf(".", dotIdx + 1) !== -1) throw invalid();
+    secIntStr = secPart.slice(0, dotIdx);
+    const fracStr = secPart.slice(dotIdx + 1);
+    if (!secIntStr || !fracStr || !/^\d+$/.test(secIntStr) || !/^\d+$/.test(fracStr)) {
+      throw invalid();
+    }
+    const padded = fracStr.slice(0, 3).padEnd(3, "0");
+    fracMs = Number.parseInt(padded, 10);
+  } else if (!/^\d+$/.test(secIntStr)) {
+    throw invalid();
+  }
+  const secInt = Number.parseInt(secIntStr, 10);
+  if (!Number.isSafeInteger(secInt)) throw invalid();
+  const secondsMs = secInt * 1000 + fracMs;
+  if (parts.length > 1 && secondsMs >= 60_000) {
+    throw new Error(`Invalid ${label} timestamp "${raw}": seconds must be below 60.`);
+  }
+
+  let totalMs = secondsMs;
+  const whole = parts.slice(0, -1);
+  for (let i = 0; i < whole.length; i++) {
+    const part = whole[whole.length - 1 - i]!;
+    if (!part || !/^\d+$/.test(part)) throw invalid();
+    const val = Number.parseInt(part, 10);
+    if (!Number.isSafeInteger(val)) throw invalid();
+    if (i === 0 && whole.length === 2 && val >= 60) {
+      throw new Error(`Invalid ${label} timestamp "${raw}": minutes must be below 60.`);
+    }
+    const unitMs = i === 0 ? 60_000 : 3_600_000;
+    totalMs += val * unitMs;
+    if (!Number.isSafeInteger(totalMs)) throw invalid();
+  }
+  return { trimmed, ms: totalMs };
+}
+
+export function validateClipRange(start: string, end: string): { start: string; end: string } {
+  const parsedStart = parseClipTimestampMs(start, "start");
+  const parsedEnd = parseClipTimestampMs(end, "end");
+  if (parsedEnd.ms <= parsedStart.ms) {
+    throw new Error(`Invalid clip range: end "${parsedEnd.trimmed}" must be after start "${parsedStart.trimmed}".`);
+  }
+  return { start: parsedStart.trimmed, end: parsedEnd.trimmed };
+}
+
+export function formatDoubtReason(reason: unknown): string {
+  if (typeof reason === "string") return reason;
+  if (!reason || typeof reason !== "object") return String(reason ?? "");
+  const r = reason as Record<string, unknown>;
+  switch (r.kind) {
+    case "low_token_confidence": {
+      const words = Array.isArray(r.low_words) && r.low_words.length > 0 ? `: ${r.low_words.join(", ")}` : "";
+      const prob = typeof r.min_prob === "number" ? ` (min p=${r.min_prob.toFixed(2)})` : "";
+      return `low_token_confidence${prob}${words}`;
+    }
+    case "high_no_speech_prob":
+      return typeof r.no_speech_prob === "number"
+        ? `high_no_speech_prob (${r.no_speech_prob.toFixed(2)})`
+        : "high_no_speech_prob";
+    case "low_local_snr":
+      return typeof r.drop_db === "number"
+        ? `low_local_snr (-${Math.abs(r.drop_db).toFixed(1)} dB)`
+        : "low_local_snr";
+    case "audio_clipping":
+      return typeof r.clipped_ratio === "number"
+        ? `audio_clipping (${(r.clipped_ratio * 100).toFixed(1)}%)`
+        : "audio_clipping";
+    case "speaker_overlap":
+      return Array.isArray(r.speakers) && r.speakers.length > 0
+        ? `speaker_overlap (${r.speakers.join(", ")})`
+        : "speaker_overlap";
+    case "explicit_uncertainty":
+      return Array.isArray(r.markers) && r.markers.length > 0
+        ? `explicit_uncertainty (${r.markers.join(", ")})`
+        : "explicit_uncertainty";
+    default:
+      return typeof r.kind === "string" ? r.kind : JSON.stringify(r);
+  }
+}
+
+export function formatDoubtReportSummary(report: Record<string, unknown>): string {
+  const spans = Array.isArray(report.spans) ? report.spans : [];
+  const scanned = typeof report.total_segments_scanned === "number" ? report.total_segments_scanned : 0;
+  if (spans.length === 0) {
+    return `No high-stakes acoustic doubts found across ${scanned} segment(s).`;
+  }
+  return [
+    `Found ${spans.length} acoustically doubted span(s) across ${scanned} segment(s):`,
+    ...spans.map((span: any) => {
+      const range =
+        typeof span.clip_range_str === "string" && span.clip_range_str
+          ? span.clip_range_str
+          : `${typeof span.start_ms === "number" ? `${(span.start_ms / 1000).toFixed(1)}s` : "?"}-${typeof span.end_ms === "number" ? `${(span.end_ms / 1000).toFixed(1)}s` : "?"}`;
+      const speaker = span.speaker ? ` [${span.speaker}]` : "";
+      const reasons = Array.isArray(span.reasons)
+        ? span.reasons.map(formatDoubtReason).filter(Boolean).join(", ")
+        : "";
+      const cmd =
+        typeof span.clip_command === "string" && span.clip_command
+          ? `\n  clip: ${span.clip_command}`
+          : "";
+      return `- ${range}${speaker}: "${span.text ?? ""}"${reasons ? ` (${reasons})` : ""}${cmd}`;
+    }),
+  ].join("\n");
+}
+
+export function formatWikiIncompleteNote(wikiProvenance: Record<string, any> | undefined): string | null {
+  if (!wikiProvenance) return null;
+  const parts: string[] = [];
+  if (wikiProvenance.scan_truncated === true) {
+    parts.push("scan limit reached (results truncated)");
+  }
+  if (typeof wikiProvenance.files_skipped === "number" && wikiProvenance.files_skipped > 0) {
+    parts.push(`${wikiProvenance.files_skipped} file(s) skipped`);
+  }
+  return parts.length > 0 ? `Wiki scan incomplete: ${parts.join("; ")}.` : null;
+}
+
+export function validateWikiDirPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("wiki_dir must be a valid non-empty directory path.");
+  }
+  const expanded = expandHomeLikePath(trimmed);
+  const canonicalWiki = canonicalizeRoot(expanded);
+  const restrictedRoot = canonicalizeRoot(
+    join(expandHomeLikePath(process.env.MINUTES_HOME || join(homedir(), ".minutes")), "restricted")
+  );
+  if (
+    canonicalWiki === restrictedRoot ||
+    canonicalWiki.startsWith(restrictedRoot + sep)
+  ) {
+    throw new Error("wiki_dir cannot point to Minutes' restricted directory.");
+  }
+  return expanded;
+}
+
+export async function withPolicyBoundMeetingTarget<TResult>(
+  requestedPath: string,
+  meetingsDir: string,
+  operation: (
+    canonicalPath: string,
+    canonicalRoot: string,
+    signal: AbortSignal
+  ) => Promise<TResult>,
+  leaseHooks: CorpusLeaseHooks = {}
+): Promise<TResult> {
+  if (!requestedPath || requestedPath.includes("\0")) {
+    throw new Error("Meeting path is invalid.");
+  }
+  const canonicalPath = canonicalizeRoot(requestedPath);
+  return withStableCorpusLease(
+    meetingsDir,
+    async (snapshot, _attempt, signal) => {
+      const file = snapshot.files.find((candidate) => candidate.path === canonicalPath);
+      if (!file || !isActiveCorpusMeetingPath(file.path, snapshot.canonicalRoot)) {
+        throw new Error("Meeting target is outside the active meeting corpus.");
+      }
+      const meeting = parsePolicyVerifiedMeeting(file.content, file.path);
+      if (!meeting || meetingSensitivity(meeting) === "restricted") {
+        throw new Error("Meeting target is unavailable under the active policy.");
+      }
+      return operation(file.path, snapshot.canonicalRoot, signal);
+    },
+    leaseHooks
+  );
 }
 
 export async function withPolicyBoundContextPath<TValue, TResult>(
@@ -5937,12 +6123,146 @@ registerDocsAppTool(
   }
 );
 
+// ── Tool: get_acoustic_doubts ──────────────────────────────
+
+if (hasFeature(CLI_CAPABILITIES, "acoustic_doubt"))
+registerTool(
+  "get_acoustic_doubts",
+  "Inspect a normal meeting for high-stakes acoustically doubted transcript spans (names, numbers, commitments, or low-confidence audio) and return exact timestamps plus suggested `minutes clip` verification commands. Restricted meetings fail closed.",
+  {
+    path: z.string().describe("Exact normal meeting Markdown path inside your meetings folder"),
+    max_spans: z
+      .number()
+      .int()
+      .min(1)
+      .max(32)
+      .optional()
+      .default(8)
+      .describe("Maximum doubted spans to return (1-32, default 8)"),
+    all_acoustic: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("Include all acoustically doubted spans, not only high-stakes turns"),
+  },
+  { title: "Get Acoustic Doubts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  async ({ path, max_spans = 8, all_acoustic = false }: { path: string; max_spans?: number; all_acoustic?: boolean }) => {
+    if (!(await isCliAvailable())) {
+      return {
+        content: [{ type: "text" as const, text: `Acoustic doubt inspection requires the full CLI.\n\n${CLI_INSTALL_MSG}` }],
+        isError: true,
+      };
+    }
+    const capabilities = await ensureCliCapabilities(["acoustic_doubt"]);
+    if (capabilities.kind !== "report" || !hasFeature(capabilities, "acoustic_doubt")) {
+      throw new Error("Acoustic doubt inspection requires a newer Minutes CLI. Update Minutes, then try again.");
+    }
+    const meetingsDir = await getEffectiveMeetingsDir();
+    const report = await withPolicyBoundMeetingTarget(
+      path,
+      meetingsDir,
+      async (canonicalPath, canonicalRoot, signal) => {
+        const args = [
+          "clip",
+          "--dir",
+          canonicalRoot,
+          "--doubt",
+          "--max",
+          String(max_spans),
+          ...(all_acoustic ? ["--all-acoustic"] : []),
+          "--json",
+          "--",
+          canonicalPath,
+        ];
+        const { stdout } = await runMinutes(args, 15_000, signal);
+        const parsed = parseJsonOutput(stdout);
+        if (!parsed || typeof parsed !== "object") {
+          throw new Error("Acoustic doubt report could not be parsed.");
+        }
+        return parsed as Record<string, unknown>;
+      }
+    );
+
+    const summary = formatDoubtReportSummary(report);
+
+    return {
+      content: [{ type: "text" as const, text: summary }],
+      structuredContent: report,
+    };
+  }
+);
+
+// ── Tool: extract_audio_clip ───────────────────────────────
+
+if (hasFeature(CLI_CAPABILITIES, "extract_audio_clip"))
+registerTool(
+  "extract_audio_clip",
+  "Extract a surgical timestamped WAV clip from a normal meeting's preserved audio into Minutes' default clips folder (never overwrites existing files) so humans or multimodal tools can verify exact wording. Restricted meetings fail closed.",
+  {
+    path: z.string().describe("Exact normal meeting Markdown path inside your meetings folder"),
+    start: z.string().describe("Clip start time (MM:SS, HH:MM:SS, or seconds, e.g. '01:25' or '85')"),
+    end: z.string().describe("Clip end time (MM:SS, HH:MM:SS, or seconds, e.g. '01:45' or '105')"),
+  },
+  { title: "Extract Audio Clip", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  async ({ path, start, end }: { path: string; start: string; end: string }) => {
+    if (!(await isCliAvailable())) {
+      return {
+        content: [{ type: "text" as const, text: `Audio clip extraction requires the full CLI.\n\n${CLI_INSTALL_MSG}` }],
+        isError: true,
+      };
+    }
+    const capabilities = await ensureCliCapabilities(["extract_audio_clip"]);
+    if (capabilities.kind !== "report" || !hasFeature(capabilities, "extract_audio_clip")) {
+      throw new Error("Audio clip extraction requires a newer Minutes CLI. Update Minutes, then try again.");
+    }
+    const { start: safeStart, end: safeEnd } = validateClipRange(start, end);
+    const meetingsDir = await getEffectiveMeetingsDir();
+    // Authorize inside the stable corpus lease first (pure read-only, safe to
+    // retry on concurrent corpus edits), then execute the side-effecting WAV
+    // clip extraction once so a lease retry can never fail on an already-created
+    // deterministic output file. Rust `clip::clip` also re-verifies meeting
+    // restriction before opening audio.
+    const authorized = await withPolicyBoundMeetingTarget(
+      path,
+      meetingsDir,
+      async (canonicalPath, canonicalRoot) => ({ canonicalPath, canonicalRoot })
+    );
+    const args = [
+      "clip",
+      "--dir",
+      authorized.canonicalRoot,
+      "--start",
+      safeStart,
+      "--end",
+      safeEnd,
+      "--json",
+      "--",
+      authorized.canonicalPath,
+    ];
+    const { stdout } = await runMinutes(args, 20_000);
+    const parsed = parseJsonOutput(stdout);
+    if (!parsed || typeof parsed !== "object" || typeof (parsed as any).output !== "string") {
+      throw new Error("Audio clip report could not be parsed.");
+    }
+    const report = parsed as Record<string, unknown>;
+
+    const durationSecs =
+      typeof report.duration_ms === "number" ? (report.duration_ms / 1000).toFixed(1) : "?";
+    const clampedNote = report.clamped ? " (clamped to recording end)" : "";
+    const text = `Extracted ${durationSecs}s audio clip${clampedNote}: ${String(report.output)}`;
+    return {
+      content: [{ type: "text" as const, text }],
+      structuredContent: report,
+    };
+  }
+);
+
 // ── Tool: consistency_report ───────────────────────────────
 
 registerDocsAppTool(
   "consistency_report",
   {
-    description: "Flag conflicting decisions and stale commitments across meetings using structured intent data. Meetings designated `sensitivity: restricted` are always excluded from this report.",
+    description: "Flag conflicting decisions and stale commitments across meetings using structured intent data, and optionally lint a Markdown wiki folder (`wiki_dir`) for `minutes://` citation provenance drift. Meetings designated `sensitivity: restricted` are always excluded.",
     inputSchema: {
       owner: z.string().optional().describe("Filter stale commitments by owner / person"),
       stale_after_days: z
@@ -5950,25 +6270,45 @@ registerDocsAppTool(
         .optional()
         .default(7)
         .describe("Flag commitments this many days old or older"),
+      wiki_dir: z
+        .string()
+        .optional()
+        .describe("Optional Markdown wiki directory to lint for `minutes://` citation provenance drift (read-only)"),
     },
     annotations: { title: "Consistency Report", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
   },
-  async ({ owner, stale_after_days }) => {
+  async ({ owner, stale_after_days, wiki_dir }) => {
     const meetingsDir = await getEffectiveMeetingsDir();
+    const resolvedWikiDir = wiki_dir !== undefined ? validateWikiDirPath(wiki_dir) : undefined;
     if (!(await isCliAvailable())) {
+      if (resolvedWikiDir) {
+        throw new Error("Wiki provenance linting requires the Minutes CLI. Install or update Minutes, then try again.");
+      }
       const decisionHistory = await withStableCorpusLease(meetingsDir, policyDecisionHistory);
       return {
         content: [{ type: "text" as const, text: `Decision history: ${decisionHistory.length} sourced records. Full stale-commitment analysis requires the Minutes CLI.` }],
         structuredContent: { decision_conflicts: [], stale_commitments: [], decision_history: decisionHistory, analysis_available: false, view: "report" },
       };
     }
-    const capabilities = await ensureCliCapabilities(["consistency_corpus_root_v1"]);
-    if (capabilities.kind !== "report" || !hasFeature(capabilities, "consistency_corpus_root_v1")) {
-      throw new Error("Consistency reports require a Minutes CLI that supports the selected meeting folder. Update Minutes, then try again.");
+    const requiredCapabilities = resolvedWikiDir
+      ? ["consistency_corpus_root_v1", "consistency_wiki_v1"]
+      : ["consistency_corpus_root_v1"];
+    const capabilities = await ensureCliCapabilities(requiredCapabilities);
+    if (
+      capabilities.kind !== "report" ||
+      !hasFeature(capabilities, "consistency_corpus_root_v1") ||
+      (resolvedWikiDir && !hasFeature(capabilities, "consistency_wiki_v1"))
+    ) {
+      throw new Error(
+        resolvedWikiDir
+          ? "Wiki provenance linting requires a newer Minutes CLI. Update Minutes, then try again."
+          : "Consistency reports require a Minutes CLI that supports the selected meeting folder. Update Minutes, then try again."
+      );
     }
     const args = ["consistency", "--dir", meetingsDir, "--stale-after-days", String(stale_after_days)];
     if (owner) args.push("--owner", owner);
+    if (resolvedWikiDir) args.push("--wiki", resolvedWikiDir);
 
     const { stdout, stderr } = await runMinutes(args);
     const report = parseJsonOutput(stdout);
@@ -5985,11 +6325,36 @@ registerDocsAppTool(
     const staleCommitments = Array.isArray(report.stale_commitments)
       ? report.stale_commitments
       : [];
+    const wikiProvenance =
+      resolvedWikiDir && report.wiki_provenance && typeof report.wiki_provenance === "object"
+        ? (report.wiki_provenance as Record<string, any>)
+        : undefined;
+    const wikiFindings = Array.isArray(wikiProvenance?.findings) ? wikiProvenance.findings : [];
 
-    if (decisionConflicts.length === 0 && staleCommitments.length === 0) {
+    const structuredBase: Record<string, unknown> = {
+      decision_conflicts: decisionConflicts,
+      stale_commitments: staleCommitments,
+      decision_history: decisionHistory,
+      view: "report",
+    };
+    if (wikiProvenance) {
+      structuredBase.wiki_provenance = wikiProvenance;
+    }
+
+    const wikiIncompleteNote = formatWikiIncompleteNote(wikiProvenance);
+
+    if (
+      decisionConflicts.length === 0 &&
+      staleCommitments.length === 0 &&
+      wikiFindings.length === 0 &&
+      !wikiIncompleteNote
+    ) {
+      const cleanText = wikiProvenance
+        ? `No consistency or wiki provenance issues found (${wikiProvenance.files_scanned ?? 0} file(s), ${wikiProvenance.citations_verified ?? 0}/${wikiProvenance.citations_found ?? 0} citation(s) verified).`
+        : "No consistency issues found.";
       return {
-        content: [{ type: "text" as const, text: "No consistency issues found." }],
-        structuredContent: { decision_conflicts: [], stale_commitments: [], decision_history: decisionHistory, view: "report" },
+        content: [{ type: "text" as const, text: cleanText }],
+        structuredContent: structuredBase,
         _meta: { ui: { resourceUri: UI_RESOURCE_URI }, view: "report" },
       };
     }
@@ -6017,10 +6382,21 @@ registerDocsAppTool(
             .join("\n")
       );
     }
+    if (wikiProvenance && (wikiFindings.length > 0 || wikiIncompleteNote)) {
+      const header = `Wiki provenance (${wikiProvenance.files_scanned ?? 0} file(s), ${wikiProvenance.citations_verified ?? 0}/${wikiProvenance.citations_found ?? 0} verified, ${wikiProvenance.errors ?? 0} error(s), ${wikiProvenance.warnings ?? 0} warning(s)):`;
+      const lines = [
+        ...(wikiIncompleteNote ? [`- [WARN] ${wikiIncompleteNote}`] : []),
+        ...wikiFindings.map(
+          (finding: any) =>
+            `- [${String(finding.severity ?? "info").toUpperCase()}] ${finding.wiki_file}:${finding.line} (${finding.kind}) — ${finding.detail}${finding.remediation ? `\n  fix: ${finding.remediation}` : ""}`
+        ),
+      ];
+      sections.push(`${header}\n${lines.join("\n")}`);
+    }
 
     return {
       content: [{ type: "text" as const, text: sections.join("\n\n") }],
-      structuredContent: { decision_conflicts: decisionConflicts, stale_commitments: staleCommitments, decision_history: decisionHistory, view: "report" },
+      structuredContent: structuredBase,
       _meta: { ui: { resourceUri: UI_RESOURCE_URI }, view: "report" },
     };
   }

@@ -84,6 +84,14 @@
       "description": "Retrieve bounded, verified screenshots bound to one exact normal meeting source"
     },
     {
+      "name": "get_acoustic_doubts",
+      "description": "Inspect one exact normal meeting for high-stakes acoustically doubted spans and suggested clip commands"
+    },
+    {
+      "name": "extract_audio_clip",
+      "description": "Extract a surgical timestamped WAV clip from one exact normal meeting into Minutes' default clips folder"
+    },
+    {
       "name": "process_audio",
       "description": "On macOS and Linux, process bounded inbox or Downloads WAV audio; compressed/private containers and Windows fail closed without reading audio; retained library recordings are unavailable"
     },
@@ -93,7 +101,7 @@
     },
     {
       "name": "consistency_report",
-      "description": "Flag conflicting decisions and stale commitments"
+      "description": "Flag conflicting decisions, stale commitments, and optional Markdown wiki provenance drift"
     },
     {
       "name": "get_person_profile",

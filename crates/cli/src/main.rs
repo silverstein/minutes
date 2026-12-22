@@ -2962,7 +2962,12 @@ fn main() -> Result<()> {
                 &config,
             ),
         },
-        Commands::Clip(args) => cmd_clip(*args, &config),
+        Commands::Clip(args) => {
+            if let Some(dir) = args.dir.clone() {
+                config.output_dir = dir;
+            }
+            cmd_clip(*args, &config)
+        }
         Commands::Dashboard { port, no_open } => dashboard::serve(&config, port, !no_open),
     };
 
@@ -8495,6 +8500,9 @@ fn build_capability_report_with_parakeet(
     features.insert("confirm_speaker".into(), true);
     features.insert("consistency_report".into(), true);
     features.insert("consistency_corpus_root_v1".into(), true);
+    features.insert("consistency_wiki_v1".into(), true);
+    features.insert("acoustic_doubt".into(), true);
+    features.insert("extract_audio_clip".into(), true);
     features.insert("copilot_realtime".into(), true);
     features.insert("events_since_seq".into(), true);
     features.insert("get_meeting".into(), true);
@@ -21653,6 +21661,10 @@ enum RoomCliAction {
 
 #[derive(clap::Args, Debug)]
 struct ClipCliArgs {
+    /// Override the meetings directory used when resolving meeting slugs or paths
+    #[arg(long)]
+    dir: Option<PathBuf>,
+
     /// Meeting slug, meeting Markdown path, or WAV file path
     target: String,
 

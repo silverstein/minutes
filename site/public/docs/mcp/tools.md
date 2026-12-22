@@ -3,9 +3,9 @@
 > Generated file. Do not edit by hand.
 > Source: manifest.json + crates/mcp/src/index.ts
 > Regenerate: node scripts/generate_llms_txt.mjs
-> Last generated: 2026-12-21
+> Last generated: 2026-12-22
 
-Minutes exposes 37 tools, 12 resources, and 6 prompt templates through the MCP server.
+Minutes exposes 39 tools, 12 resources, and 6 prompt templates through the MCP server.
 
 ## Install
 
@@ -174,6 +174,22 @@ Retrieve bounded, verified screenshots bound to one exact normal meeting source
 
 Reference URL: https://useminutes.app/docs/mcp/tools#tool-get-screen-context
 
+<a id="tool-get-acoustic-doubts"></a>
+
+#### `get_acoustic_doubts`
+
+Inspect one exact normal meeting for high-stakes acoustically doubted spans and suggested clip commands
+
+Reference URL: https://useminutes.app/docs/mcp/tools#tool-get-acoustic-doubts
+
+<a id="tool-extract-audio-clip"></a>
+
+#### `extract_audio_clip`
+
+Extract a surgical timestamped WAV clip from one exact normal meeting into Minutes' default clips folder
+
+Reference URL: https://useminutes.app/docs/mcp/tools#tool-extract-audio-clip
+
 <a id="tool-research-topic"></a>
 
 #### `research_topic`
@@ -188,7 +204,7 @@ Reference URL: https://useminutes.app/docs/mcp/tools#tool-research-topic
 
 #### `consistency_report`
 
-Flag conflicting decisions and stale commitments
+Flag conflicting decisions, stale commitments, and optional Markdown wiki provenance drift
 
 Reference URL: https://useminutes.app/docs/mcp/tools#tool-consistency-report
 

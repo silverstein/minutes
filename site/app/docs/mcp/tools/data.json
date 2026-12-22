@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21",
+  "generatedAt": "2026-12-22",
   "installCommand": "npx minutes-mcp",
   "documentationUrl": "https://useminutes.app/for-agents",
   "supportUrl": "https://github.com/silverstein/minutes/discussions",
@@ -82,6 +82,20 @@
       "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-get-screen-context"
     },
     {
+      "name": "get_acoustic_doubts",
+      "description": "Inspect one exact normal meeting for high-stakes acoustically doubted spans and suggested clip commands",
+      "group": "Search and recall",
+      "anchorId": "tool-get-acoustic-doubts",
+      "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-get-acoustic-doubts"
+    },
+    {
+      "name": "extract_audio_clip",
+      "description": "Extract a surgical timestamped WAV clip from one exact normal meeting into Minutes' default clips folder",
+      "group": "Search and recall",
+      "anchorId": "tool-extract-audio-clip",
+      "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-extract-audio-clip"
+    },
+    {
       "name": "process_audio",
       "description": "On macOS and Linux, process bounded inbox or Downloads WAV audio; compressed/private containers and Windows fail closed without reading audio; retained library recordings are unavailable",
       "group": "Notes and processing",
@@ -97,7 +111,7 @@
     },
     {
       "name": "consistency_report",
-      "description": "Flag conflicting decisions and stale commitments",
+      "description": "Flag conflicting decisions, stale commitments, and optional Markdown wiki provenance drift",
       "group": "People and relationships",
       "anchorId": "tool-consistency-report",
       "docsUrl": "https://useminutes.app/docs/mcp/tools#tool-consistency-report"

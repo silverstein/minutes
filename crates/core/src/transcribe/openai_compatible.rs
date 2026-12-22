@@ -180,6 +180,26 @@ impl PartialEq for AudioPolicy {
 }
 impl Eq for AudioPolicy {}
 
+// Match the queue's active-first lookup, but never let corrupt or unreadable
+// active metadata revive an older upload grant from the archive.
+fn job_policy_path(id: &str) -> Option<std::path::PathBuf> {
+    let active = crate::jobs::job_path(id);
+    match std::fs::symlink_metadata(&active) {
+        Ok(meta) => meta.is_file().then_some(active),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let archive = crate::jobs::job_archive_path(id);
+            if !std::fs::symlink_metadata(archive.parent()?).ok()?.is_dir() {
+                return None;
+            }
+            std::fs::symlink_metadata(&archive)
+                .ok()?
+                .is_file()
+                .then_some(archive)
+        }
+        Err(_) => None,
+    }
+}
+
 impl AudioPolicy {
     fn reauthorize(&self, config: &Config) -> Result<(), TranscribeError> {
         let valid = match self {
@@ -190,7 +210,12 @@ impl AudioPolicy {
                 meeting,
             } => {
                 check_current_destination(config)?;
-                std::fs::read(path).is_ok_and(|bytes| bytes == *content)
+                let current = path
+                    .file_stem()
+                    .and_then(|id| id.to_str())
+                    .and_then(job_policy_path);
+                current.as_ref() == Some(path)
+                    && std::fs::read(path).is_ok_and(|bytes| bytes == *content)
                     && meeting
                         .as_ref()
                         .is_none_or(|policy| policy.reauthorize_exact(config, false).is_ok())
@@ -247,7 +272,8 @@ pub(super) fn authorize_audio(
             .strip_suffix(".voice")
             .or_else(|| stem.strip_suffix(".system"))
             .unwrap_or(stem);
-        let path = crate::jobs::job_path(id);
+        let path = job_policy_path(id)
+            .ok_or_else(|| failed("egress policy refused: job policy is unavailable"))?;
         let content = std::fs::read(&path)
             .map_err(|_| failed("egress policy refused: job policy is unavailable"))?;
         let job: crate::jobs::ProcessingJob = serde_json::from_slice(&content)

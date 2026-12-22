@@ -243,6 +243,40 @@ fn http_failure_marks_job_failed_and_preserves_recording_and_both_stems() {
 }
 
 #[test]
+fn failed_capture_reprocesses_from_archive_until_active_policy_appears() {
+    with_remote_home(|root| {
+        let (base, handle) = server(vec![(200, OK)], |_| {});
+        let (mut config, job) = desktop_job(root, 1, &base);
+        config.transcription.min_words = 1;
+        config.save().unwrap();
+        crate::jobs::update_job_state(&job.id, |job| job.state = crate::jobs::JobState::Failed)
+            .unwrap()
+            .unwrap();
+        let active = crate::jobs::job_path(&job.id);
+        assert!(!active.exists());
+        assert!(crate::jobs::job_archive_path(&job.id).is_file());
+        let audio = Path::new(&job.audio_path);
+        let snapshot = authorize_audio(audio, &config).unwrap();
+        let result = super::super::transcribe(&audio.with_extension("voice.wav"), &config).unwrap();
+        assert!(result.text.contains("hello from server"));
+        assert_eq!(handle.join().unwrap().len(), 1);
+
+        // A requeue writes active first. Never fall back to the older grant.
+        std::fs::write(&active, "invalid JSON").unwrap();
+        assert!(snapshot.reauthorize(&config).is_err());
+        assert!(authorize_audio(audio, &config).is_err());
+        let mut restricted = job;
+        restricted
+            .recording_policy
+            .as_mut()
+            .unwrap()
+            .capture_enabled = false;
+        crate::jobs::write_job(&restricted).unwrap();
+        assert!(authorize_audio(Path::new(&restricted.audio_path), &config).is_err());
+    });
+}
+
+#[test]
 fn restriction_or_unknown_policy_refuses_without_connecting() {
     with_remote_home(|root| {
         let (mut config, audio) = fixture(root, 1);

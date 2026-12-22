@@ -393,8 +393,12 @@ try {
   await page.keyboard.press('Control+1');
   await page.waitForFunction(()=>document.querySelector('#recall-tab-one')?.getAttribute('aria-selected')==='true');
   await page.evaluate(()=>fixture.tabs.get('one').queue);
-  assert.deepEqual(await page.evaluate(()=>({draft:fixture.tabs.get('one').draft,reliable:fixture.tabs.get('one').reliable})),{draft:'',reliable:true});
+  assert.deepEqual(await page.evaluate(()=>({draft:fixture.tabs.get('one').draft,reliable:fixture.tabs.get('one').reliable})),{draft:'unsent shell input',reliable:false});
   assert.equal(await page.evaluate(()=>fixture.calls.filter(call=>call.command==='cmd_pty_input').length),beforeShortcut,'tab shortcut never reaches a PTY');
+  await page.evaluate(()=>fixture.tabs.get('one').terminal.focus());
+  await page.keyboard.press('Control+c');
+  await page.evaluate(()=>fixture.tabs.get('one').queue);
+  assert.deepEqual(await page.evaluate(()=>({draft:fixture.tabs.get('one').draft,reliable:fixture.tabs.get('one').reliable})),{draft:'',reliable:true});
   await page.evaluate(()=>fixture.tabs.get('one').terminal.write('GRID-CANARY'));
   await page.waitForFunction(()=>document.querySelector('#recall-terminal-one .xterm-rows').textContent.includes('GRID-CANARY'));
   await page.evaluate(()=>{
@@ -430,7 +434,7 @@ try {
   await page.keyboard.type('pwd');
   await page.evaluate(()=>fixture.tabs.get('one').queue);
   assert.equal(await page.evaluate(()=>fixture.tabs.get('one').draft),'pwd','the cancelled tab still accepts terminal input');
-  await page.keyboard.press('Control+u');
+  await page.keyboard.press('Control+c');
   await page.evaluate(()=>fixture.tabs.get('one').queue);
   await page.evaluate(()=>fixture.notice('Return to an empty shell prompt before resuming.','error'));
   await page.waitForFunction(()=>fixture.snapshot('one').terminal.rows===fixture.snapshot('one').pty.rows);

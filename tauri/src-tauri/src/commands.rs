@@ -19907,7 +19907,7 @@ mod tests {
         assert!(
             html.contains("const resolvedBatchEngine = s.transcription.resolved_engine || eng;")
         );
-        assert!(html.contains("liveFallbackOrder,\n            resolvedBatchEngine,"));
+        assert!(html.contains("liveFallbackOrder,\n          resolvedBatchEngine,"));
     }
 
     #[test]

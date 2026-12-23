@@ -166,6 +166,10 @@ pub enum HotkeyEvent {
     /// Escape key-down observed by the same global event tap. The caller
     /// decides whether an active capture should treat it as cancellation.
     Cancel,
+    /// Another key went down while `fn` was held, so this press was a keyboard
+    /// chord (fn+Delete, fn+Arrow) and not a dictation gesture. It says nothing
+    /// about a capture that was already running, and no `Release` follows it.
+    ChordCancelled,
 }
 
 /// Lifecycle updates emitted by the native hotkey monitor thread.
@@ -557,7 +561,7 @@ fn dispatch_hotkey_event(
             && context.key_is_down.load(Ordering::Relaxed)
             && !context.chord_cancelled.swap(true, Ordering::Relaxed)
         {
-            (context.callback)(HotkeyEvent::Cancel);
+            (context.callback)(HotkeyEvent::ChordCancelled);
         }
         return false; // Not our key — pass through
     }
@@ -849,7 +853,7 @@ mod tests {
             *observed.lock().expect("event lock"),
             vec![
                 HotkeyEvent::Press,
-                HotkeyEvent::Cancel,
+                HotkeyEvent::ChordCancelled,
                 HotkeyEvent::Press,
                 HotkeyEvent::Release,
             ]

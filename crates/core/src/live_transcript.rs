@@ -972,6 +972,15 @@ impl LiveTranscriptWriter {
 
     fn maybe_write_heartbeat(&mut self) {
         if self.last_status_write.elapsed() >= SIDECAR_HEARTBEAT_INTERVAL {
+            // The last line before a pause should not wait for the next one.
+            #[cfg(feature = "streaming-diarize")]
+            if let Some(diarizer) = self.streaming_diarizer.as_mut() {
+                if diarizer.tracker.pending_len() > 0 {
+                    let diarized = diarizer.sidecar.snapshot();
+                    let backfills = diarizer.tracker.drain_backfills(&diarized);
+                    self.emit_speaker_backfills(backfills);
+                }
+            }
             match self.stall_diagnostic() {
                 Some(diagnostic) => {
                     self.write_status(LiveStatusState::Degraded, 0, Some(&diagnostic))
@@ -1031,12 +1040,12 @@ impl LiveTranscriptWriter {
                         (end_ms.saturating_sub(duration_ms), end_ms)
                     })
                 });
-                let segments = diarizer.sidecar.segments();
+                let diarized = diarizer.sidecar.snapshot();
                 let resolved_speaker = match (speaker, effective_span) {
                     (Some(vp_name), Some((start_ms, end_ms))) => {
                         diarizer
                             .tracker
-                            .bind_voiceprint_name(start_ms, end_ms, &vp_name, &segments);
+                            .bind_voiceprint_name(start_ms, end_ms, &vp_name, &diarized);
                         Some(vp_name)
                     }
                     (Some(vp_name), None) => Some(vp_name),
@@ -1046,12 +1055,11 @@ impl LiveTranscriptWriter {
                         end_ms,
                         offset_ms,
                         duration_ms,
-                        &segments,
+                        &diarized,
                     ),
                     (None, None) => None,
                 };
-                let max_end = diarizer.sidecar.max_emitted_end_ms();
-                let backfills = diarizer.tracker.drain_backfills(&segments, max_end, false);
+                let backfills = diarizer.tracker.drain_backfills(&diarized);
                 (resolved_speaker, backfills)
             } else {
                 (speaker, Vec::new())
@@ -1138,12 +1146,19 @@ impl LiveTranscriptWriter {
 
     /// Finalize the WAV file and return session summary.
     fn finalize(mut self) -> (usize, f64, PathBuf) {
+        let duration = self.start_time.elapsed().as_secs_f64();
+        // The audio is made safe first: the diarizer below can take seconds to
+        // stop, and the process may be killed in that time.
+        if let Some(writer) = self.wav_writer.take() {
+            if let Err(e) = writer.finalize() {
+                tracing::warn!("WAV finalize failed: {}", e);
+            }
+        }
         #[cfg(feature = "streaming-diarize")]
         if let Some(mut diarizer) = self.streaming_diarizer.take() {
             let dropped = diarizer.sidecar.dropped_chunks();
-            let segments = diarizer.sidecar.finish();
-            let max_end = segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
-            let backfills = diarizer.tracker.drain_backfills(&segments, max_end, true);
+            let diarized = diarizer.sidecar.finish();
+            let backfills = diarizer.tracker.drain_backfills(&diarized);
             if dropped > 0 {
                 tracing::warn!(
                     dropped_chunks = dropped,
@@ -1156,12 +1171,6 @@ impl LiveTranscriptWriter {
             coverage.finish();
         }
         self.mark_stopped();
-        if let Some(writer) = self.wav_writer.take() {
-            if let Err(e) = writer.finalize() {
-                tracing::warn!("WAV finalize failed: {}", e);
-            }
-        }
-        let duration = self.start_time.elapsed().as_secs_f64();
         (self.line_count, duration, self.jsonl_path)
     }
 }
@@ -8033,6 +8042,68 @@ mod tests {
 
     #[cfg(all(unix, feature = "streaming-diarize"))]
     #[test]
+    fn finalize_saves_the_wav_before_it_waits_for_a_stuck_diarizer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_home(|| {
+            let tmp = tempdir().unwrap();
+            let pid_file = tmp.path().join("pid");
+            let script = tmp.path().join("stuck-sidecar.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                    pid_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_model = tmp.path().join("model.onnx");
+            std::fs::write(&fake_model, b"fake-onnx").unwrap();
+
+            let mut config = Config::default();
+            config.live_transcript.save_wav = true;
+            config.live_transcript.streaming_diarize = true;
+            config.live_transcript.streaming_diarize_bin = Some(script);
+            config.live_transcript.streaming_diarize_model = Some(fake_model);
+            let mut writer = LiveTranscriptWriter::new(
+                &config,
+                Some("stuck-diarizer".into()),
+                TranscriptSource::Standalone,
+            )
+            .unwrap();
+            assert!(writer.streaming_diarizer.is_some());
+            writer.write_audio(&[0.25; 16_000]);
+
+            let wav = pid::live_transcript_wav_path();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let wait_for = |ready: &dyn Fn() -> bool| {
+                while !ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ready()
+            };
+            let pid = || {
+                let text = std::fs::read_to_string(&pid_file).ok()?;
+                text.trim().parse::<i32>().ok()
+            };
+            assert!(wait_for(&|| pid().is_some()), "the sidecar started");
+
+            let finalizing = std::thread::spawn(move || writer.finalize());
+            let saved = wait_for(&|| {
+                hound::WavReader::open(&wav).is_ok_and(|reader| reader.duration() == 16_000)
+            });
+            let still_waiting = !finalizing.is_finished();
+            // SAFETY: signals the child this test started and has not reaped.
+            unsafe { libc::kill(pid().unwrap(), libc::SIGKILL) };
+            finalizing.join().unwrap();
+            assert!(saved, "the WAV must not wait for the diarizer");
+            assert!(still_waiting, "the diarizer was still holding up finalize");
+        });
+    }
+
+    #[cfg(all(unix, feature = "streaming-diarize"))]
+    #[test]
     fn streaming_diarize_populates_inline_binds_voiceprint_and_backfills_on_finalize() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -8074,7 +8145,7 @@ mod tests {
                 let count = writer
                     .streaming_diarizer
                     .as_ref()
-                    .map(|d| d.sidecar.segments().len())
+                    .map(|d| d.sidecar.snapshot().segments.len())
                     .unwrap_or(0);
                 if count >= 1 {
                     break;

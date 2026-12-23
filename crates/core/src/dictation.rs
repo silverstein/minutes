@@ -1594,8 +1594,11 @@ fn space_before_currency(text: &str) -> String {
 }
 
 fn dictation_decode_hints(config: &Config) -> crate::transcribe::DecodeHints {
+    use crate::audio_enhance::AudioPurpose;
+    use crate::transcribe::DecodeHints;
+
     if config.dictation.cleanup_engine == "none" {
-        return Default::default();
+        return DecodeHints::default().with_purpose(AudioPurpose::Dictation);
     }
     let terms: Vec<String> = config
         .dictation
@@ -1604,7 +1607,7 @@ fn dictation_decode_hints(config: &Config) -> crate::transcribe::DecodeHints {
         .values()
         .cloned()
         .collect();
-    crate::transcribe::DecodeHints::from_candidates(&terms, &[])
+    DecodeHints::from_candidates(&terms, &[]).with_purpose(AudioPurpose::Dictation)
 }
 
 fn normalize_final_dictation_text(text: &str) -> Option<String> {

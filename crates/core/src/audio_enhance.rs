@@ -658,6 +658,31 @@ pub fn apply_attenuation_limit(enhanced: &[f32], raw: &[f32], atten_lim_db: f32)
         .collect()
 }
 
+/// What a piece of audio is, so preprocessing cannot remove speech that belongs
+/// in the transcript.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AudioPurpose {
+    /// Not known. Treated like a meeting: everyone's words stay.
+    #[default]
+    Unspecified,
+    /// The user speaking to their computer.
+    Dictation,
+    /// The microphone stem of a dual-source recording.
+    VoiceStem,
+    /// The call or system stem of a dual-source recording: other people.
+    SystemStem,
+    /// A recording with everyone in one track.
+    MeetingMix,
+}
+
+impl AudioPurpose {
+    /// Extraction keeps one person and drops whoever talks over them, so it is
+    /// only for audio that is meant to hold just the user.
+    pub fn allows_target_speaker_extraction(self) -> bool {
+        matches!(self, Self::Dictation | Self::VoiceStem)
+    }
+}
+
 /// A model that is loaded at most once for each path. A failed load is
 /// remembered too, so a broken file is not opened again for every decode group.
 struct LoadedOnce<T> {
@@ -986,10 +1011,38 @@ fn select_self_embedding_from_profiles(
 /// Best-effort voiceprint-gated TSE when `transcription.target_speaker_extraction`
 /// is enabled, the MossFormer2 model is installed, and an unambiguous enrolled
 /// voiceprint exists. Fails open to the original audio on any missing prerequisite.
-pub fn try_extract_enrolled_target(samples_16k: &[f32], config: &Config) -> Option<TseResult> {
+///
+/// Never runs on audio that other people are meant to be heard in: see
+/// [`AudioPurpose::allows_target_speaker_extraction`].
+pub fn try_extract_enrolled_target(
+    samples_16k: &[f32],
+    config: &Config,
+    purpose: AudioPurpose,
+) -> Option<TseResult> {
+    try_extract_target_with(samples_16k, config, purpose, extract_enrolled_target)
+}
+
+/// The purpose and config gate, apart from the models, so it can be tested.
+fn try_extract_target_with(
+    samples_16k: &[f32],
+    config: &Config,
+    purpose: AudioPurpose,
+    extract: impl FnOnce(&[f32], &Config) -> Option<TseResult>,
+) -> Option<TseResult> {
     if samples_16k.is_empty() || !config.transcription.target_speaker_extraction {
         return None;
     }
+    if !purpose.allows_target_speaker_extraction() {
+        tracing::debug!(
+            ?purpose,
+            "target speaker extraction skipped: this audio can hold other people's words"
+        );
+        return None;
+    }
+    extract(samples_16k, config)
+}
+
+fn extract_enrolled_target(samples_16k: &[f32], config: &Config) -> Option<TseResult> {
     let Some(model_path) = resolve_mossformer2_path(config) else {
         tracing::warn!(
             dir = %enhance_models_dir(config).display(),
@@ -1485,6 +1538,7 @@ mod tests {
         let out = crate::transcribe::preprocess_samples_for_transcription(
             &raw,
             &config,
+            AudioPurpose::Dictation,
             &mut AudioFrontEnd::default(),
         );
         assert_eq!(out, raw);
@@ -1493,12 +1547,13 @@ mod tests {
         let out_off = crate::transcribe::preprocess_samples_for_transcription(
             &raw,
             &config,
+            AudioPurpose::Dictation,
             &mut AudioFrontEnd::default(),
         );
         assert_eq!(out_off, raw);
 
         config.transcription.target_speaker_extraction = true;
-        assert!(try_extract_enrolled_target(&raw, &config).is_none());
+        assert!(try_extract_enrolled_target(&raw, &config, AudioPurpose::Dictation).is_none());
     }
 
     /// Filterbanks and window shaped like the real ones: 15-bin bands and the
@@ -1682,6 +1737,31 @@ mod tests {
             assert!(model.is_none());
         }
         assert_eq!(loads, 2);
+    }
+
+    #[test]
+    fn target_extraction_never_runs_where_other_people_belong() {
+        let mut config = Config::default();
+        let ran = |config: &Config, purpose| {
+            let mut ran = false;
+            try_extract_target_with(&[0.1; 160], config, purpose, |_, _| {
+                ran = true;
+                None
+            });
+            ran
+        };
+        use AudioPurpose::*;
+        for purpose in [Unspecified, Dictation, VoiceStem, SystemStem, MeetingMix] {
+            assert!(!ran(&config, purpose), "off by default");
+        }
+        config.transcription.target_speaker_extraction = true;
+        for purpose in [Unspecified, SystemStem, MeetingMix] {
+            assert!(!ran(&config, purpose), "{purpose:?} holds other people");
+        }
+        for purpose in [Dictation, VoiceStem] {
+            assert!(ran(&config, purpose));
+        }
+        assert_eq!(AudioPurpose::default(), Unspecified);
     }
 
     /// Set `MINUTES_DFN3_DIR` to a folder with the two pinned model files.

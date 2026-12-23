@@ -425,6 +425,8 @@ pub struct DecodeHints {
     // Independent capture sources must share their original clock. Removing
     // quiet intervals from just one source would make timestamp merging wrong.
     preserve_source_timeline: bool,
+    // What the audio is. Decides which preprocessing may touch it.
+    purpose: crate::audio_enhance::AudioPurpose,
 }
 
 impl DecodeHints {
@@ -462,6 +464,7 @@ impl DecodeHints {
             contextual_phrases,
             audio_format_extension: None,
             preserve_source_timeline: false,
+            purpose: Default::default(),
         }
     }
 
@@ -479,6 +482,7 @@ impl DecodeHints {
         let mut merged = Self::from_candidates(&merged_priority, &merged_contextual);
         merged.audio_format_extension = self.audio_format_extension.clone();
         merged.preserve_source_timeline = self.preserve_source_timeline;
+        merged.purpose = self.purpose;
         merged
     }
 
@@ -490,6 +494,19 @@ impl DecodeHints {
     pub(crate) fn with_source_timeline(mut self) -> Self {
         self.preserve_source_timeline = true;
         self
+    }
+
+    pub(crate) fn with_purpose(mut self, purpose: crate::audio_enhance::AudioPurpose) -> Self {
+        self.purpose = purpose;
+        self
+    }
+
+    #[cfg_attr(
+        all(not(any(feature = "whisper", feature = "engine-sherpa")), not(test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn purpose(&self) -> crate::audio_enhance::AudioPurpose {
+        self.purpose
     }
 
     pub(crate) fn audio_format_extension(&self) -> Option<&str> {
@@ -1929,14 +1946,17 @@ impl BatchTranscriptionSession<'_> {
         #[cfg(feature = "engine-sherpa")]
         {
             // Decode-hint biasing for sherpa is a future follow-up.
-            let _ = hints;
             let samples =
                 load_audio_samples_with_format(audio_path, hints.audio_format_extension(), config)?;
             if samples.is_empty() {
                 return Err(TranscribeError::EmptyAudio);
             }
-            let samples =
-                preprocess_samples_for_transcription(&samples, config, &mut self.front_end);
+            let samples = preprocess_samples_for_transcription(
+                &samples,
+                config,
+                hints.purpose(),
+                &mut self.front_end,
+            );
             let audio_duration_secs = samples.len() as f64 / 16_000.0;
 
             // Windowed segments carry a start time, so we emit `[m:ss] text` lines
@@ -2517,7 +2537,9 @@ fn load_whisper_context(config: &Config) -> Result<whisper_rs::WhisperContext, T
 /// Run optional neural front-end stages on 16 kHz mono audio before ASR:
 /// 1. Voiceprint-gated Target Speaker Extraction (`MossFormer2-SS-16K`) when
 ///    `transcription.target_speaker_extraction` is enabled (bypasses clean solo
-///    speech and fails open if model or voiceprint is unavailable).
+///    speech and fails open if model or voiceprint is unavailable). Only for
+///    dictation and the user's own voice stem: anywhere else it would drop what
+///    other people said.
 /// 2. Noise reduction when `transcription.noise_reduction` is enabled:
 ///    - `"deepfilternet3"` or `"auto"` prefers DeepFilterNet3 (48 kHz ONNX)
 ///      when installed.
@@ -2531,13 +2553,15 @@ fn load_whisper_context(config: &Config) -> Result<whisper_rs::WhisperContext, T
 pub(crate) fn preprocess_samples_for_transcription(
     samples: &[f32],
     config: &Config,
+    purpose: crate::audio_enhance::AudioPurpose,
     front_end: &mut crate::audio_enhance::AudioFrontEnd,
 ) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
 
-    let working = match crate::audio_enhance::try_extract_enrolled_target(samples, config) {
+    let working = match crate::audio_enhance::try_extract_enrolled_target(samples, config, purpose)
+    {
         Some(res) => res.samples,
         None => samples.to_vec(),
     };
@@ -2607,7 +2631,7 @@ fn transcribe_whisper_samples_on_clock(
         return Err(TranscribeError::EmptyAudio);
     }
 
-    let samples = preprocess_samples_for_transcription(samples, config, front_end);
+    let samples = preprocess_samples_for_transcription(samples, config, hints.purpose(), front_end);
 
     // With a Silero model, a whole-file call is gated to speech by Minutes
     // (`silero_speech_gate`, #1417); a decode group is already speech the

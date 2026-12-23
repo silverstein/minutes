@@ -15697,6 +15697,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     const settingsTabs = document.querySelectorAll('.settings-tab');
     const coachOnboardingOverlay = document.getElementById('coach-onboarding-overlay');
     let coachSettingsState = null;
+    let coachSaveSequence = 0;
     let coachSetupRunning = false;
 
     function openSettings(options) {
@@ -15787,11 +15788,15 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     }
 
     async function persistCoachSettings() {
+      // Saves no longer block the window, so answers can overlap. Only the
+      // newest one may repaint the form, or it would undo a later change.
+      const save = ++coachSaveSequence;
       const status = document.getElementById('settings-coach-save-status');
       status.classList.remove('is-error');
       status.textContent = 'Saving…';
       try {
         const saved = await invoke('cmd_set_coach_settings', { settings: coachSettingsPayload() });
+        if (save !== coachSaveSequence) return saved;
         renderCoachSettings(saved);
         status.textContent = 'Saved';
         setTimeout(() => {
@@ -15799,10 +15804,12 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         }, 1800);
         return saved;
       } catch (error) {
+        if (save !== coachSaveSequence) return null;
         status.classList.add('is-error');
         status.textContent = String(error || 'Minutes could not save your Coach settings.');
         try {
-          renderCoachSettings(await invoke('cmd_get_coach_settings'));
+          const current = await invoke('cmd_get_coach_settings');
+          if (save === coachSaveSequence) renderCoachSettings(current);
         } catch (_) { /* Keep the visible error and the user's inputs. */ }
         return null;
       }
@@ -15976,12 +15983,13 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
 
     async function loadSettings() {
       try {
+        const coachSave = coachSaveSequence;
         const [s, coach] = await Promise.all([
           invoke('cmd_get_settings'),
           invoke('cmd_get_coach_settings'),
         ]);
         latestSettings = s;
-        renderCoachSettings(coach);
+        if (coachSave === coachSaveSequence) renderCoachSettings(coach);
         document.getElementById('settings-config-path').textContent = s.config_path;
         // Identity — populate name, emails, and aliases. The legacy
         // `identity.email` field (single) is merged into the emails list

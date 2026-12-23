@@ -14043,7 +14043,7 @@ fn coach_model_name_matches(available: &str, configured: &str) -> bool {
                 .is_some_and(|suffix| suffix.eq_ignore_ascii_case(":latest")))
 }
 
-fn coach_ollama_models() -> Result<Vec<String>, String> {
+fn coach_ollama_models(base_url: &str) -> Result<Vec<String>, String> {
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(Duration::from_secs(2)))
@@ -14051,7 +14051,7 @@ fn coach_ollama_models() -> Result<Vec<String>, String> {
             .build(),
     );
     let mut response = agent
-        .get(&format!("{}/api/tags", coach_ollama_base_url()))
+        .get(&format!("{base_url}/api/tags"))
         .call()
         .map_err(|_| "The on-device AI is not running.".to_string())?;
     if response.status().as_u16() >= 400 {
@@ -14078,70 +14078,35 @@ fn coach_ollama_models() -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn coach_local_model_readiness(config: &Config) -> CoachLocalModelReadiness {
-    let configured_model = config.copilot.fast_model.trim();
-    let model = if configured_model.is_empty() {
-        "llama3.2"
+/// Whether Coach's on-device model is installed.
+///
+/// Passive on purpose: Settings asks this every time it opens, so it only lists
+/// what the local service already has. Loading a model costs gigabytes of memory
+/// and can take minutes; that waits until Coach starts or is being set up.
+///
+/// Apple's on-device provider is not usable from Coach yet, so asking for it
+/// always reports that setup is needed.
+fn coach_local_model_readiness(config: &Config, ollama_base_url: &str) -> CoachLocalModelReadiness {
+    if config.copilot.resolved_fast_provider() == "apple-fm" {
+        return CoachLocalModelReadiness::SetupNeeded {
+            provider: "apple-fm".into(),
+            model: "apple-foundation-model".into(),
+        };
+    }
+    let model = match config.copilot.fast_model.trim() {
+        "" => "llama3.2",
+        configured => configured,
+    };
+    let installed = coach_ollama_models(ollama_base_url).is_ok_and(|models| {
+        models
+            .iter()
+            .any(|name| coach_model_name_matches(name, model))
+    });
+    let (provider, model) = ("ollama".to_string(), model.to_string());
+    if installed {
+        CoachLocalModelReadiness::Ready { provider, model }
     } else {
-        configured_model
-    };
-
-    let candidates: Vec<Arc<dyn minutes_core::copilot::CopilotModel>> = vec![
-        Arc::new(minutes_core::copilot::OllamaCopilotModel::from_config(
-            &config.copilot,
-        )),
-        Arc::new(minutes_core::copilot::AppleFoundationCopilotModel::new(
-            "apple-foundation-model",
-        )),
-    ];
-    let requested_provider = match config.copilot.resolved_fast_provider() {
-        provider @ ("ollama" | "apple-fm") => Some(provider),
-        _ => None,
-    };
-    match minutes_core::copilot::route_fast_model(
-        candidates,
-        requested_provider,
-        minutes_core::copilot::RoutingPolicy::local_first(
-            false,
-            4_096,
-            config.copilot.target_latency_ms,
-        ),
-    ) {
-        minutes_core::copilot::FastModelRoute::Selected {
-            model: selected, ..
-        } if selected.provider_name() != "ollama" => CoachLocalModelReadiness::Ready {
-            provider: selected.provider_name().into(),
-            model: selected.model_name().into(),
-        },
-        minutes_core::copilot::FastModelRoute::Selected { .. } => {
-            let ready = coach_ollama_models().is_ok_and(|models| {
-                models
-                    .iter()
-                    .any(|name| coach_model_name_matches(name, model))
-            });
-            if ready {
-                CoachLocalModelReadiness::Ready {
-                    provider: "ollama".into(),
-                    model: model.into(),
-                }
-            } else {
-                CoachLocalModelReadiness::SetupNeeded {
-                    provider: "ollama".into(),
-                    model: model.into(),
-                }
-            }
-        }
-        minutes_core::copilot::FastModelRoute::SetupRequired { .. } => {
-            let provider = requested_provider.unwrap_or("ollama");
-            CoachLocalModelReadiness::SetupNeeded {
-                provider: provider.into(),
-                model: if provider == "apple-fm" {
-                    "apple-foundation-model".into()
-                } else {
-                    model.into()
-                },
-            }
-        }
+        CoachLocalModelReadiness::SetupNeeded { provider, model }
     }
 }
 
@@ -14184,24 +14149,51 @@ fn coach_settings_view_for(
     }
 }
 
-fn coach_settings_view(config: &Config) -> CoachSettingsView {
-    coach_settings_view_for(config, coach_local_model_readiness(config))
+/// Build the Coach settings view off the main thread: the readiness check waits
+/// on a local HTTP service that may be slow or hung.
+async fn coach_settings_view(config: Config) -> Result<CoachSettingsView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let readiness = coach_local_model_readiness(&config, &coach_ollama_base_url());
+        coach_settings_view_for(&config, readiness)
+    })
+    .await
+    .map_err(|_| "Minutes could not check your Coach settings. Try again.".to_string())
 }
 
 #[tauri::command]
-pub fn cmd_get_coach_settings() -> CoachSettingsView {
-    let config = Config::load();
-    coach_settings_view(&config)
+pub async fn cmd_get_coach_settings() -> Result<CoachSettingsView, String> {
+    coach_settings_view(Config::load()).await
 }
 
 #[tauri::command]
-pub fn cmd_set_coach_settings(settings: CoachSettingsInput) -> Result<CoachSettingsView, String> {
+pub async fn cmd_set_coach_settings(
+    app: tauri::AppHandle,
+    settings: CoachSettingsInput,
+) -> Result<CoachSettingsView, String> {
+    // Settings commands load, change and save the whole config, and it is the
+    // main thread that keeps them from overwriting each other. Save there, and
+    // leave only the readiness check to the background.
+    let (saved_tx, mut saved_rx) = tauri::async_runtime::channel(1);
+    app.run_on_main_thread(move || {
+        let _ = saved_tx.try_send(save_coach_settings(settings));
+    })
+    .map_err(|_| COACH_SETTINGS_SAVE_ERROR.to_string())?;
+    let config = saved_rx
+        .recv()
+        .await
+        .ok_or_else(|| COACH_SETTINGS_SAVE_ERROR.to_string())??;
+    coach_settings_view(config).await
+}
+
+const COACH_SETTINGS_SAVE_ERROR: &str = "Minutes could not save your Coach settings. Try again.";
+
+fn save_coach_settings(settings: CoachSettingsInput) -> Result<Config, String> {
     let mut config = Config::load();
     apply_coach_settings(&mut config, settings)?;
     config
         .save()
-        .map_err(|_| "Minutes could not save your Coach settings. Try again.".to_string())?;
-    Ok(coach_settings_view(&config))
+        .map_err(|_| COACH_SETTINGS_SAVE_ERROR.to_string())?;
+    Ok(config)
 }
 
 fn apply_coach_settings(config: &mut Config, settings: CoachSettingsInput) -> Result<(), String> {
@@ -14309,7 +14301,7 @@ fn run_coach_setup_step(program: &Path, args: &[&str], user_error: &str) -> Resu
 fn wait_for_coach_service() -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if coach_ollama_models().is_ok() {
+        if coach_ollama_models(&coach_ollama_base_url()).is_ok() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -14318,7 +14310,16 @@ fn wait_for_coach_service() -> bool {
 }
 
 fn install_coach_local_model(app: &tauri::AppHandle) -> Result<(), String> {
-    if coach_local_model_readiness(&Config::load()).is_ready() {
+    use minutes_core::copilot::CopilotModel;
+
+    // Setup is where loading the model is expected, so an installed model must
+    // also load before setup reports success. Otherwise repair it below.
+    let config = Config::load();
+    if coach_local_model_readiness(&config, &coach_ollama_base_url()).is_ready()
+        && minutes_core::copilot::OllamaCopilotModel::from_config(&config.copilot)
+            .prewarm()
+            .is_ok()
+    {
         emit_coach_setup_progress(
             app,
             "ready",
@@ -14345,7 +14346,7 @@ fn install_coach_local_model(app: &tauri::AppHandle) -> Result<(), String> {
         "Coach could not find the on-device AI after setup. Install it, then try again.".to_string()
     })?;
 
-    if coach_ollama_models().is_err() {
+    if coach_ollama_models(&coach_ollama_base_url()).is_err() {
         emit_coach_setup_progress(app, "starting", "Starting the on-device AI…");
         if let Some(brew) = brew.as_deref() {
             run_coach_setup_step(
@@ -14386,7 +14387,6 @@ fn install_coach_local_model(app: &tauri::AppHandle) -> Result<(), String> {
         "Coach could not download the private model. Check your internet connection, then try again.",
     )?;
 
-    use minutes_core::copilot::CopilotModel;
     minutes_core::copilot::OllamaCopilotModel::from_config(&config.copilot)
         .prewarm()
         .map_err(|error| {
@@ -14422,7 +14422,7 @@ pub async fn cmd_setup_coach_model(app: tauri::AppHandle) -> Result<CoachSetting
     tauri::async_runtime::spawn_blocking(move || install_coach_local_model(&setup_app))
         .await
         .map_err(|_| "Coach setup stopped unexpectedly. Try again.".to_string())??;
-    Ok(cmd_get_coach_settings())
+    cmd_get_coach_settings().await
 }
 
 #[tauri::command]
@@ -16692,6 +16692,100 @@ mod tests {
         assert!(coach_model_name_matches("llama3.2:latest", "llama3.2"));
         assert!(!coach_model_name_matches("llama3.2:8b", "llama3.2"));
         assert!(!coach_model_name_matches("qwen3:latest", "llama3.2"));
+    }
+
+    /// Stand-in for the local model service: answers `/api/tags` with `models`
+    /// and records every request line it receives.
+    fn with_fake_ollama<T>(models: &[&str], check: impl FnOnce(&str) -> T) -> (T, Vec<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let entries: Vec<_> = models
+            .iter()
+            .map(|name| serde_json::json!({ "name": name }))
+            .collect();
+        let body = serde_json::json!({ "models": entries }).to_string();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                if request.starts_with("QUIT") {
+                    break;
+                }
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap() > 2 {
+                    header.clear();
+                }
+                requests.push(request.trim().to_string());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let result = check(&format!("http://{address}"));
+        let mut quit = std::net::TcpStream::connect(address).unwrap();
+        quit.write_all(b"QUIT\r\n").unwrap();
+        (result, server.join().unwrap())
+    }
+
+    #[test]
+    fn coach_readiness_lists_installed_models_without_loading_one() {
+        let mut config = Config::default();
+        config.copilot.fast_provider = "auto-local".into();
+        config.copilot.fast_model = "llama3.2".into();
+
+        let (installed, requests) = with_fake_ollama(&["qwen3:latest", "llama3.2:latest"], |url| {
+            coach_local_model_readiness(&config, url)
+        });
+        assert!(installed.is_ready());
+        assert_eq!(installed.model(), "llama3.2");
+        // Any other request, /api/generate above all, would load the model.
+        assert_eq!(requests, ["GET /api/tags HTTP/1.1"]);
+
+        let (missing, requests) = with_fake_ollama(&["qwen3:latest"], |url| {
+            coach_local_model_readiness(&config, url)
+        });
+        assert!(!missing.is_ready());
+        assert_eq!(requests, ["GET /api/tags HTTP/1.1"]);
+
+        config.copilot.fast_provider = "apple-fm".into();
+        let (apple, requests) = with_fake_ollama(&["llama3.2:latest"], |url| {
+            coach_local_model_readiness(&config, url)
+        });
+        assert_eq!(apple.provider(), "apple-fm");
+        assert!(!apple.is_ready());
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn coach_readiness_needs_setup_when_the_local_service_is_down() {
+        // Bind and drop, so the port is known to refuse connections.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let readiness =
+            coach_local_model_readiness(&Config::default(), &format!("http://{address}"));
+        assert!(!readiness.is_ready());
+        assert_eq!(readiness.provider(), "ollama");
+    }
+
+    #[test]
+    fn coach_settings_commands_do_not_run_on_the_main_thread() {
+        // Tauri runs a plain fn command on the main thread and an async one on
+        // the runtime, so this stops compiling if either becomes sync again.
+        fn get_is_async<F: std::future::Future>(_: impl Fn() -> F) {}
+        fn set_is_async<A, B, F: std::future::Future>(_: impl Fn(A, B) -> F) {}
+        get_is_async(cmd_get_coach_settings);
+        set_is_async(cmd_set_coach_settings);
     }
 
     #[test]

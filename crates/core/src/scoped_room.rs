@@ -189,6 +189,9 @@ pub struct ScopedRoomSpec {
     /// Paths overlapping `~/.minutes`, `meetings_dir`, `$HOME` itself, or `/`
     /// are strictly rejected.
     pub extra_read_paths: Vec<PathBuf>,
+    /// Extra host variables the agent may inherit, by name only. Names that
+    /// would hand over a host control socket or terminal session are rejected.
+    pub allow_env: Vec<String>,
 }
 
 impl Default for ScopedRoomSpec {
@@ -201,6 +204,7 @@ impl Default for ScopedRoomSpec {
             meeting_filter: None,
             allow_network: false,
             extra_read_paths: Vec::new(),
+            allow_env: Vec::new(),
         }
     }
 }
@@ -261,6 +265,8 @@ pub struct ScopedRoom {
     pub denied_meetings_dir: Option<PathBuf>,
     /// Validated extra read-only paths allowed inside the sandbox.
     pub extra_read_paths: Vec<PathBuf>,
+    /// Validated names of extra host variables the agent may inherit.
+    pub allow_env: Vec<String>,
 }
 
 /// Pure, inspectable OS sandbox launch plan produced for a [`ScopedRoom`].
@@ -378,6 +384,7 @@ impl ScopedRoomExporter {
             None
         };
 
+        let allow_env = validate_allow_env(&spec.allow_env)?;
         let extra_read_paths = validate_extra_read_paths(
             &spec.extra_read_paths,
             &canonical_private,
@@ -411,6 +418,7 @@ impl ScopedRoomExporter {
             spec,
             max_meetings,
             extra_read_paths,
+            allow_env,
         ) {
             Ok(room) => Ok(room),
             Err(err) => {
@@ -430,6 +438,7 @@ impl ScopedRoomExporter {
         spec: &ScopedRoomSpec,
         max_meetings: usize,
         extra_read_paths: Vec<PathBuf>,
+        allow_env: Vec<String>,
     ) -> Result<ScopedRoom, ScopedRoomError> {
         let evidence_dir = root.join("evidence");
         let evidence_meetings_dir = evidence_dir.join("meetings");
@@ -538,6 +547,7 @@ impl ScopedRoomExporter {
             denied_private_dir: canonical_private.to_path_buf(),
             denied_meetings_dir: canonical_meetings.map(Path::to_path_buf),
             extra_read_paths,
+            allow_env,
         })
     }
 }
@@ -631,7 +641,12 @@ impl ScopedRoom {
             ));
         }
 
-        let env_inherit = inherited_env_names(&agent_argv[0], self.manifest.allow_network);
+        let mut env_inherit = inherited_env_names(&agent_argv[0], self.manifest.allow_network);
+        for name in &self.allow_env {
+            if !env_inherit.contains(name) {
+                env_inherit.push(name.clone());
+            }
+        }
         let env_set = self.sandbox_env();
         let env_remove = vec!["SSH_AUTH_SOCK".into()];
 
@@ -1291,6 +1306,56 @@ fn generate_room_id() -> String {
         Local::now().format("%Y%m%d-%H%M%S"),
         std::process::id()
     )
+}
+
+/// Variables the room sets itself. An inherited value would never take effect.
+const ROOM_OWNED_ENV: [&str; 11] = [
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "CLAUDE_CODE_TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "MINUTES_SCOPED_ROOM",
+    "MINUTES_TRUST_MODE",
+    "MINUTES_ROOM_MODE",
+];
+
+/// Check the names from `--allow-env`. Malformed input is never repeated in the
+/// error: someone who types `NAME=value` has just typed a secret.
+fn validate_allow_env(names: &[String]) -> Result<Vec<String>, ScopedRoomError> {
+    let mut validated: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let well_formed = name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|first| !first.is_ascii_digit());
+        if !well_formed {
+            return Err(ScopedRoomError::InvalidConfig(
+                "--allow-env takes a variable name only (letters, digits and `_`, not starting with a digit); its value is read from your environment".into(),
+            ));
+        }
+        let upper = name.to_ascii_uppercase();
+        if upper == "SSH_AUTH_SOCK" || upper.starts_with("REX_") || upper.starts_with("HERDR_") {
+            return Err(ScopedRoomError::InvalidConfig(format!(
+                "--allow-env cannot pass `{name}`: it gives access to a host agent or terminal session"
+            )));
+        }
+        if ROOM_OWNED_ENV.contains(&upper.as_str()) {
+            return Err(ScopedRoomError::InvalidConfig(format!(
+                "--allow-env cannot pass `{name}`: the room sets its own value"
+            )));
+        }
+        if !validated.contains(name) {
+            validated.push(name.clone());
+        }
+    }
+    Ok(validated)
 }
 
 fn validate_extra_read_paths(
@@ -2255,6 +2320,90 @@ mod tests {
         }
         assert!(!plan.args.iter().any(|arg| arg.contains("host-")));
         assert!(!serde_json::to_string(&plan).unwrap().contains("host-"));
+        room.cleanup().unwrap();
+    }
+
+    #[test]
+    fn allow_env_adds_names_to_the_plan_and_never_values() {
+        let fx = fixture();
+        let room = ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false)
+        .export(&ScopedRoomSpec {
+            room_id: Some("allow-env".into()),
+            allow_env: ["HTTPS_PROXY", "AWS_PROFILE", "HTTPS_PROXY", "PATH"]
+                .map(String::from)
+                .to_vec(),
+            ..ScopedRoomSpec::default()
+        })
+        .unwrap();
+        let plan = room
+            .prepare_launch_for_backend(IsolationBackend::LinuxBwrap, &["custom-agent".into()])
+            .unwrap();
+        let count = |name: &str| plan.env_inherit.iter().filter(|n| *n == name).count();
+        assert_eq!(count("HTTPS_PROXY"), 1);
+        assert_eq!(count("AWS_PROFILE"), 1);
+        assert_eq!(count("PATH"), 1);
+
+        let cmd = sandbox_command(&plan, |name| {
+            // AWS_PROFILE is allowed but not set on this host.
+            (name != "AWS_PROFILE").then(|| format!("host-{name}").into())
+        });
+        let value_of = |wanted: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == wanted)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(value_of("HTTPS_PROXY").as_deref(), Some("host-HTTPS_PROXY"));
+        assert_eq!(value_of("AWS_PROFILE"), None);
+        assert!(!format!("{plan:?}").contains("host-"));
+        assert!(!serde_json::to_string(&plan).unwrap().contains("host-"));
+        room.cleanup().unwrap();
+    }
+
+    #[test]
+    fn allow_env_rejects_host_sessions_room_variables_and_malformed_names() {
+        let fx = fixture();
+        let exporter = ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false);
+        let reject = |name: &str| -> String {
+            exporter
+                .export(&ScopedRoomSpec {
+                    allow_env: vec!["HTTPS_PROXY".into(), name.into()],
+                    ..ScopedRoomSpec::default()
+                })
+                .expect_err(name)
+                .to_string()
+        };
+        for name in [
+            "SSH_AUTH_SOCK",
+            "ssh_auth_sock",
+            "REX_SESSION",
+            "REX_ANYTHING_NEW",
+            "HERDR_ENV",
+        ] {
+            assert!(reject(name).contains("host agent or terminal session"));
+        }
+        for name in ["", " ", "1ABC", "A-B", "A B", "NAME\0", "NÄME", "A*"] {
+            assert!(reject(name).contains("variable name only"), "{name:?}");
+        }
+        // A pasted assignment is refused without repeating the value.
+        assert!(!reject("API_KEY=hunter2").contains("hunter2"));
+
+        // Everything the room sets is refused, so the list cannot drift.
+        let room = plain_room(&fx, "owned", false);
+        for name in room.sandbox_env().keys() {
+            assert!(reject(name).contains("the room sets its own value"));
+        }
+        assert_eq!(room.sandbox_env().len(), ROOM_OWNED_ENV.len());
         room.cleanup().unwrap();
     }
 

@@ -5124,6 +5124,12 @@ fn cmd_cleanup(apply: bool, older_than: Option<&str>, json: bool, config: &Confi
         effective_config.retention.successful_audio_days = parse_retention_days(value)?;
     }
 
+    if apply {
+        let moved = minutes_core::retention::retry_failed_audio_handoffs(&effective_config);
+        if moved > 0 {
+            eprintln!("Moved audio for {moved} earlier recording(s) beside the saved meeting.");
+        }
+    }
     let plan = minutes_core::retention::preview_audio_retention(&effective_config, Local::now());
     let mut report = CleanupReport {
         plan,

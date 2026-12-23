@@ -1525,41 +1525,34 @@ fn apply_transcript_artifact_metadata(
     job.recording_health = artifact.frontmatter.recording_health.clone();
 }
 
-/// Move the captured audio alongside the output markdown so users can reprocess later.
-/// e.g. ~/meetings/2026-04-02-standup.md → ~/meetings/2026-04-02-standup.wav
-/// or, for native call captures, ~/meetings/2026-04-02-call.mov.
-///
-/// If any file cannot be placed, the whole recording stays where it is and the
-/// job keeps pointing at it. Retention then sees a completed job without a
-/// preserved copy and leaves the audio alone.
-fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) {
-    let Some(ref output_path) = job.output_path else {
-        return;
-    };
-    let output = PathBuf::from(output_path);
-    let audio_src = PathBuf::from(&job.audio_path);
-    if !audio_src.exists() {
-        return;
-    }
+/// Where a finished job's audio is and where it belongs.
+struct AudioHandoff {
+    /// Final path of the job's primary audio file.
+    audio_dest: PathBuf,
+    /// Path the job's screen captures are derived from.
+    screens_source: PathBuf,
+    /// `(current, final)` path of every file the recording can consist of.
+    pairs: Vec<(PathBuf, PathBuf)>,
+}
 
-    let (audio_dest, screens_source, pairs) = if let Some(role) = native_stem_role(&audio_src) {
-        let audio_dest = output.with_extension(format!("{role}.wav"));
-        let (Some(src), Some(dest)) = (
-            native_stem_group_for_survivor(&audio_src),
-            native_stem_group_for_survivor(&audio_dest),
-        ) else {
-            return;
-        };
-        (
-            audio_dest,
-            src.anchor.clone(),
-            vec![
-                (src.anchor, dest.anchor),
-                (src.voice, dest.voice),
-                (src.system, dest.system),
-            ],
-        )
-    } else {
+impl AudioHandoff {
+    fn for_job(job: &ProcessingJob) -> Option<Self> {
+        let output = PathBuf::from(job.output_path.as_ref()?);
+        let audio_src = PathBuf::from(&job.audio_path);
+        if let Some(role) = native_stem_role(&audio_src) {
+            let audio_dest = output.with_extension(format!("{role}.wav"));
+            let src = native_stem_group_for_survivor(&audio_src)?;
+            let dest = native_stem_group_for_survivor(&audio_dest)?;
+            return Some(Self {
+                audio_dest,
+                screens_source: src.anchor.clone(),
+                pairs: vec![
+                    (src.anchor, dest.anchor),
+                    (src.voice, dest.voice),
+                    (src.system, dest.system),
+                ],
+            });
+        }
         let audio_dest = match audio_src.extension().filter(|ext| !ext.is_empty()) {
             Some(ext) => output.with_extension(ext),
             None => output.with_extension("wav"),
@@ -1572,8 +1565,58 @@ fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) {
             pairs.push((src.voice, dest.voice));
             pairs.push((src.system, dest.system));
         }
-        (audio_dest, audio_src, pairs)
+        Some(Self {
+            audio_dest,
+            screens_source: audio_src,
+            pairs,
+        })
+    }
+
+    /// Whether a later attempt can run without replacing anything. A file
+    /// already at a destination has to be this recording's own: moved there
+    /// earlier (its source is gone), or copied there whole.
+    fn is_safe_to_retry(&self) -> bool {
+        self.pairs.iter().any(|(src, _)| src.is_file())
+            && self.pairs.iter().all(|(src, dest)| {
+                match (fs::symlink_metadata(src), fs::symlink_metadata(dest)) {
+                    (Ok(src), Ok(dest)) => dest.is_file() && src.len() == dest.len(),
+                    (Ok(_), Err(error)) => error.kind() == ErrorKind::NotFound,
+                    (Err(error), _) => error.kind() == ErrorKind::NotFound,
+                }
+            })
+    }
+}
+
+/// Try again to move a completed job's audio beside its saved meeting, after the
+/// first attempt failed or was interrupted. Returns whether it is there now.
+///
+/// The caller makes sure no worker or other retry is moving the same files.
+pub(crate) fn retry_audio_handoff(job: &ProcessingJob, config: &Config) -> bool {
+    AudioHandoff::for_job(job).is_some_and(|handoff| handoff.is_safe_to_retry())
+        && preserve_audio_alongside_output(job, config)
+}
+
+/// Move the captured audio alongside the output markdown so users can reprocess later.
+/// e.g. ~/meetings/2026-04-02-standup.md → ~/meetings/2026-04-02-standup.wav
+/// or, for native call captures, ~/meetings/2026-04-02-call.mov.
+///
+/// If any file cannot be placed, the whole recording stays where it is and the
+/// job keeps pointing at it. Retention then sees a completed job without a
+/// preserved copy, leaves the audio alone, and retries the move at the next
+/// cleanup. Returns whether the audio was moved.
+fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) -> bool {
+    let Some(AudioHandoff {
+        audio_dest,
+        screens_source,
+        pairs,
+    }) = AudioHandoff::for_job(job)
+    else {
+        return false;
     };
+    // Any file counts: an interrupted move can leave only the stems behind.
+    if !pairs.iter().any(|(src, _)| src.exists()) {
+        return false;
+    }
 
     // Clean up any screen capture artifacts left in the jobs dir, unless the
     // user opted to keep screenshots after summarization. Without this guard we
@@ -1591,7 +1634,7 @@ fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) {
             %error,
             "failed to preserve audio alongside output; keeping it in place"
         );
-        return;
+        return false;
     }
     // Update the job record so audio_path points to the new location
     update_job_state(&job.id, |j| {
@@ -1602,6 +1645,7 @@ fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) {
         path = %audio_dest.display(),
         "preserved audio alongside transcript"
     );
+    true
 }
 
 fn sync_processing_status() {

@@ -151,6 +151,65 @@ pub fn apply_audio_retention(plan: &RetentionPlan) -> RetentionRemoval {
     removal
 }
 
+/// Give completed jobs whose audio never reached the saved meeting another
+/// chance to move it there. Returns how many recordings were moved.
+///
+/// Run this before planning a cleanup that will be applied. Audio that arrives
+/// is ordinary meeting audio from then on, so the meeting's own retention
+/// applies to it, including the shorter window for restricted meetings. Audio
+/// that still cannot be moved stays protected as the only copy.
+///
+/// This moves files, so a preview must not call it.
+pub fn retry_failed_audio_handoffs(config: &Config) -> usize {
+    let jobs = crate::jobs::snapshot_all_jobs_readonly();
+    // Checked after the snapshot: a worker marks its job complete before moving
+    // the audio, so with no worker left, no completed job is still mid-move.
+    if any_recording_active() || crate::jobs::worker_active() {
+        return 0;
+    }
+    // Two cleanups (the app at startup, the CLI) must not move the same files.
+    let Some(_lock) = lock_audio_handoffs() else {
+        return 0;
+    };
+    let scratch_roots = scratch_roots(config);
+    let jobs_by_group = index_jobs_by_group(&jobs);
+    jobs.iter()
+        .filter(|job| job.state == JobState::Complete)
+        .filter(|job| {
+            // Only Minutes' own scratch, never audio already in the library.
+            let audio = Path::new(&job.audio_path);
+            scratch_roots.iter().any(|(_, root)| audio.starts_with(root))
+                // Another job that still needs these files has the first claim.
+                && job_group_keys(audio).iter().all(|key| {
+                    jobs_by_group.get(key).is_some_and(|owner| owner.id == job.id)
+                })
+        })
+        .filter(|job| verified_durable_output_markdown(job).is_some())
+        .filter(|job| crate::jobs::retry_audio_handoff(job, config))
+        .count()
+}
+
+/// Held for as long as the returned file is open. `None` when another process
+/// has it, or when there is no jobs directory and so nothing to move.
+fn lock_audio_handoffs() -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(
+            Config::minutes_dir()
+                .join("jobs")
+                .join("audio-handoff.lock"),
+        )
+        .ok()?;
+    fs2::FileExt::try_lock_exclusive(&file).ok()?;
+    Some(file)
+}
+
 pub fn preview_audio_retention(config: &Config, now: DateTime<Local>) -> RetentionPlan {
     let mut items = Vec::new();
     let mut seen_audio = HashSet::new();
@@ -411,6 +470,20 @@ fn verified_durable_output_markdown(job: &ProcessingJob) -> Option<PathBuf> {
     }
 }
 
+fn scratch_roots(config: &Config) -> [(ScratchRootKind, PathBuf); 3] {
+    [
+        (
+            ScratchRootKind::NativeCaptures,
+            Config::minutes_dir().join("native-captures"),
+        ),
+        (ScratchRootKind::Jobs, Config::minutes_dir().join("jobs")),
+        (
+            ScratchRootKind::FailedCaptures,
+            config.output_dir.join("failed-captures"),
+        ),
+    ]
+}
+
 fn collect_runtime_scratch(
     config: &Config,
     now: DateTime<Local>,
@@ -423,19 +496,7 @@ fn collect_runtime_scratch(
     let active_worker = crate::jobs::worker_active();
     let failed_window_days = config.retention.failed_audio_days as i64;
 
-    let roots = [
-        (
-            ScratchRootKind::NativeCaptures,
-            Config::minutes_dir().join("native-captures"),
-        ),
-        (ScratchRootKind::Jobs, Config::minutes_dir().join("jobs")),
-        (
-            ScratchRootKind::FailedCaptures,
-            config.output_dir.join("failed-captures"),
-        ),
-    ];
-
-    for (kind, root) in roots {
+    for (kind, root) in scratch_roots(config) {
         if !root.is_dir() {
             continue;
         }
@@ -603,7 +664,7 @@ fn classify_scratch_group(
                     return (
                         RetentionAudioClass::RuntimeScratch,
                         RetentionAction::Keep,
-                        "saved meeting has no complete copy of this audio; keeping the only copy"
+                        "only copy; the next applied cleanup retries moving it beside the saved meeting"
                             .into(),
                         Some(output_md),
                         group_age_days,
@@ -1166,6 +1227,188 @@ mod tests {
                 fs::write(saved_md.with_extension(ext), audio).unwrap();
             }
             assert_eq!(scratch_candidates().len(), 3);
+        });
+    }
+
+    /// A completed job from 30 days ago whose three files never left the jobs
+    /// directory. Returns the saved Markdown and the scratch directory.
+    fn stranded_recording(config: &Config, extra: &str) -> (PathBuf, PathBuf) {
+        fs::create_dir_all(&config.output_dir).unwrap();
+        let scratch = Config::minutes_dir().join("jobs");
+        fs::create_dir_all(&scratch).unwrap();
+        let recorded = Local::now() - Duration::days(30);
+        let saved_md = config.output_dir.join("stranded.md");
+        write_meeting(&saved_md, &recorded.to_rfc3339(), extra);
+        for ext in STRANDED {
+            fs::write(scratch.join(format!("job-s.{ext}")), ext).unwrap();
+        }
+        write_job_record(
+            "job-s",
+            &scratch.join("job-s.wav"),
+            JobState::Complete,
+            Some(&saved_md),
+            recorded,
+            true,
+        );
+        (saved_md, scratch)
+    }
+
+    const STRANDED: [&str; 3] = ["wav", "voice.wav", "system.wav"];
+
+    fn config_with_windows(tmp: &TempDir) -> Config {
+        let mut config = Config {
+            output_dir: tmp.path().join("meetings"),
+            ..Config::default()
+        };
+        config.retention.successful_audio_days = 90;
+        config.retention.restricted_audio_days = 7;
+        config
+    }
+
+    #[test]
+    fn retried_audio_follows_the_meetings_own_retention() {
+        for (extra, expired) in [("", false), ("sensitivity: restricted\n", true)] {
+            with_temp_home(|tmp| {
+                let config = config_with_windows(tmp);
+                let (saved_md, scratch) = stranded_recording(&config, extra);
+
+                // Looking never moves anything.
+                let plan = preview_audio_retention(&config, Local::now());
+                assert_eq!(plan.totals.delete_candidate_files, 0);
+                assert!(STRANDED
+                    .iter()
+                    .all(|ext| scratch.join(format!("job-s.{ext}")).is_file()));
+
+                assert_eq!(retry_failed_audio_handoffs(&config), 1);
+                for ext in STRANDED {
+                    assert!(!scratch.join(format!("job-s.{ext}")).exists());
+                    assert_eq!(
+                        fs::read_to_string(saved_md.with_extension(ext)).unwrap(),
+                        ext
+                    );
+                }
+                assert_eq!(retry_failed_audio_handoffs(&config), 0, "nothing left");
+
+                let plan = preview_audio_retention(&config, Local::now());
+                let removal = apply_audio_retention(&plan);
+                assert!(removal.errors.is_empty());
+                assert_eq!(removal.removed.len(), if expired { 3 } else { 0 });
+                assert!(saved_md.is_file(), "the meeting itself always stays");
+            });
+        }
+    }
+
+    #[test]
+    fn retry_finishes_a_move_that_was_interrupted_halfway() {
+        with_temp_home(|tmp| {
+            let config = config_with_windows(tmp);
+            let (saved_md, scratch) = stranded_recording(&config, "");
+            // The primary file had moved when the app died; the stems had not.
+            fs::rename(scratch.join("job-s.wav"), saved_md.with_extension("wav")).unwrap();
+
+            assert_eq!(retry_failed_audio_handoffs(&config), 1);
+            for ext in STRANDED {
+                assert_eq!(
+                    fs::read_to_string(saved_md.with_extension(ext)).unwrap(),
+                    ext
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn retry_that_cannot_finish_keeps_the_only_copy() {
+        with_temp_home(|tmp| {
+            let config = config_with_windows(tmp);
+            let (saved_md, scratch) = stranded_recording(&config, "sensitivity: restricted\n");
+            let assert_protected = || {
+                assert_eq!(retry_failed_audio_handoffs(&config), 0);
+                let plan = preview_audio_retention(&config, Local::now() + Duration::days(400));
+                apply_audio_retention(&plan);
+                for ext in STRANDED {
+                    assert_eq!(
+                        fs::read_to_string(scratch.join(format!("job-s.{ext}"))).unwrap(),
+                        ext
+                    );
+                }
+            };
+
+            // Something that is not this recording holds one of the names.
+            let taken = saved_md.with_extension("system.wav");
+            fs::create_dir(&taken).unwrap();
+            assert_protected();
+            fs::remove_dir(&taken).unwrap();
+
+            // Another cleanup is moving files right now.
+            let lock = lock_audio_handoffs().unwrap();
+            assert_protected();
+            drop(lock);
+
+            assert_eq!(retry_failed_audio_handoffs(&config), 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_whose_move_fails_leaves_every_file_and_no_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+        with_temp_home(|tmp| {
+            let config = config_with_windows(tmp);
+            let (_saved_md, scratch) = stranded_recording(&config, "sensitivity: restricted\n");
+            let set_mode = |mode| {
+                fs::set_permissions(&config.output_dir, fs::Permissions::from_mode(mode)).unwrap()
+            };
+            set_mode(0o500);
+            if fs::write(config.output_dir.join("probe"), "").is_ok() {
+                set_mode(0o700);
+                return; // Running as root, where nothing is unwritable.
+            }
+
+            let moved = retry_failed_audio_handoffs(&config);
+            let plan = preview_audio_retention(&config, Local::now() + Duration::days(400));
+            apply_audio_retention(&plan);
+            set_mode(0o700);
+
+            assert_eq!(moved, 0);
+            for ext in STRANDED {
+                assert_eq!(
+                    fs::read_to_string(scratch.join(format!("job-s.{ext}"))).unwrap(),
+                    ext
+                );
+            }
+            assert_eq!(fs::read_dir(&config.output_dir).unwrap().count(), 1);
+            assert_eq!(retry_failed_audio_handoffs(&config), 1, "space is back");
+        });
+    }
+
+    #[test]
+    fn retry_never_replaces_different_audio_or_touches_files_outside_scratch() {
+        with_temp_home(|tmp| {
+            let config = config_with_windows(tmp);
+            let (saved_md, scratch) = stranded_recording(&config, "");
+            let existing = saved_md.with_extension("wav");
+            fs::write(&existing, "someone else's recording").unwrap();
+            assert_eq!(retry_failed_audio_handoffs(&config), 0);
+            assert_eq!(
+                fs::read_to_string(&existing).unwrap(),
+                "someone else's recording"
+            );
+            assert!(scratch.join("job-s.wav").is_file());
+
+            let imported = tmp.path().join("my-import.wav");
+            fs::write(&imported, "mine").unwrap();
+            let other_md = config.output_dir.join("import.md");
+            write_meeting(&other_md, "2026-12-01T10:00:00-08:00", "");
+            write_job_record(
+                "job-import",
+                &imported,
+                JobState::Complete,
+                Some(&other_md),
+                Local::now(),
+                true,
+            );
+            assert_eq!(retry_failed_audio_handoffs(&config), 0);
+            assert!(imported.is_file());
         });
     }
 

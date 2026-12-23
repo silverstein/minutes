@@ -917,6 +917,7 @@ jobs:
           node --test scripts/recall-tabs.test.mjs scripts/check_recall_terminal_input_contract.test.mjs
           node scripts/desktop/recall-rendered.test.mjs
           node scripts/desktop/recall-tabs-rendered.test.mjs
+          node scripts/desktop/live-doc-layout-rendered.test.mjs
         timeout-minutes: 5
 
       - name: Upload rendered Recall evidence

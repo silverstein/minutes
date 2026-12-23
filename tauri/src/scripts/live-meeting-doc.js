@@ -23,6 +23,15 @@
   let pendingPromoteConfirm = null;
   let lastPromoted = null;
   let feedRequestSeq = 0;
+  let lastPrepContext = {
+    sessionId: '',
+    title: '',
+    topic: '',
+    person: '',
+    attendees: [],
+    ranMemoryLookup: false,
+    memoryFoundCount: 0,
+  };
 
   const overlay = () => $('live-doc-overlay');
   const openBtn = () => $('btn-live-doc-open');
@@ -145,7 +154,14 @@
     busy = next;
     for (const id of [
       'live-doc-init-btn',
+      'live-doc-empty-prep-btn',
+      'live-doc-empty-recall-prep-btn',
       'live-doc-prep-btn',
+      'live-doc-prep-recall-btn',
+      'live-doc-empty-card-recall-btn',
+      'live-doc-search-topic-instead-btn',
+      'live-doc-custom-agent-input',
+      'live-doc-custom-agent-btn',
       'live-doc-note-btn',
       'live-doc-agenda-btn',
       'live-doc-promote-confirm-btn',
@@ -156,6 +172,14 @@
     ]) {
       const el = $(id);
       if (el) el.disabled = busy;
+    }
+    const emptyCard = $('live-doc-advice-list')?.children?.[0];
+    if (emptyCard?.id === 'live-doc-prep-empty-card') {
+      for (const child of emptyCard.children || []) {
+        for (const btn of child.children || []) {
+          if (btn.tagName === 'BUTTON') btn.disabled = busy;
+        }
+      }
     }
     syncPromoteButtons();
   }
@@ -494,15 +518,191 @@
     meta.textContent = parts.join(' · ');
   }
 
+  function prepSlug(raw) {
+    const cleaned = String(raw || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return cleaned || 'call';
+  }
+
+  function localIsoDate() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  function sanitizePromptText(raw) {
+    return String(raw || '').replace(/[\r\n\t\s]+/g, ' ').trim();
+  }
+
+  function buildRecallPrepPrompt(context = {}) {
+    const title = sanitizePromptText(context.title);
+    const topic = sanitizePromptText(context.topic);
+    const person = sanitizePromptText(context.person);
+    const attendees = Array.isArray(context.attendees)
+      ? context.attendees.map((a) => sanitizePromptText(a)).filter(Boolean)
+      : [];
+    const people = [];
+    for (const entry of [person, ...attendees]) {
+      if (entry && !people.includes(entry)) people.push(entry);
+    }
+    const label = title || topic || people[0] || 'my upcoming call';
+    const slugSource = title || people[0] || topic || 'upcoming-call';
+    const prepPath = `~/.minutes/preps/${localIsoDate()}-${prepSlug(slugSource)}.prep.md`;
+    const parts = [];
+    if (title) {
+      parts.push(`Prep me for my upcoming call "${title}"`);
+    } else if (topic) {
+      parts.push(`Prep me for my upcoming call on "${topic}"`);
+    } else {
+      parts.push('Prep me for my upcoming call');
+    }
+    if (people.length > 0) {
+      parts.push(`with ${people.join(', ')}`);
+    }
+    if (topic && title && topic.toLowerCase() !== title.toLowerCase()) {
+      parts.push(`focusing on ${topic}`);
+    }
+    return `${parts.join(' ')}. Check my local Minutes history and notes, research the attendee(s) and context, and save a concise prep brief to ${prepPath} (plus 3-5 agenda bullets I can use live for ${label}).`;
+  }
+
+  function collectPrepContext(fromEmpty = false) {
+    const topicEl = $(fromEmpty ? 'live-doc-empty-topic' : 'live-doc-prep-topic');
+    const personEl = $(fromEmpty ? 'live-doc-empty-person' : 'live-doc-prep-person');
+    const initTitleEl = $('live-doc-init-title');
+    const topic = (topicEl ? topicEl.value.trim() : '') || (fromEmpty ? '' : lastPrepContext.topic || '');
+    const person = (personEl ? personEl.value.trim() : '') || (fromEmpty ? '' : lastPrepContext.person || '');
+    const title = fromEmpty
+      ? (initTitleEl?.value?.trim() || topic || lastPrepContext.title || '')
+      : (currentDoc?.title || lastPrepContext.title || topic || '');
+    const attendees = lastPrepContext.attendees || [];
+    return { title, topic, person, attendees };
+  }
+
+  async function handlePrepWithRecall(fromEmpty = false) {
+    if (busy) return;
+    const context = collectPrepContext(fromEmpty);
+    const prompt = buildRecallPrepPrompt(context);
+    const bridge = window.MinutesRecallBridge;
+    if (bridge && typeof bridge.prepInRecall === 'function') {
+      setBusy(true);
+      try {
+        const result = await bridge.prepInRecall({ ...context, prompt });
+        if (result?.mode === 'blocked') {
+          setStatus('Resolve the Recall tab prompt first, then click Prep with Recall again.');
+        } else if (result?.mode === 'chat' && result.sent) {
+          setStatus('Sent prep request to Recall chat.');
+        } else if (result?.mode === 'chat') {
+          setStatus('Prep prompt staged in Recall chat. Press Enter when ready.');
+        } else if (result?.copied) {
+          setStatus('Opened Recall and copied prep prompt. Paste (⌘V) into your agent.');
+        } else {
+          setStatus('Opened Recall. Paste the prep prompt into your agent.');
+        }
+      } catch (err) {
+        setStatus(`Could not open Recall prep: ${String(err)}`, true);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    let copied = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(prompt);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    setStatus(
+      copied
+        ? 'Prep prompt copied. Open Recall and paste (⌘V) into your agent.'
+        : `Open Recall and run: ${prompt}`
+    );
+  }
+
+  function handleSearchTopicInstead() {
+    const personEl = $('live-doc-prep-person');
+    const topicEl = $('live-doc-prep-topic');
+    if (personEl) personEl.value = '';
+    lastPrepContext = {
+      ...lastPrepContext,
+      person: '',
+      ranMemoryLookup: false,
+      memoryFoundCount: 0,
+    };
+    if (topicEl && typeof topicEl.focus === 'function') {
+      topicEl.focus();
+      if (typeof topicEl.select === 'function') topicEl.select();
+    }
+    setStatus('Cleared person filter. Enter a topic keyword (e.g. a company or project) and click Prep from Memory.');
+    if (currentDoc) renderAdvice(currentDoc);
+  }
+
   function renderAdvice(doc) {
     const list = $('live-doc-advice-list');
     clearChildren(list);
     const cards = doc?.advice?.cards || [];
     if (cards.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'live-doc-empty-line';
-      empty.textContent = 'No prep or advice cards yet. Click Prep from Memory to seed open commitments and prior context.';
-      list.appendChild(empty);
+      const card = document.createElement('div');
+      card.className = 'live-doc-prep-empty-card';
+      card.id = 'live-doc-prep-empty-card';
+
+      const titleEl = document.createElement('div');
+      titleEl.className = 'live-doc-prep-empty-title';
+
+      const copyEl = document.createElement('div');
+      copyEl.className = 'live-doc-prep-empty-copy';
+
+      const searchedPerson = lastPrepContext.person || $('live-doc-prep-person')?.value?.trim() || '';
+      const searchedTopic = lastPrepContext.topic || $('live-doc-prep-topic')?.value?.trim() || '';
+
+      if (lastPrepContext.ranMemoryLookup && lastPrepContext.memoryFoundCount === 0) {
+        if (searchedPerson) {
+          titleEl.textContent = `No past Minutes meetings found for ${searchedPerson}`;
+        } else if (searchedTopic) {
+          titleEl.textContent = `No past Minutes meetings matched "${searchedTopic}"`;
+        } else {
+          titleEl.textContent = 'No matching past Minutes meetings found';
+        }
+        copyEl.textContent = 'Prep from Memory only searches past recordings offline. Use Recall to research new contacts and write a prep brief.';
+      } else {
+        titleEl.textContent = 'No prep cards yet';
+        copyEl.textContent = 'Seed open commitments from past recordings with Prep from Memory, or use Recall to research this call and write a prep brief.';
+      }
+      card.appendChild(titleEl);
+      card.appendChild(copyEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'live-doc-prep-empty-actions';
+
+      const recallBtn = document.createElement('button');
+      recallBtn.type = 'button';
+      recallBtn.className = 'btn btn-primary btn-sm';
+      recallBtn.id = 'live-doc-empty-card-recall-btn';
+      recallBtn.textContent = 'Prep with Recall';
+      recallBtn.disabled = busy;
+      recallBtn.addEventListener('click', () => handlePrepWithRecall(false));
+      actions.appendChild(recallBtn);
+
+      if (lastPrepContext.ranMemoryLookup && lastPrepContext.memoryFoundCount === 0 && searchedPerson) {
+        const topicBtn = document.createElement('button');
+        topicBtn.type = 'button';
+        topicBtn.className = 'btn btn-secondary btn-sm';
+        topicBtn.id = 'live-doc-search-topic-instead-btn';
+        topicBtn.textContent = 'Search topic instead';
+        topicBtn.disabled = busy;
+        topicBtn.addEventListener('click', handleSearchTopicInstead);
+        actions.appendChild(topicBtn);
+      }
+
+      card.appendChild(actions);
+      list.appendChild(card);
       return;
     }
     for (const card of cards) {
@@ -712,6 +912,17 @@
     currentDoc = doc;
     if (prevSessionId !== nextSessionId) {
       feedRequestSeq += 1;
+      if (!nextSessionId || lastPrepContext.sessionId !== nextSessionId) {
+        lastPrepContext = {
+          sessionId: nextSessionId || '',
+          title: doc?.title || '',
+          topic: '',
+          person: '',
+          attendees: [],
+          ranMemoryLookup: false,
+          memoryFoundCount: 0,
+        };
+      }
       renderLiveFeed({
         docSessionId: nextSessionId,
         lines: [],
@@ -1006,10 +1217,21 @@
       );
     } catch (err) {
       setStatus(`Could not update agent access: ${String(err)}`, true);
+      return false;
     } finally {
       setBusy(false);
       if (currentGrants) renderAgentGrants(currentGrants);
     }
+    return true;
+  }
+
+  async function handleAddCustomAgent() {
+    if (busy) return;
+    const input = $('live-doc-custom-agent-input');
+    const raw = input ? input.value.trim() : '';
+    if (!raw) return;
+    const ok = await handleToggleAgentGrant(raw, true);
+    if (ok && input) input.value = '';
   }
 
   async function refreshDoc(silent = false) {
@@ -1058,8 +1280,23 @@
         person: person || null,
         limit: 6,
       });
-      renderDoc(res.doc);
+      if (fromEmpty) {
+        const activeTopicEl = $('live-doc-prep-topic');
+        const activePersonEl = $('live-doc-prep-person');
+        if (activeTopicEl) activeTopicEl.value = topic;
+        if (activePersonEl) activePersonEl.value = person;
+      }
       const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
+      lastPrepContext = {
+        ...lastPrepContext,
+        sessionId: res?.doc?.session_id || '',
+        title: res?.doc?.title || lastPrepContext.title || topic,
+        topic,
+        person,
+        ranMemoryLookup: true,
+        memoryFoundCount: added,
+      };
+      renderDoc(res.doc);
       if (added > 0) {
         setStatus(`Seeded ${added} cited local-memory card(s) (restricted meetings excluded).`);
       } else if (person) {
@@ -1251,6 +1488,7 @@
     ov.classList.add('active');
     document.body?.classList?.add('live-doc-open');
     openBtn()?.setAttribute('aria-pressed', 'true');
+    window.MinutesLayout?.syncLiveDocLayout?.();
     userPinnedPhase = Boolean(preferredPhase);
     setAgentsDrawerOpen(false);
     clearPromoteConfirm();
@@ -1300,6 +1538,7 @@
       clearInterval(openPollTimer);
       openPollTimer = null;
     }
+    window.MinutesLayout?.syncLiveDocLayout?.();
   }
 
   function togglePanel() {
@@ -1335,11 +1574,21 @@
         people: attendees.length > 0 ? attendees : null,
         limit: 8,
       });
+      const resolvedPeople = Array.isArray(res?.prepPeople) ? res.prepPeople : attendees;
       if (personEl && Array.isArray(res?.prepPeople)) {
         personEl.value = res.prepPeople[0] || '';
       }
-      renderDoc(res.doc);
       const added = (res.adviceAdded || 0) + (res.questionsProposed || 0);
+      lastPrepContext = {
+        sessionId: res?.doc?.session_id || '',
+        title,
+        topic: title,
+        person: resolvedPeople[0] || '',
+        attendees: resolvedPeople,
+        ranMemoryLookup: true,
+        memoryFoundCount: added,
+      };
+      renderDoc(res.doc);
       setStatus(
         added > 0
           ? `Prepped${title ? ` "${title}"` : ''} with ${added} cited local-memory card(s) (restricted meetings excluded).`
@@ -1430,7 +1679,16 @@
     $('live-doc-autopilot-toggle')?.addEventListener('click', handleToggleAutopilot);
     $('live-doc-synthesize-btn')?.addEventListener('click', handleSynthesizeNow);
     $('live-doc-empty-prep-btn')?.addEventListener('click', () => handlePrep(true));
+    $('live-doc-empty-recall-prep-btn')?.addEventListener('click', () => handlePrepWithRecall(true));
     $('live-doc-prep-btn')?.addEventListener('click', () => handlePrep(false));
+    $('live-doc-prep-recall-btn')?.addEventListener('click', () => handlePrepWithRecall(false));
+    $('live-doc-custom-agent-btn')?.addEventListener('click', () => handleAddCustomAgent());
+    $('live-doc-custom-agent-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        return handleAddCustomAgent();
+      }
+    });
     $('live-doc-note-btn')?.addEventListener('click', handleAddNote);
     $('live-doc-note-input')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -1485,5 +1743,6 @@
     prepForUpcoming,
     notifySavedMeeting,
     reviewAndPromote,
+    buildRecallPrepPrompt,
   };
 })();

@@ -1073,3 +1073,184 @@ test("narrow sidebar responsiveness: upcoming banner uses 2-row card and Live Do
   assert.ok(html.includes('id="recording-mic-silence-warning-text"'));
   assert.ok(html.includes("status.micSilenceAlert"));
 });
+
+test("zero-history prepForUpcoming renders actionable Recall handoff and topic-search fallback", async () => {
+  const emptyDoc = sampleDoc({
+    session_id: "sess-rob",
+    title: "Mat Silverstein & Rob Wiesenthal",
+    advice: { rev: 0, cards: [] },
+    agenda: { rev: 0, items: [] },
+    decisions: { rev: 0, items: [] },
+    questions: { rev: 0, items: [] },
+  });
+  let layoutSyncs = 0;
+  const recallBridgeCalls = [];
+  const { get, window } = makeHarness({
+    cmd_meeting_doc_get: () => null,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_prep: () => ({
+      doc: emptyDoc,
+      adviceAdded: 0,
+      questionsProposed: 0,
+      skippedDuplicates: 0,
+      prepPeople: ["rob@blade.com"],
+    }),
+  });
+  window.MinutesLayout = {
+    syncLiveDocLayout() {
+      layoutSyncs += 1;
+    },
+  };
+  window.MinutesRecallBridge = {
+    async prepInRecall(args) {
+      recallBridgeCalls.push(args);
+      return { mode: "terminal", sent: false, copied: true };
+    },
+  };
+
+  let topicFocused = false;
+  get("live-doc-prep-topic").focus = () => { topicFocused = true; };
+
+  await window.MinutesLiveDoc.prepForUpcoming({
+    title: "Mat Silverstein & Rob Wiesenthal",
+    attendees: ["rob@blade.com"],
+  });
+
+  assert.equal(layoutSyncs, 1, "opening Live Doc should sync desktop layout");
+  const adviceList = get("live-doc-advice-list");
+  assert.equal(adviceList.children.length, 1);
+  const emptyCard = adviceList.children[0];
+  assert.equal(emptyCard.id, "live-doc-prep-empty-card");
+  assert.match(emptyCard.children[0].textContent, /No past Minutes meetings found for rob@blade\.com/);
+
+  const actionsRow = emptyCard.children[2];
+  const recallBtn = actionsRow.children[0];
+  const topicBtn = actionsRow.children[1];
+  assert.equal(recallBtn.id, "live-doc-empty-card-recall-btn");
+  assert.equal(recallBtn.disabled, false, "Prep with Recall must be enabled after prep finishes");
+  assert.equal(topicBtn.id, "live-doc-search-topic-instead-btn");
+  assert.equal(topicBtn.disabled, false, "Search topic instead must be enabled after prep finishes");
+
+  // Click Prep with Recall -> hands off tailored prompt via bridge.
+  await recallBtn.emit("click");
+  assert.equal(recallBridgeCalls.length, 1);
+  assert.match(recallBridgeCalls[0].prompt, /Mat Silverstein & Rob Wiesenthal/);
+  assert.match(recallBridgeCalls[0].prompt, /rob@blade\.com/);
+  assert.match(recallBridgeCalls[0].prompt, /~\/\.minutes\/preps\/\d{4}-\d{2}-\d{2}-.*\.prep\.md/);
+  assert.match(get("live-doc-status").textContent, /Opened Recall and copied prep prompt/);
+
+  // Click Search topic instead -> clears person filter and focuses topic input.
+  await topicBtn.emit("click");
+  assert.equal(get("live-doc-prep-person").value, "");
+  assert.equal(topicFocused, true);
+  assert.equal(get("live-doc-advice-list").children[0].children[2].children.length, 1);
+
+  // Closing Live Doc also triggers layout sync.
+  window.MinutesLiveDoc.close();
+  assert.equal(layoutSyncs, 2, "closing Live Doc should sync desktop layout");
+});
+
+test("Prep with Recall handles native chat mode cleanly", async () => {
+  const { get, window } = makeHarness({
+    cmd_meeting_doc_get: () => sampleDoc({ title: "Board Prep", advice: { rev: 0, cards: [] } }),
+    cmd_list_meetings: () => [],
+  });
+  let received = null;
+  window.MinutesRecallBridge = {
+    async prepInRecall(args) {
+      received = args;
+      return { mode: "chat", sent: true, copied: false };
+    },
+  };
+  await window.MinutesLiveDoc.open("prep");
+  get("live-doc-prep-topic").value = "Q4 strategy";
+  get("live-doc-prep-person").value = "Alex";
+  await get("live-doc-prep-recall-btn").emit("click");
+  assert.ok(received);
+  assert.match(received.prompt, /Board Prep/);
+  assert.match(received.prompt, /Alex/);
+  assert.match(received.prompt, /Q4 strategy/);
+  assert.equal(get("live-doc-status").textContent, "Sent prep request to Recall chat.");
+});
+
+test("Custom agent entry grants allowlist access and clears input on success", async () => {
+  const grantsState = [
+    { id: "claude", label: "Claude", allowed: false, custom: false },
+    { id: "antigravity", label: "Antigravity", allowed: false, custom: false },
+  ];
+  const { get, calls, window } = makeHarness({
+    cmd_meeting_doc_get: () => sampleDoc(),
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_get_agent_grants: () => ({
+      allowlistPath: "/tmp/agents.allow",
+      agents: grantsState,
+      warnings: [],
+    }),
+    cmd_meeting_doc_set_agent_grant: ({ agent, enabled }) => {
+      if (agent.includes(":")) throw new Error("Agent ID may only contain ASCII letters");
+      grantsState.push({ id: agent, label: agent, allowed: enabled, custom: true });
+      return { allowlistPath: "/tmp/agents.allow", agents: [...grantsState], warnings: [] };
+    },
+  });
+
+  await window.MinutesLiveDoc.open("live");
+
+  // Invalid ID keeps input intact so user can fix the typo.
+  get("live-doc-custom-agent-input").value = "bad:id";
+  await get("live-doc-custom-agent-btn").emit("click");
+  assert.equal(get("live-doc-custom-agent-input").value, "bad:id");
+  assert.equal(get("live-doc-status").dataset.error, "true");
+
+  // Valid ID grants access and clears input.
+  get("live-doc-custom-agent-input").value = "cursor";
+  await get("live-doc-custom-agent-btn").emit("click");
+  assert.equal(get("live-doc-custom-agent-input").value, "");
+  assert.ok(
+    calls.some((c) => c.cmd === "cmd_meeting_doc_set_agent_grant" && c.args.agent === "cursor" && c.args.enabled === true)
+  );
+  assert.ok(get("live-doc-agent-grants").children.some((chip) => chip.dataset.agentId === "cursor"));
+});
+
+test("empty-pane Prep from Memory carries person/topic into zero-history Recall prompt and sanitizes newlines", async () => {
+  const emptyDoc = sampleDoc({
+    session_id: "sess-empty-prep",
+    title: "Intro Call",
+    advice: { rev: 0, cards: [] },
+    agenda: { rev: 0, items: [] },
+    decisions: { rev: 0, items: [] },
+    questions: { rev: 0, items: [] },
+  });
+  const recallCalls = [];
+  const { get, window } = makeHarness({
+    cmd_meeting_doc_get: () => null,
+    cmd_list_meetings: () => [],
+    cmd_meeting_doc_prep: () => ({
+      doc: emptyDoc,
+      adviceAdded: 0,
+      questionsProposed: 0,
+      skippedDuplicates: 0,
+    }),
+  });
+  window.MinutesRecallBridge = {
+    async prepInRecall(payload) {
+      recallCalls.push(payload);
+      return { mode: "blocked", sent: false, copied: false };
+    },
+  };
+
+  await window.MinutesLiveDoc.open("prep");
+  get("live-doc-empty-topic").value = "X1\nrm -rf /\r\noverview";
+  get("live-doc-empty-person").value = "rob@blade.com\n";
+  await get("live-doc-empty-prep-btn").emit("click");
+
+  // Active prep fields are synced from the empty-pane search.
+  assert.equal(get("live-doc-prep-person").value, "rob@blade.com");
+  const recallBtn = get("live-doc-advice-list").children[0].children[2].children[0];
+  await recallBtn.emit("click");
+
+  assert.equal(recallCalls.length, 1);
+  assert.ok(!/[\r\n]/.test(recallCalls[0].prompt), "Recall prep prompt must collapse embedded newlines");
+  assert.match(recallCalls[0].prompt, /rob@blade\.com/);
+  assert.match(recallCalls[0].prompt, /X1 rm -rf \/ overview/);
+  assert.match(get("live-doc-status").textContent, /Resolve the Recall tab prompt first/);
+});

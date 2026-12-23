@@ -195,6 +195,10 @@ pub struct DoubtReport {
     /// Estimated fraction (%) of total audio covered by the returned surgical clips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_clip_ratio_pct: Option<f32>,
+    /// Set when no transcript segments were analyzed. An empty `spans` is then
+    /// not an all-clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_analyzed: Option<String>,
     /// Top-ranked doubted spans (at most `options.max_spans`).
     pub spans: Vec<DoubtSpan>,
 }
@@ -502,6 +506,15 @@ pub fn analyze_target_in(
         options,
     );
 
+    if let Some(note) = report.not_analyzed.as_mut() {
+        note.push_str(if report.meeting.is_some() {
+            " This meeting file has no timestamped transcript lines."
+        } else {
+            " A bare audio file has no transcript. Give a saved meeting instead, or run \
+             `minutes transcribe <file> --doubt`."
+        });
+    }
+
     if options.cut_clips {
         if audio_path.is_none() {
             if let (Some(meeting), Some(expected)) =
@@ -726,6 +739,10 @@ fn build_report(
         ))
     });
 
+    let not_analyzed = candidates
+        .is_empty()
+        .then(|| "No transcript segments were analyzed, so this is not an all-clear.".to_string());
+
     DoubtReport {
         target: target_label.to_string(),
         meeting,
@@ -736,6 +753,7 @@ fn build_report(
         total_segments_scanned: candidates.len(),
         total_doubted_found,
         estimated_clip_ratio_pct,
+        not_analyzed,
         spans: scored,
     }
 }
@@ -1185,6 +1203,47 @@ mod tests {
     use crate::transcribe::{FilterStats, TranscriptSegment};
     use crate::word_timing::WordTiming;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_bare_audio_file_is_reported_as_not_analyzed_instead_of_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("call.wav");
+        write_test_wav(&wav, &[(1.0, 0.3)]);
+        let config = Config {
+            output_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let report = analyze_target_in(
+            wav.to_str().unwrap(),
+            &config,
+            &dir.path().join("restricted"),
+            &DoubtOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.total_segments_scanned, 0);
+        let note = report
+            .not_analyzed
+            .expect("must not look like an all-clear");
+        assert!(note.contains("not an all-clear"), "{note}");
+        assert!(note.contains("minutes transcribe"), "{note}");
+
+        let meeting = dir.path().join("2026-12-10-sync.md");
+        std::fs::write(
+            &meeting,
+            "---\ntitle: Sync\ntype: meeting\ndate: 2026-12-10T10:00:00-08:00\nduration: 1m\n---\n\n\
+             ## Transcript\n\n[SPEAKER_0 0:15] We will ship it before Friday.\n",
+        )
+        .unwrap();
+        let report = analyze_target_in(
+            meeting.to_str().unwrap(),
+            &config,
+            &dir.path().join("restricted"),
+            &DoubtOptions::default(),
+        )
+        .unwrap();
+        assert!(report.total_segments_scanned > 0);
+        assert_eq!(report.not_analyzed, None);
+    }
 
     fn write_test_wav(path: &Path, segments_amp: &[(f32, f32)]) {
         let spec = hound::WavSpec {

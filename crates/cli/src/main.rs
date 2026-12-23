@@ -21706,6 +21706,9 @@ struct ClipCliArgs {
 }
 
 fn format_doubt_report_text(report: &minutes_core::acoustic_doubt::DoubtReport) -> String {
+    if let Some(note) = &report.not_analyzed {
+        return note.clone();
+    }
     if report.spans.is_empty() {
         return format!(
             "No high-stakes acoustic doubts found across {} segment(s).",

@@ -317,6 +317,20 @@ fn stem_group_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Every scratch group a job's audio belongs to. A mixed recording `<base>.wav`
+/// can have `<base>.voice.wav` and `<base>.system.wav` beside it, and those form
+/// their own stem group, so the job has to claim both.
+fn job_group_keys(audio_path: &Path) -> Vec<PathBuf> {
+    let key = stem_group_key(audio_path);
+    let mut keys = vec![key.clone()];
+    if key == audio_path {
+        if let Some(stems) = crate::capture::stem_paths_for(audio_path) {
+            keys.push(stem_group_key(&stems.voice));
+        }
+    }
+    keys
+}
+
 fn any_recording_active() -> bool {
     crate::pid::pid_file_is_active(&crate::pid::pid_path())
         || crate::pid::pid_file_is_active(&crate::pid::live_transcript_pid_path())
@@ -326,7 +340,7 @@ fn any_recording_active() -> bool {
 fn active_job_group_keys(jobs: &[ProcessingJob]) -> HashSet<PathBuf> {
     jobs.iter()
         .filter(|job| !job.state.is_terminal())
-        .map(|job| stem_group_key(Path::new(&job.audio_path)))
+        .flat_map(|job| job_group_keys(Path::new(&job.audio_path)))
         .collect()
 }
 
@@ -346,23 +360,44 @@ fn job_state_priority(state: JobState) -> u8 {
 fn index_jobs_by_group(jobs: &[ProcessingJob]) -> HashMap<PathBuf, &ProcessingJob> {
     let mut map: HashMap<PathBuf, &ProcessingJob> = HashMap::new();
     for job in jobs {
-        let key = stem_group_key(Path::new(&job.audio_path));
-        let replace = match map.get(&key) {
-            None => true,
-            Some(existing) => {
-                let new_prio = job_state_priority(job.state);
-                let old_prio = job_state_priority(existing.state);
-                new_prio > old_prio
-                    || (new_prio == old_prio
-                        && job.finished_at.unwrap_or(job.created_at)
-                            > existing.finished_at.unwrap_or(existing.created_at))
+        for key in job_group_keys(Path::new(&job.audio_path)) {
+            let replace = match map.get(&key) {
+                None => true,
+                Some(existing) => {
+                    let new_prio = job_state_priority(job.state);
+                    let old_prio = job_state_priority(existing.state);
+                    new_prio > old_prio
+                        || (new_prio == old_prio
+                            && job.finished_at.unwrap_or(job.created_at)
+                                > existing.finished_at.unwrap_or(existing.created_at))
+                }
+            };
+            if replace {
+                map.insert(key, job);
             }
-        };
-        if replace {
-            map.insert(key, job);
         }
     }
     map
+}
+
+/// Whether `scratch` was also placed beside the saved meeting, whole.
+///
+/// The Markdown is saved before the audio moves, so a finished job on its own
+/// proves nothing about the audio: the move can fail, or the app can die first.
+fn has_preserved_copy(scratch: &DiscoveredAudioFile, output_md: &Path) -> bool {
+    let Some(name) = scratch.path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let extension = [".voice.wav", ".system.wav"]
+        .into_iter()
+        .find(|suffix| name.ends_with(suffix))
+        .map(|suffix| &suffix[1..])
+        .or_else(|| scratch.path.extension().and_then(|ext| ext.to_str()));
+    let Some(extension) = extension else {
+        return false;
+    };
+    fs::symlink_metadata(output_md.with_extension(extension))
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == scratch.bytes)
 }
 
 fn verified_durable_output_markdown(job: &ProcessingJob) -> Option<PathBuf> {
@@ -449,6 +484,7 @@ fn collect_runtime_scratch(
             let matched_job = jobs_by_group.get(&group_key).copied();
             let (class, action, reason, markdown_path, age_days) = classify_scratch_group(
                 kind,
+                &files,
                 matched_job,
                 active_recording,
                 active_worker,
@@ -472,8 +508,10 @@ fn collect_runtime_scratch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_scratch_group(
     kind: ScratchRootKind,
+    files: &[DiscoveredAudioFile],
     matched_job: Option<&ProcessingJob>,
     active_recording: bool,
     active_worker: bool,
@@ -555,8 +593,22 @@ fn classify_scratch_group(
         if job.state == JobState::Complete {
             // Explicit durable ownership handoff check: only mark completed-job
             // scratch for deletion when the saved meeting Markdown exists and is
-            // non-empty on disk. Otherwise retain to prevent last-copy loss.
+            // non-empty on disk, and every file of the group was preserved beside
+            // it. Otherwise retain to prevent last-copy loss.
             if let Some(output_md) = verified_durable_output_markdown(job) {
+                if !files
+                    .iter()
+                    .all(|file| has_preserved_copy(file, &output_md))
+                {
+                    return (
+                        RetentionAudioClass::RuntimeScratch,
+                        RetentionAction::Keep,
+                        "saved meeting has no complete copy of this audio; keeping the only copy"
+                            .into(),
+                        Some(output_md),
+                        group_age_days,
+                    );
+                }
                 let job_ts = job.finished_at.unwrap_or(job.created_at);
                 let age_days = now.signed_duration_since(job_ts).num_days().max(0);
                 return (
@@ -994,7 +1046,8 @@ mod tests {
             let jobs_dir = Config::minutes_dir().join("jobs");
             fs::create_dir_all(&jobs_dir).unwrap();
 
-            // Job A: Complete WITH durable saved markdown -> safe DeleteCandidate.
+            // Job A: Complete WITH durable saved markdown and preserved audio ->
+            // safe DeleteCandidate.
             let saved_md = config.output_dir.join("2026-12-01-sync.md");
             write_meeting(&saved_md, "2026-12-01T10:00:00-08:00", "");
             let job_a_voice = jobs_dir.join("job-a.voice.wav");
@@ -1003,6 +1056,9 @@ mod tests {
             fs::write(&job_a_voice, b"voice-a").unwrap();
             fs::write(&job_a_system, b"system-a").unwrap();
             fs::write(&job_a_mov, b"mov-a").unwrap();
+            fs::write(saved_md.with_extension("voice.wav"), b"voice-a").unwrap();
+            fs::write(saved_md.with_extension("system.wav"), b"system-a").unwrap();
+            fs::write(saved_md.with_extension("mov"), b"mov-a").unwrap();
             write_job_record(
                 "job-a",
                 &job_a_voice,
@@ -1041,6 +1097,75 @@ mod tests {
             let b_item = plan.items.iter().find(|i| i.path == job_b_wav).unwrap();
             assert_eq!(b_item.action, RetentionAction::Keep);
             assert!(b_item.reason.contains("output missing"));
+        });
+    }
+
+    #[test]
+    fn completed_job_audio_is_kept_until_every_file_is_preserved_beside_the_meeting() {
+        with_temp_home(|tmp| {
+            let config = Config {
+                output_dir: tmp.path().join("meetings"),
+                ..Config::default()
+            };
+            fs::create_dir_all(&config.output_dir).unwrap();
+            let jobs_dir = Config::minutes_dir().join("jobs");
+            fs::create_dir_all(&jobs_dir).unwrap();
+
+            // The app died after the job was saved as Complete and before the
+            // audio moved, so the jobs directory holds the only recording.
+            let saved_md = config.output_dir.join("2026-12-01-sync.md");
+            write_meeting(&saved_md, "2026-12-01T10:00:00-08:00", "");
+            let parts = [
+                ("wav", "mixed!"),
+                ("voice.wav", "voice"),
+                ("system.wav", "system"),
+            ];
+            for (ext, audio) in parts {
+                fs::write(jobs_dir.join(format!("job-crash.{ext}")), audio).unwrap();
+            }
+            let finished = Local::now();
+            write_job_record(
+                "job-crash",
+                &jobs_dir.join("job-crash.wav"),
+                JobState::Complete,
+                Some(&saved_md),
+                finished,
+                true,
+            );
+
+            // Far past every window, so nothing survives by age alone.
+            let later = finished + Duration::days(400);
+            let scratch_candidates = || -> Vec<String> {
+                preview_audio_retention(&config, later)
+                    .items
+                    .into_iter()
+                    .filter(|item| {
+                        item.path.starts_with(&jobs_dir)
+                            && item.action == RetentionAction::DeleteCandidate
+                    })
+                    .map(|item| {
+                        item.path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
+            };
+            assert!(scratch_candidates().is_empty());
+            let plan = preview_audio_retention(&config, later);
+            assert!(apply_audio_retention(&plan).removed.is_empty());
+
+            // One stem preserved and one cut short: the stem group stays whole.
+            fs::write(saved_md.with_extension("voice.wav"), "voice").unwrap();
+            fs::write(saved_md.with_extension("system.wav"), "sys").unwrap();
+            assert!(scratch_candidates().is_empty());
+
+            // Everything arrived, so the scratch copies are redundant.
+            for (ext, audio) in parts {
+                fs::write(saved_md.with_extension(ext), audio).unwrap();
+            }
+            assert_eq!(scratch_candidates().len(), 3);
         });
     }
 

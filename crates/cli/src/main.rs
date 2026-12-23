@@ -9324,6 +9324,25 @@ fn cmd_setup_demo() -> Result<()> {
     Ok(())
 }
 
+/// Whether the model at `dest` is the pinned one. A file with another hash (an
+/// interrupted or corrupted download) is removed so it can be downloaded again.
+fn keep_verified_model(dest: &Path, expected_sha256: &str) -> Result<bool> {
+    if !dest.exists() {
+        return Ok(false);
+    }
+    let verified = minutes_core::audio_enhance::verify_sha256(dest, expected_sha256)
+        .with_context(|| format!("could not check {}", dest.display()))?;
+    if !verified {
+        eprintln!(
+            "Existing {} failed checksum verification; removing and re-downloading.",
+            dest.display()
+        );
+        std::fs::remove_file(dest)
+            .with_context(|| format!("could not remove {}", dest.display()))?;
+    }
+    Ok(verified)
+}
+
 fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
     use minutes_core::diarize;
     use minutes_core::streaming_diarize;
@@ -9333,10 +9352,10 @@ fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
         let model_dir = &config.diarization.model_path;
         std::fs::create_dir_all(model_dir)?;
         let dest = model_dir.join(streaming_diarize::SORTFORMER_LL_FILENAME);
-        if dest.exists() {
+        if keep_verified_model(&dest, streaming_diarize::SORTFORMER_LL_SHA256)? {
             let size = std::fs::metadata(&dest)?.len();
             eprintln!(
-                "Already downloaded: {} ({:.1} MB)",
+                "Already downloaded and verified: {} ({:.1} MB)",
                 streaming_diarize::SORTFORMER_LL_FILENAME,
                 size as f64 / 1_048_576.0
             );
@@ -9489,9 +9508,7 @@ fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
 
     for (filename, url, expected_sha256, label) in files {
         let dest = model_dir.join(filename);
-        let already_valid =
-            dest.is_file() && audio_enhance::verify_sha256(&dest, expected_sha256).unwrap_or(false);
-        if already_valid {
+        if keep_verified_model(&dest, expected_sha256)? {
             let size = std::fs::metadata(&dest)?.len();
             eprintln!(
                 "Already downloaded and verified: {} ({:.2} MB)",
@@ -9499,13 +9516,6 @@ fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
                 size as f64 / 1_048_576.0
             );
             continue;
-        }
-        if dest.exists() {
-            eprintln!(
-                "Existing {} failed checksum verification; removing and re-downloading.",
-                filename
-            );
-            let _ = std::fs::remove_file(&dest);
         }
         eprintln!("Downloading {} ...", label);
         download_file(url, &dest)?;
@@ -15401,6 +15411,24 @@ life (qmd://life/)
 
         assert!(active, "the active-engine path must still issue stop");
         assert_eq!(order.borrow().as_slice(), ["stop", "status"]);
+    }
+
+    #[test]
+    fn an_existing_model_is_kept_only_when_its_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.onnx");
+        // SHA-256 of "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(!keep_verified_model(&model, abc).unwrap());
+        std::fs::write(&model, "abc").unwrap();
+        assert!(keep_verified_model(&model, abc).unwrap());
+        assert!(model.exists());
+        std::fs::write(&model, "ab").unwrap();
+        assert!(!keep_verified_model(&model, abc).unwrap());
+        assert!(
+            !model.exists(),
+            "a broken download must not block a new one"
+        );
     }
 
     #[test]

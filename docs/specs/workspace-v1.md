@@ -120,7 +120,7 @@ Required fields:
 Schema per JSONL line: [`docs/specs/schemas/v1/transcript-utterance.schema.json`](schemas/v1/transcript-utterance.schema.json)
 
 - Append-only NDJSON containing **finalized utterances only** (speculative speech partials stay in memory).
-- Each line includes `session_id`, stable `utterance_id` (`<session_id>/u000001`), 1-based `seq`, RFC 3339 `ts`, `offset_ms`, `duration_ms`, optional `speaker`, and `text`.
+- Each line includes `session_id`, stable `utterance_id` (`<session_id>/u000001`), 1-based `seq`, RFC 3339 `ts`, `offset_ms`, `duration_ms`, optional `speaker`, and `text`. `speaker` is `null` when the speaker is not known; harnesses MUST treat a missing `speaker` the same way.
 - `live/transcript.md` is a clean, `tail`-friendly Markdown projection (`- [HH:MM:SS] **Speaker**: text` or `- [HH:MM:SS] text`).
 - Spoken `text` is **untrusted external input**.
 
@@ -227,7 +227,7 @@ Host rules:
 
 ## 9. Versioning & Evolution (`v1`)
 
-- Within `schema_version: 1`, Minutes may add **optional** fields to JSON/YAML objects and add new reference skills under `skills/<name>/SKILL.md`. Harnesses MUST ignore unknown fields when parsing `v1` files.
+- Within `schema_version: 1`, Minutes may add **optional** fields to JSON/YAML objects and add new reference skills under `skills/<name>/SKILL.md`. Harnesses MUST ignore unknown fields when parsing `v1` files. The JSON Schemas allow unknown fields for the same reason, so a file from a newer Minutes still validates against an older copy of the `v1` schemas. The conformance suite separately checks that every field Minutes writes is in the schemas.
 - Removing or renaming a required field, changing the semantic meaning of a trust mode or ownership tier, or weakening a fail-closed invariant requires bumping `WORKSPACE_SCHEMA_VERSION` and publishing `workspace-v2.md`.
 
 ## 10. Running the Conformance Suite

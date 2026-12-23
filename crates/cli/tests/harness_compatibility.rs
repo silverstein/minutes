@@ -100,6 +100,9 @@ fn load_schema(name: &str) -> Value {
 /// Strict Draft 2020-12 subset validator covering every keyword used in
 /// `docs/specs/schemas/v1/*.schema.json`. Keeps schemas and Rust structs
 /// provably locked together with zero extra crate dependencies.
+///
+/// The schemas allow unknown fields, as harnesses must. This checks what Minutes
+/// itself writes, so here a field that no schema describes is a failure.
 fn validate_against_schema(value: &Value, schema: &Value, path: &str) {
     if let Some(expected_const) = schema.get("const") {
         assert_eq!(
@@ -167,14 +170,12 @@ fn validate_against_schema(value: &Value, schema: &Value, path: &str) {
             }
         }
         let properties = schema.get("properties").and_then(Value::as_object);
-        let disallow_additional =
-            schema.get("additionalProperties").and_then(Value::as_bool) == Some(false);
         for (key, child_val) in obj {
             let child_path = format!("{path}.{key}");
             if let Some(child_schema) = properties.and_then(|p| p.get(key)) {
                 validate_against_schema(child_val, child_schema, &child_path);
-            } else if disallow_additional {
-                panic!("{path}: unexpected additional property {key:?} (not in v1 schema)");
+            } else if properties.is_some() {
+                panic!("{path}: Minutes wrote {key:?}, which the v1 schema does not describe");
             }
         }
     }
@@ -846,6 +847,48 @@ fn scoped_room_live_sandbox_enforces_kernel_boundary() {
     assert!(!room.evidence_dir.join("meetings/tamper.md").exists());
 
     room.cleanup().unwrap();
+}
+
+/// Section 9 of the spec: Minutes may add optional fields within v1.
+#[test]
+fn v1_schemas_accept_fields_from_a_newer_minutes() {
+    fn assert_open(schema: &Value, path: &str) {
+        for key in ["additionalProperties", "unevaluatedProperties"] {
+            assert_ne!(
+                schema.get(key),
+                Some(&Value::Bool(false)),
+                "{path} rejects unknown fields"
+            );
+        }
+        match schema {
+            Value::Object(map) => map
+                .iter()
+                .for_each(|(key, child)| assert_open(child, &format!("{path}.{key}"))),
+            Value::Array(items) => items.iter().for_each(|child| assert_open(child, path)),
+            _ => {}
+        }
+    }
+    for name in [
+        "session.schema.json",
+        "transcript-utterance.schema.json",
+        "scoped-room-manifest.schema.json",
+        "room-result.schema.json",
+    ] {
+        assert_open(&load_schema(name), name);
+    }
+
+    let utterance = load_schema("transcript-utterance.schema.json");
+    assert!(
+        !utterance["required"]
+            .as_array()
+            .unwrap()
+            .contains(&"speaker".into()),
+        "the spec calls `speaker` optional"
+    );
+    assert_eq!(
+        utterance["properties"]["speaker"]["type"],
+        serde_json::json!(["string", "null"])
+    );
 }
 
 #[test]

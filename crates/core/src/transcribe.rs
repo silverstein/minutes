@@ -757,6 +757,7 @@ pub(crate) fn transcribe_dispatch(
 /// Each plugin decode still creates a fresh stream; only model weights are reused.
 struct BatchTranscriptionSession<'a> {
     config: &'a Config,
+    front_end: crate::audio_enhance::AudioFrontEnd,
     #[cfg(feature = "engine-sherpa")]
     sherpa: Option<crate::sherpa_plugin::PluginRecognizer>,
 }
@@ -765,6 +766,7 @@ impl<'a> BatchTranscriptionSession<'a> {
     fn new(config: &'a Config) -> Self {
         Self {
             config,
+            front_end: Default::default(),
             #[cfg(feature = "engine-sherpa")]
             sherpa: None,
         }
@@ -786,8 +788,12 @@ impl<'a> BatchTranscriptionSession<'a> {
             );
         }
         match effective_engine {
-            "whisper" => transcribe_whisper_dispatch(audio_path, config, hints),
-            "parakeet" => transcribe_parakeet_dispatch(audio_path, config, hints),
+            "whisper" => {
+                transcribe_whisper_dispatch(audio_path, config, hints, &mut self.front_end)
+            }
+            "parakeet" => {
+                transcribe_parakeet_dispatch(audio_path, config, hints, &mut self.front_end)
+            }
             "sherpa" => {
                 // Whisper auto-fallback: sherpa is opt-in and needs its model. If the
                 // engine isn't compiled in, or the model isn't installed, never break
@@ -819,7 +825,8 @@ impl<'a> BatchTranscriptionSession<'a> {
                         }
                     }
                 }
-                let mut result = transcribe_whisper_dispatch(audio_path, config, hints)?;
+                let mut result =
+                    transcribe_whisper_dispatch(audio_path, config, hints, &mut self.front_end)?;
                 result.stats.sherpa_fell_back_to_whisper = true;
                 Ok(result)
             }
@@ -827,14 +834,14 @@ impl<'a> BatchTranscriptionSession<'a> {
                 tracing::warn!(
                 "apple-speech is experimental and live-transcript-only today — falling back to whisper for batch/default transcription"
             );
-                transcribe_whisper_dispatch(audio_path, config, hints)
+                transcribe_whisper_dispatch(audio_path, config, hints, &mut self.front_end)
             }
             other => {
                 tracing::warn!(
                     engine = other,
                     "unknown transcription engine — falling back to whisper"
                 );
-                transcribe_whisper_dispatch(audio_path, config, hints)
+                transcribe_whisper_dispatch(audio_path, config, hints, &mut self.front_end)
             }
         }
     }
@@ -1409,6 +1416,7 @@ struct WhisperCall<'a> {
     config: &'a Config,
     hints: &'a DecodeHints,
     detected_language: Option<String>,
+    front_end: &'a mut crate::audio_enhance::AudioFrontEnd,
 }
 
 #[cfg(feature = "whisper")]
@@ -1452,6 +1460,7 @@ impl WhisperCall<'_> {
             hints,
             DECODE_GROUP_CLOCK,
             language_override,
+            self.front_end,
         ) {
             Ok(result) => {
                 if self.config.transcription.language.is_none()
@@ -1520,6 +1529,8 @@ fn timed_lines(result: &TranscribeResult) -> Vec<crate::decode_groups::TimedText
 pub(crate) struct MeetingGroupDecoder {
     #[cfg(feature = "whisper")]
     whisper: Option<whisper_rs::WhisperContext>,
+    #[cfg(feature = "whisper")]
+    front_end: crate::audio_enhance::AudioFrontEnd,
 }
 
 impl MeetingGroupDecoder {
@@ -1567,6 +1578,7 @@ impl MeetingGroupDecoder {
                 config,
                 hints,
                 detected_language: None,
+                front_end: &mut self.front_end,
             };
             return crate::decode_groups::decode_groups_reporting(
                 &mut call, samples, groups, offset, finished,
@@ -1725,6 +1737,7 @@ fn transcribe_whisper_dispatch(
     audio_path: &Path,
     config: &Config,
     hints: &DecodeHints,
+    front_end: &mut crate::audio_enhance::AudioFrontEnd,
 ) -> Result<TranscribeResult, TranscribeError> {
     // Step 1: Load audio as 16kHz mono f32 PCM samples
     let samples =
@@ -1734,7 +1747,7 @@ fn transcribe_whisper_dispatch(
     #[cfg(feature = "whisper")]
     {
         let ctx = load_whisper_context(config)?;
-        transcribe_whisper_samples(&ctx, &samples, audio_path, config, hints)
+        transcribe_whisper_samples(&ctx, &samples, audio_path, config, hints, front_end)
     }
 
     #[cfg(not(feature = "whisper"))]
@@ -1748,6 +1761,7 @@ fn transcribe_whisper_dispatch(
         };
         let _ = config;
         let _ = hints;
+        let _ = front_end;
         let duration_secs = samples.len() as f64 / 16000.0;
         let text = format!(
             "[Transcription placeholder — whisper feature not enabled]\n\
@@ -1775,6 +1789,7 @@ fn transcribe_parakeet_dispatch(
     audio_path: &Path,
     config: &Config,
     hints: &DecodeHints,
+    front_end: &mut crate::audio_enhance::AudioFrontEnd,
 ) -> Result<TranscribeResult, TranscribeError> {
     #[cfg(feature = "parakeet")]
     {
@@ -1782,19 +1797,19 @@ fn transcribe_parakeet_dispatch(
             tracing::warn!(
                 "Parakeet cannot receive secure private audio on this platform; falling back to Whisper"
             );
-            return transcribe_whisper_dispatch(audio_path, config, hints);
+            return transcribe_whisper_dispatch(audio_path, config, hints, front_end);
         }
         if !crate::pipeline::parakeet_private_audio_transport_supported() {
             tracing::warn!(
                 "Parakeet's pathname-only CLI cannot receive secure private audio on this platform; falling back to Whisper"
             );
-            return transcribe_whisper_dispatch(audio_path, config, hints);
+            return transcribe_whisper_dispatch(audio_path, config, hints, front_end);
         }
         if !crate::pipeline::private_audio_processing_available() {
             tracing::warn!(
                 "Parakeet cannot create secure private audio at runtime; falling back to Whisper"
             );
-            return transcribe_whisper_dispatch(audio_path, config, hints);
+            return transcribe_whisper_dispatch(audio_path, config, hints, front_end);
         }
         if !crate::parakeet::valid_model(&config.transcription.parakeet_model) {
             return Err(TranscribeError::ParakeetFailed(format!(
@@ -1848,7 +1863,7 @@ fn transcribe_parakeet_dispatch(
     #[cfg(not(feature = "parakeet"))]
     {
         tracing::warn!("Parakeet is not compiled into this build; falling back to Whisper");
-        transcribe_whisper_dispatch(audio_path, config, hints)
+        transcribe_whisper_dispatch(audio_path, config, hints, front_end)
     }
 }
 
@@ -1920,7 +1935,8 @@ impl BatchTranscriptionSession<'_> {
             if samples.is_empty() {
                 return Err(TranscribeError::EmptyAudio);
             }
-            let samples = preprocess_samples_for_transcription(&samples, config);
+            let samples =
+                preprocess_samples_for_transcription(&samples, config, &mut self.front_end);
             let audio_duration_secs = samples.len() as f64 / 16_000.0;
 
             // Windowed segments carry a start time, so we emit `[m:ss] text` lines
@@ -2512,7 +2528,11 @@ fn load_whisper_context(config: &Config) -> Result<whisper_rs::WhisperContext, T
     not(any(feature = "whisper", feature = "engine-sherpa")),
     allow(dead_code)
 )]
-pub(crate) fn preprocess_samples_for_transcription(samples: &[f32], config: &Config) -> Vec<f32> {
+pub(crate) fn preprocess_samples_for_transcription(
+    samples: &[f32],
+    config: &Config,
+    front_end: &mut crate::audio_enhance::AudioFrontEnd,
+) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
@@ -2531,7 +2551,7 @@ pub(crate) fn preprocess_samples_for_transcription(samples: &[f32], config: &Con
         return working;
     }
 
-    if let Some(enhanced) = crate::audio_enhance::try_enhance_for_transcription(&working, config) {
+    if let Some(enhanced) = front_end.try_enhance(&working, config) {
         return enhanced;
     }
 
@@ -2551,6 +2571,7 @@ fn transcribe_whisper_samples(
     audio_path: &Path,
     config: &Config,
     hints: &DecodeHints,
+    front_end: &mut crate::audio_enhance::AudioFrontEnd,
 ) -> Result<TranscribeResult, TranscribeError> {
     transcribe_whisper_samples_on_clock(
         ctx,
@@ -2560,11 +2581,13 @@ fn transcribe_whisper_samples(
         hints,
         CallClock::Stripped,
         None,
+        front_end,
     )
 }
 
 /// [`transcribe_whisper_samples`], with the times of the result on `clock`.
 #[cfg(feature = "whisper")]
+#[allow(clippy::too_many_arguments)]
 fn transcribe_whisper_samples_on_clock(
     ctx: &whisper_rs::WhisperContext,
     samples: &[f32],
@@ -2573,6 +2596,7 @@ fn transcribe_whisper_samples_on_clock(
     hints: &DecodeHints,
     clock: CallClock,
     language_override: Option<&str>,
+    front_end: &mut crate::audio_enhance::AudioFrontEnd,
 ) -> Result<TranscribeResult, TranscribeError> {
     let mut stats = FilterStats {
         audio_duration_secs: samples.len() as f64 / 16000.0,
@@ -2583,7 +2607,7 @@ fn transcribe_whisper_samples_on_clock(
         return Err(TranscribeError::EmptyAudio);
     }
 
-    let samples = preprocess_samples_for_transcription(samples, config);
+    let samples = preprocess_samples_for_transcription(samples, config, front_end);
 
     // With a Silero model, a whole-file call is gated to speech by Minutes
     // (`silero_speech_gate`, #1417); a decode group is already speech the
@@ -7171,6 +7195,7 @@ mod tests {
             Path::new("/nonexistent/transport-gate.wav"),
             &config,
             &DecodeHints::default(),
+            &mut Default::default(),
         );
         assert!(
             !matches!(result, Err(TranscribeError::ParakeetFailed(_))),

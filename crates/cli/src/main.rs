@@ -5618,6 +5618,26 @@ struct ConsistencyWithWikiReport {
     wiki_provenance: minutes_core::wiki_lint::WikiLintReport,
 }
 
+fn format_wiki_provenance_header(wiki: &minutes_core::wiki_lint::WikiLintReport) -> String {
+    let mut header = format!(
+        "Wiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
+        wiki.files_scanned,
+        wiki.citations_verified,
+        wiki.citations_found,
+        wiki.errors,
+        wiki.warnings,
+        wiki.infos
+    );
+    if wiki.scan_truncated {
+        header.push_str(&format!(
+            "\n  Incomplete: a scan limit was reached. Checked against the {} newest meeting(s) \
+             ({} wiki file(s) skipped).",
+            wiki.meetings_indexed, wiki.files_skipped
+        ));
+    }
+    header
+}
+
 fn cmd_consistency(
     owner: Option<&str>,
     stale_after_days: i64,
@@ -5705,15 +5725,7 @@ fn cmd_consistency(
         .is_some_and(minutes_core::wiki_lint::WikiLintReport::has_errors);
 
     if let Some(wiki) = wiki_report {
-        eprintln!(
-            "\nWiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
-            wiki.files_scanned,
-            wiki.citations_verified,
-            wiki.citations_found,
-            wiki.errors,
-            wiki.warnings,
-            wiki.infos
-        );
+        eprintln!("\n{}", format_wiki_provenance_header(&wiki));
         for finding in &wiki.findings {
             let sev = match finding.severity {
                 minutes_core::wiki_lint::WikiLintSeverity::Error => "ERROR",
@@ -15389,6 +15401,29 @@ life (qmd://life/)
 
         assert!(active, "the active-engine path must still issue stop");
         assert_eq!(order.borrow().as_slice(), ["stop", "status"]);
+    }
+
+    #[test]
+    fn wiki_header_says_when_the_scan_was_incomplete() {
+        let mut wiki = minutes_core::wiki_lint::WikiLintReport {
+            wiki_root: PathBuf::new(),
+            meetings_dir: PathBuf::new(),
+            files_scanned: 3,
+            files_skipped: 0,
+            meetings_indexed: 4000,
+            scan_truncated: false,
+            citations_found: 2,
+            citations_verified: 2,
+            errors: 0,
+            warnings: 0,
+            infos: 0,
+            findings: Vec::new(),
+        };
+        assert!(!format_wiki_provenance_header(&wiki).contains("Incomplete"));
+        wiki.scan_truncated = true;
+        let header = format_wiki_provenance_header(&wiki);
+        assert!(header.contains("Incomplete"), "{header}");
+        assert!(header.contains("4000 newest"), "{header}");
     }
 
     #[test]

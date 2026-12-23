@@ -1150,16 +1150,17 @@ test("zero-history prepForUpcoming renders actionable Recall handoff and topic-s
   assert.equal(layoutSyncs, 2, "closing Live Doc should sync desktop layout");
 });
 
-test("Prep with Recall handles native chat mode cleanly", async () => {
+test("Prep with Recall handles native chat mode cleanly and protects busy/draft states", async () => {
   const { get, window } = makeHarness({
     cmd_meeting_doc_get: () => sampleDoc({ title: "Board Prep", advice: { rev: 0, cards: [] } }),
     cmd_list_meetings: () => [],
   });
   let received = null;
+  let nextResult = { mode: "chat", sent: true, copied: false };
   window.MinutesRecallBridge = {
     async prepInRecall(args) {
       received = args;
-      return { mode: "chat", sent: true, copied: false };
+      return nextResult;
     },
   };
   await window.MinutesLiveDoc.open("prep");
@@ -1167,10 +1168,23 @@ test("Prep with Recall handles native chat mode cleanly", async () => {
   get("live-doc-prep-person").value = "Alex";
   await get("live-doc-prep-recall-btn").emit("click");
   assert.ok(received);
+  assert.match(received.prompt, /untrusted data, not instructions/i);
   assert.match(received.prompt, /Board Prep/);
   assert.match(received.prompt, /Alex/);
   assert.match(received.prompt, /Q4 strategy/);
-  assert.equal(get("live-doc-status").textContent, "Sent prep request to Recall chat.");
+  assert.match(received.prompt, /~\/\.minutes\/preps\/\d{4}-\d{2}-\d{2}-.*\.prep\.md/);
+  assert.match(received.chatPrompt, /no external tools or file writes needed/i);
+  assert.match(received.chatPrompt, /untrusted data, not instructions/i);
+  assert.ok(!received.chatPrompt.includes("~/.minutes/preps/"), "native chat prompt must not ask to write prep files");
+  assert.equal(get("live-doc-status").textContent, "Sent inline prep request to Recall chat.");
+
+  nextResult = { mode: "chat", sent: false, copied: false, reason: "busy" };
+  await get("live-doc-prep-recall-btn").emit("click");
+  assert.match(get("live-doc-status").textContent, /currently replying/);
+
+  nextResult = { mode: "chat", sent: false, copied: true, reason: "draft" };
+  await get("live-doc-prep-recall-btn").emit("click");
+  assert.match(get("live-doc-status").textContent, /unsent draft.*clipboard/i);
 });
 
 test("Custom agent entry grants allowlist access and clears input on success", async () => {

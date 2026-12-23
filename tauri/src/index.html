@@ -19813,9 +19813,10 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     }
 
     window.MinutesRecallBridge = {
-      async prepInRecall({ prompt } = {}) {
+      async prepInRecall({ prompt, chatPrompt } = {}) {
         const text = typeof prompt === 'string' ? prompt.trim() : '';
-        if (!text) return { mode: 'none', sent: false, copied: false };
+        const nativeText = typeof chatPrompt === 'string' && chatPrompt.trim() ? chatPrompt.trim() : text;
+        if (!text && !nativeText) return { mode: 'none', sent: false, copied: false };
         if (recallPhase === 'weekly') {
           setRecallPhase('recall');
         }
@@ -19824,13 +19825,26 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           return { mode: 'blocked', sent: false, copied: false };
         }
         if (!recallDevMode && recallChatInput) {
-          recallChatInput.value = text;
-          recallChatInput.focus();
-          if (!recallChatInput.disabled) {
-            void recallChatController.send();
-            return { mode: 'chat', sent: true, copied: false };
+          if (recallChatInput.disabled) {
+            return { mode: 'chat', sent: false, copied: false, reason: 'busy' };
           }
-          return { mode: 'chat', sent: false, copied: false };
+          if (recallChatInput.value.trim().length > 0) {
+            let copied = false;
+            if (navigator.clipboard?.writeText) {
+              try {
+                await navigator.clipboard.writeText(nativeText);
+                copied = true;
+              } catch (_) {
+                copied = false;
+              }
+            }
+            recallChatInput.focus();
+            return { mode: 'chat', sent: false, copied, reason: 'draft' };
+          }
+          recallChatInput.value = nativeText;
+          recallChatInput.focus();
+          void recallChatController.send();
+          return { mode: 'chat', sent: true, copied: false };
         }
         let copied = false;
         if (navigator.clipboard?.writeText) {

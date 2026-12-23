@@ -4353,6 +4353,8 @@
       border-top: 1px solid var(--border);
     }
 
+    #settings-remote-transcription[hidden] { display: none; }
+
     .about-controls-copy {
       font-size: var(--text-xs);
       color: var(--text-secondary);
@@ -8888,6 +8890,7 @@
             <select id="settings-transcription-engine" class="settings-field">
               <option value="auto">Auto (Whisper)</option>
               <option value="whisper">Whisper — broad language support, built-in</option>
+              <option value="openai-compatible">OpenAI-compatible — remote, batch only (opt in)</option>
               <option value="sherpa" disabled>Parakeet v3 — unavailable</option>
               <option value="parakeet" disabled>Parakeet — unavailable</option>
               <option value="apple-speech" disabled>Apple Speech — unavailable, using Whisper</option>
@@ -8897,6 +8900,19 @@
               <button class="btn btn-secondary btn-sm" id="btn-settings-parakeet-install">Install Parakeet v3</button>
               <span id="settings-parakeet-install-status"></span>
             </div>
+          </div>
+        </div>
+        <div class="about-controls" id="settings-remote-transcription" hidden>
+          <div class="about-controls-group">
+            <label for="settings-transcription-base-url">Remote transcription base URL</label>
+            <input id="settings-transcription-base-url" class="settings-field" type="url" spellcheck="false">
+            <label for="settings-transcription-remote-model">Remote model</label>
+            <input id="settings-transcription-remote-model" class="settings-field" spellcheck="false">
+            <label for="settings-transcription-key-env">API key environment variable name (never the key)</label>
+            <input id="settings-transcription-key-env" class="settings-field" spellcheck="false">
+            <label for="settings-transcription-upload-limit">Upload limit in bytes (default 25000000)</label>
+            <input id="settings-transcription-upload-limit" class="settings-field" type="number" min="1024" max="100000000">
+            <div class="about-controls-meta">Requires a normal-sensitivity capture policy or a matching Markdown record in your meetings folder before upload. Unclassified recordings are refused. Audio and stems remain on disk if a request fails.</div>
           </div>
         </div>
         <div class="about-controls" id="settings-whisper-section">
@@ -10620,7 +10636,10 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       return list.map(backendLabel).join(' -> ');
     }
 
-    function describeLiveBackendSelection(selectedBackend, resolvedBackend, fallbackOrder, batchEngine, appleSpeechSelectable = false) {
+    function describeLiveBackendSelection(selectedBackend, resolvedBackend, fallbackOrder, batchEngine, appleSpeechSelectable = false, remoteNotice = '') {
+      if (batchEngine === 'openai-compatible') {
+        return `${remoteNotice} Standalone live transcript uses local ${backendLabel(resolvedBackend)}. Recording-sidecar live stays local. These live backends do not replace remote batch transcription after a failure.`;
+      }
       const fallbackText = fallbackOrderLabel(fallbackOrder);
       const batchLabel = backendLabel(batchEngine);
       if (selectedBackend === 'inherit') {
@@ -15974,6 +15993,124 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     });
 
 
+    function renderTranscriptionEngine(s, initial = false) {
+      // Engine selector
+      const eng = s.transcription.engine || 'auto';
+      const resolvedBatchEngine = s.transcription.resolved_engine || eng;
+      const liveTranscript = s.live_transcript || {};
+      const liveBackend = liveTranscript.backend || 'inherit';
+      const resolvedLiveBackend = liveTranscript.resolved_backend || eng;
+      const liveFallbackOrder = liveTranscript.fallback_order || [resolvedLiveBackend];
+      const liveMentionsParakeet = liveBackend === 'parakeet' || liveFallbackOrder.includes('parakeet');
+      const parakeetSelectable = s.transcription.parakeet_selectable === true;
+      const sherpaSelectable = s.transcription.sherpa_selectable === true;
+      const parakeetUnavailableReason = s.transcription.parakeet_unavailable_reason || '';
+      const parakeetStatus = s.transcription.parakeet_status || null;
+      const appleSpeechStatus = s.transcription.apple_speech_status || null;
+      const engineSelect = document.getElementById('settings-transcription-engine');
+      const autoOpt = engineSelect.querySelector('option[value="auto"]');
+      const sherpaOpt = settingsSelectOption(engineSelect, 'sherpa');
+      const parakeetOpt = settingsSelectOption(engineSelect, 'parakeet');
+      const engineAppleOpt = engineSelect.querySelector('option[value="apple-speech"]');
+      const engineDetail = document.getElementById('settings-transcription-engine-detail');
+      const liveBackendSelect = document.getElementById('settings-live-backend');
+      const liveBackendDetail = document.getElementById('settings-live-backend-detail');
+      const liveParakeetOpt = liveBackendSelect ? settingsSelectOption(liveBackendSelect, 'parakeet') : null;
+      const liveAppleOpt = liveBackendSelect ? liveBackendSelect.querySelector('option[value="apple-speech"]') : null;
+      if (autoOpt) {
+        autoOpt.textContent = s.transcription.auto_engine_reason === 'sherpa: model present'
+          ? 'Auto (Parakeet)'
+          : 'Auto (Whisper)';
+      }
+      if (sherpaOpt) {
+        // Built-in Parakeet v3. Only offered when it can run here, or kept
+        // visible when it is the saved choice so the select can show it.
+        sherpaOpt.disabled = !sherpaSelectable;
+        sherpaOpt.textContent = sherpaSelectable
+          ? 'Parakeet v3 — built-in, fast on Apple Silicon'
+          : 'Parakeet v3 — unavailable, using Whisper';
+        setSettingsOptionPresent(engineSelect, sherpaOpt, sherpaSelectable || eng === 'sherpa', [parakeetOpt, engineAppleOpt]);
+      }
+      if (parakeetOpt) {
+        // The parakeet.cpp subprocess engine is retired. Show it only to a
+        // config that still selects it, so nobody else sees a second,
+        // permanently unavailable "Parakeet" next to the working one.
+        parakeetOpt.disabled = !parakeetSelectable;
+        parakeetOpt.textContent = parakeetSelectable
+          ? 'Parakeet — local backend'
+          : 'Parakeet — unavailable, using Whisper';
+        setSettingsOptionPresent(engineSelect, parakeetOpt, parakeetSelectable || eng === 'parakeet', [engineAppleOpt]);
+      }
+      if (engineDetail) {
+        engineDetail.textContent = eng === 'parakeet' && !parakeetSelectable
+          ? `Parakeet is ${parakeetUnavailableReason || 'unavailable'}; this retained preference resolves to Whisper for batch, recording, and recording-sidecar transcription.`
+          : (eng === 'apple-speech'
+            ? 'Apple Speech cannot accept sealed audio yet; this retained preference resolves to Whisper for batch, recording, and recording-sidecar transcription.'
+            : (resolvedBatchEngine === 'sherpa'
+              ? 'Parakeet v3 runs on this Mac for batch, recording, and recording-sidecar transcription. Whisper takes over if Parakeet fails on a recording.'
+              : (eng === 'sherpa'
+                ? (s.transcription?.sherpa_in_build === false
+                  ? "This build of Minutes doesn't include Parakeet v3; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription."
+                  : 'Parakeet v3 is not installed here; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription.')
+                : 'The main engine controls batch, recording, and recording-sidecar transcription. Standalone live transcript has its own backend setting under Capture.')));
+      }
+      const remoteTranscription = resolvedBatchEngine === 'openai-compatible';
+      if (remoteTranscription && engineDetail) engineDetail.textContent = s.transcription.remote_notice;
+      document.getElementById('settings-remote-transcription').hidden = !remoteTranscription;
+      refreshParakeetInstall();
+      if (engineAppleOpt) {
+        engineAppleOpt.disabled = true;
+        engineAppleOpt.textContent = eng === 'apple-speech'
+          ? 'Apple Speech — unavailable, using Whisper'
+          : 'Apple Speech — unavailable';
+      }
+      engineSelect.dataset.saved = eng;
+      if (!engineSelect.disabled) engineSelect.value = eng;
+      if (liveParakeetOpt) {
+        liveParakeetOpt.disabled = !parakeetSelectable;
+        liveParakeetOpt.textContent = parakeetSelectable
+          ? 'Parakeet — local backend'
+          : 'Parakeet — unavailable, using Whisper';
+        setSettingsOptionPresent(liveBackendSelect, liveParakeetOpt, parakeetSelectable || liveBackend === 'parakeet', [liveAppleOpt]);
+      }
+      if (liveAppleOpt) {
+        const appleSelectable = Boolean(appleSpeechStatus && appleSpeechStatus.selectable);
+        liveAppleOpt.disabled = !appleSelectable;
+        liveAppleOpt.textContent = appleSelectable
+          ? 'Apple Speech — recommended on this Mac'
+          : (liveBackend === 'apple-speech'
+            ? 'Apple Speech — unavailable, using Whisper'
+            : 'Apple Speech — unavailable');
+      }
+      if (initial && liveBackendSelect) {
+        liveBackendSelect.value = liveBackend;
+      }
+      if (liveBackendDetail) {
+        liveBackendDetail.textContent = describeLiveBackendSelection(
+          liveBackend,
+          resolvedLiveBackend,
+          liveFallbackOrder,
+          resolvedBatchEngine,
+          Boolean(appleSpeechStatus && appleSpeechStatus.selectable),
+          s.transcription.remote_notice || '',
+        );
+      }
+      // Whisper stays visible under Parakeet: it still takes over when
+      // Parakeet fails, so its model has to be chosen and downloaded.
+      const batchUsesWhisper = resolvedBatchEngine === 'whisper';
+      // This preference selects only the batch model. Live inference has
+      // its own model resolution; do not advertise this as a live selector.
+      document.getElementById('settings-whisper-section').classList.toggle('is-hidden', remoteTranscription);
+      document.getElementById('settings-whisper-model-label').textContent = batchUsesWhisper
+        ? 'Whisper model' : 'Whisper model (used if Parakeet fails)';
+      document.getElementById('settings-parakeet-section').classList.toggle('is-hidden', !(eng === 'parakeet' || liveMentionsParakeet));
+      if (initial) document.getElementById('settings-parakeet-model').value = s.transcription.parakeet_model || 'tdt-ctc-110m';
+      renderParakeetSettingsStatus(parakeetStatus, parakeetSelectable, parakeetUnavailableReason);
+      if (parakeetSelectable) {
+        warmParakeetIfSelected(eng === 'parakeet' || resolvedLiveBackend === 'parakeet' ? 'parakeet' : eng);
+      }
+    }
+
     async function loadSettings() {
       try {
         const [s, coach] = await Promise.all([
@@ -16026,113 +16163,15 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           const hkStatus = document.getElementById('settings-hotkey-status');
           if (hkStatus) hkStatus.textContent = hotkeyEnabled ? 'Active' : 'Off';
         }
-        // Engine selector
-        const eng = s.transcription.engine || 'auto';
-        const resolvedBatchEngine = s.transcription.resolved_engine || eng;
-        const liveTranscript = s.live_transcript || {};
-        const liveBackend = liveTranscript.backend || 'inherit';
-        const resolvedLiveBackend = liveTranscript.resolved_backend || eng;
-        const liveFallbackOrder = liveTranscript.fallback_order || [resolvedLiveBackend];
-        const liveMentionsParakeet = liveBackend === 'parakeet' || liveFallbackOrder.includes('parakeet');
-        const parakeetSelectable = s.transcription.parakeet_selectable === true;
-        const sherpaSelectable = s.transcription.sherpa_selectable === true;
-        const parakeetUnavailableReason = s.transcription.parakeet_unavailable_reason || '';
-        const parakeetStatus = s.transcription.parakeet_status || null;
-        const appleSpeechStatus = s.transcription.apple_speech_status || null;
-        const engineSelect = document.getElementById('settings-transcription-engine');
-        const autoOpt = engineSelect.querySelector('option[value="auto"]');
-        const sherpaOpt = settingsSelectOption(engineSelect, 'sherpa');
-        const parakeetOpt = settingsSelectOption(engineSelect, 'parakeet');
-        const engineAppleOpt = engineSelect.querySelector('option[value="apple-speech"]');
-        const engineDetail = document.getElementById('settings-transcription-engine-detail');
-        const liveBackendSelect = document.getElementById('settings-live-backend');
-        const liveBackendDetail = document.getElementById('settings-live-backend-detail');
-        const liveParakeetOpt = liveBackendSelect ? settingsSelectOption(liveBackendSelect, 'parakeet') : null;
-        const liveAppleOpt = liveBackendSelect ? liveBackendSelect.querySelector('option[value="apple-speech"]') : null;
-        if (autoOpt) {
-          autoOpt.textContent = s.transcription.auto_engine_reason === 'sherpa: model present'
-            ? 'Auto (Parakeet)'
-            : 'Auto (Whisper)';
-        }
-        if (sherpaOpt) {
-          // Built-in Parakeet v3. Only offered when it can run here, or kept
-          // visible when it is the saved choice so the select can show it.
-          sherpaOpt.disabled = !sherpaSelectable;
-          sherpaOpt.textContent = sherpaSelectable
-            ? 'Parakeet v3 — built-in, fast on Apple Silicon'
-            : 'Parakeet v3 — unavailable, using Whisper';
-          setSettingsOptionPresent(engineSelect, sherpaOpt, sherpaSelectable || eng === 'sherpa', [parakeetOpt, engineAppleOpt]);
-        }
-        if (parakeetOpt) {
-          // The parakeet.cpp subprocess engine is retired. Show it only to a
-          // config that still selects it, so nobody else sees a second,
-          // permanently unavailable "Parakeet" next to the working one.
-          parakeetOpt.disabled = !parakeetSelectable;
-          parakeetOpt.textContent = parakeetSelectable
-            ? 'Parakeet — local backend'
-            : 'Parakeet — unavailable, using Whisper';
-          setSettingsOptionPresent(engineSelect, parakeetOpt, parakeetSelectable || eng === 'parakeet', [engineAppleOpt]);
-        }
-        if (engineDetail) {
-          engineDetail.textContent = eng === 'parakeet' && !parakeetSelectable
-            ? `Parakeet is ${parakeetUnavailableReason || 'unavailable'}; this retained preference resolves to Whisper for batch, recording, and recording-sidecar transcription.`
-            : (eng === 'apple-speech'
-              ? 'Apple Speech cannot accept sealed audio yet; this retained preference resolves to Whisper for batch, recording, and recording-sidecar transcription.'
-              : (resolvedBatchEngine === 'sherpa'
-                ? 'Parakeet v3 runs on this Mac for batch, recording, and recording-sidecar transcription. Whisper takes over if Parakeet fails on a recording.'
-                : (eng === 'sherpa'
-                  ? (s.transcription?.sherpa_in_build === false
-                    ? "This build of Minutes doesn't include Parakeet v3; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription."
-                    : 'Parakeet v3 is not installed here; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription.')
-                  : 'The main engine controls batch, recording, and recording-sidecar transcription. Standalone live transcript has its own backend setting under Capture.')));
-        }
-        refreshParakeetInstall();
-        if (engineAppleOpt) {
-          engineAppleOpt.disabled = true;
-          engineAppleOpt.textContent = eng === 'apple-speech'
-            ? 'Apple Speech — unavailable, using Whisper'
-            : 'Apple Speech — unavailable';
-        }
-        engineSelect.value = eng;
-        if (liveParakeetOpt) {
-          liveParakeetOpt.disabled = !parakeetSelectable;
-          liveParakeetOpt.textContent = parakeetSelectable
-            ? 'Parakeet — local backend'
-            : 'Parakeet — unavailable, using Whisper';
-          setSettingsOptionPresent(liveBackendSelect, liveParakeetOpt, parakeetSelectable || liveBackend === 'parakeet', [liveAppleOpt]);
-        }
-        if (liveAppleOpt) {
-          const appleSelectable = Boolean(appleSpeechStatus && appleSpeechStatus.selectable);
-          liveAppleOpt.disabled = !appleSelectable;
-          liveAppleOpt.textContent = appleSelectable
-            ? 'Apple Speech — recommended on this Mac'
-            : (liveBackend === 'apple-speech'
-              ? 'Apple Speech — unavailable, using Whisper'
-              : 'Apple Speech — unavailable');
-        }
-        if (liveBackendSelect) {
-          liveBackendSelect.value = liveBackend;
-        }
-        if (liveBackendDetail) {
-          liveBackendDetail.textContent = describeLiveBackendSelection(
-            liveBackend,
-            resolvedLiveBackend,
-            liveFallbackOrder,
-            resolvedBatchEngine,
-            Boolean(appleSpeechStatus && appleSpeechStatus.selectable),
-          );
-        }
-        // Whisper stays visible under Parakeet: it still takes over when
-        // Parakeet fails, so its model has to be chosen and downloaded.
-        const batchUsesWhisper = resolvedBatchEngine === 'whisper';
-        document.getElementById('settings-whisper-model-label').textContent = batchUsesWhisper
-          ? 'Whisper model'
-          : 'Whisper model (used if Parakeet fails)';
-        document.getElementById('settings-parakeet-section').classList.toggle('is-hidden', !(eng === 'parakeet' || liveMentionsParakeet));
-        document.getElementById('settings-parakeet-model').value = s.transcription.parakeet_model || 'tdt-ctc-110m';
-        renderParakeetSettingsStatus(parakeetStatus, parakeetSelectable, parakeetUnavailableReason);
-        if (parakeetSelectable) {
-          warmParakeetIfSelected(eng === 'parakeet' || resolvedLiveBackend === 'parakeet' ? 'parakeet' : eng);
+        renderTranscriptionEngine(s, true);
+        for (const [id, key] of [
+          ['settings-transcription-base-url', 'openai_compatible_base_url'],
+          ['settings-transcription-remote-model', 'openai_compatible_model'],
+          ['settings-transcription-key-env', 'openai_compatible_api_key_env'],
+          ['settings-transcription-upload-limit', 'openai_compatible_max_upload_bytes'],
+        ]) {
+          const input = document.getElementById(id);
+          input.defaultValue = input.value = s.transcription[key] ?? '';
         }
         document.getElementById('settings-whisper-model').value = s.transcription.model;
         document.getElementById('settings-tiny-model-note').classList.toggle('is-hidden', s.transcription.model !== 'tiny');
@@ -16858,11 +16897,57 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         button.disabled = false;
       }
     });
-    document.getElementById('settings-transcription-engine').addEventListener('change', async (e) => {
-      await invoke('cmd_set_setting', { section: 'transcription', key: 'engine', value: e.target.value });
-      await checkSetup();
-      await loadSettings();
-    });
+    // Serialize the read/modify/write commands, but never reload unrelated inputs.
+    let remoteSave = Promise.resolve();
+    function saveRemoteField(input, save) {
+      const value = input.value;
+      const base = document.getElementById('settings-transcription-base-url');
+      const key = document.getElementById('settings-transcription-key-env');
+      const engine = input.id === 'settings-transcription-engine';
+      // A queued key belongs to the URL visible when it was entered, not
+      // whichever URL happens to be saved when this command runs.
+      const intendedUrl = base.value;
+      if (engine) input.disabled = true;
+      remoteSave = remoteSave.then(async () => {
+        try {
+          if (input === key && intendedUrl !== base.defaultValue) {
+            throw new Error('URL was not saved. Check the destination and enter the key variable again.');
+          }
+          await save(value);
+          if (engine) input.dataset.saved = value;
+          else input.defaultValue = value;
+        } catch (error) {
+          if (input.value === value) input.value = engine ? input.dataset.saved : input.defaultValue;
+          showActionToast('Could not save transcription setting: ' + error, { tone: 'error' });
+          return;
+        } finally {
+          if (engine) input.disabled = false;
+        }
+        if (!engine && input !== base) return;
+        try {
+          if (engine) await checkSetup();
+          const settings = await invoke('cmd_get_settings');
+          if (input === base) {
+            if (key.value === key.defaultValue) key.value = settings.transcription.openai_compatible_api_key_env;
+            key.defaultValue = settings.transcription.openai_compatible_api_key_env;
+          }
+          renderTranscriptionEngine(settings);
+        } catch (error) {
+          showActionToast('Could not refresh transcription settings: ' + error, { tone: 'error' });
+        }
+      });
+      return remoteSave;
+    }
+    document.getElementById('settings-transcription-base-url').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_base_url', value })));
+    document.getElementById('settings-transcription-remote-model').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_model', value })));
+    document.getElementById('settings-transcription-key-env').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_api_key_env', value })));
+    document.getElementById('settings-transcription-upload-limit').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'openai_compatible_max_upload_bytes', value })));
+    document.getElementById('settings-transcription-engine').addEventListener('change', (e) =>
+      saveRemoteField(e.target, value => invoke('cmd_set_setting', { section: 'transcription', key: 'engine', value })));
     document.getElementById('settings-parakeet-model').addEventListener('change', async (e) => {
       await invoke('cmd_set_setting', { section: 'transcription', key: 'parakeet_model', value: e.target.value });
       await checkSetup();

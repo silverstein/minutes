@@ -2939,6 +2939,7 @@ fn main() -> Result<()> {
                     scoped: args.scoped,
                     allow_network: args.allow_network,
                     allow_read: args.allow_read,
+                    allow_env: args.allow_env,
                     scope_person: args.scope_person,
                     scope_meeting: args.scope_meeting,
                     max_meetings: args.max_meetings,
@@ -5124,6 +5125,12 @@ fn cmd_cleanup(apply: bool, older_than: Option<&str>, json: bool, config: &Confi
         effective_config.retention.successful_audio_days = parse_retention_days(value)?;
     }
 
+    if apply {
+        let moved = minutes_core::retention::retry_failed_audio_handoffs(&effective_config);
+        if moved > 0 {
+            eprintln!("Moved audio for {moved} earlier recording(s) beside the saved meeting.");
+        }
+    }
     let plan = minutes_core::retention::preview_audio_retention(&effective_config, Local::now());
     let mut report = CleanupReport {
         plan,
@@ -11050,6 +11057,7 @@ mod tests {
         assert!(parse_cli(["minutes", "room", "--mode", "invalid"]).is_err());
         assert!(parse_cli(["minutes", "room", "--allow-network"]).is_err());
         assert!(parse_cli(["minutes", "room", "--scoped", "--cwd", "/tmp"]).is_err());
+        assert!(parse_cli(["minutes", "room", "--allow-env", "HTTPS_PROXY"]).is_err());
 
         let scoped_cli = parse_cli([
             "minutes",
@@ -11064,6 +11072,10 @@ mod tests {
             "pricing",
             "--max-meetings",
             "10",
+            "--allow-env",
+            "HTTPS_PROXY",
+            "--allow-env",
+            "AWS_REGION",
             "--print-profile",
             "--agent",
             "codex",
@@ -11077,6 +11089,7 @@ mod tests {
                 assert_eq!(args.scope_person.as_deref(), Some("Sarah"));
                 assert_eq!(args.scope_meeting.as_deref(), Some("pricing"));
                 assert_eq!(args.max_meetings, 10);
+                assert_eq!(args.allow_env, ["HTTPS_PROXY", "AWS_REGION"]);
                 assert!(args.print_profile);
                 assert_eq!(args.agent.as_deref(), Some("codex"));
             }
@@ -21632,6 +21645,10 @@ struct RoomCliArgs {
     /// Extra read-only directory to expose inside a `--scoped` room (repeatable; rejects ~/.minutes, meetings dir, $HOME, and /)
     #[arg(long, requires = "scoped")]
     allow_read: Vec<PathBuf>,
+
+    /// Host environment variable to pass into a `--scoped` room, by name only (repeatable; rejects SSH_AUTH_SOCK, REX_*, HERDR_* and variables the room sets itself)
+    #[arg(long, value_name = "NAME", requires = "scoped")]
+    allow_env: Vec<String>,
 
     /// Limit exported `--scoped` evidence to meetings involving this person/slug
     #[arg(long, requires = "scoped")]

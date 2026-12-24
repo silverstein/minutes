@@ -1235,6 +1235,7 @@ struct DualCaptureWriters {
     voice: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
     system: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
     mixed_sample_count: u64,
+    source_levels: DualSourceLevels,
     voice_content: StemContent,
     system_content: StemContent,
 }
@@ -1388,6 +1389,7 @@ impl DualCaptureWriters {
             voice: create_wav_writer(&stems.voice)?,
             system: create_wav_writer(&stems.system)?,
             mixed_sample_count: 0,
+            source_levels: DualSourceLevels::default(),
             voice_content: StemContent::default(),
             system_content: StemContent::default(),
         })
@@ -1403,7 +1405,11 @@ impl DualCaptureWriters {
         write_samples_to_wav(&mut self.system, system_samples, &mut self.system_content)?;
 
         let mixed = mix_dual_source_slot(voice_samples, system_samples);
-        update_audio_level_from_samples(&mixed);
+        AUDIO_LEVEL.store(audio_level_from_samples(&mixed), Ordering::Relaxed);
+        self.source_levels = DualSourceLevels {
+            voice: audio_level_from_samples(voice_samples),
+            system: audio_level_from_samples(system_samples),
+        };
         let mut mixed_content = StemContent::default();
         write_samples_to_wav(&mut self.mixed, &mixed, &mut mixed_content)?;
         self.mixed_sample_count += mixed.len() as u64;
@@ -1431,10 +1437,9 @@ impl DualCaptureWriters {
 }
 
 #[cfg(feature = "streaming")]
-fn update_audio_level_from_samples(samples: &[f32]) {
+fn audio_level_from_samples(samples: &[f32]) -> u32 {
     if samples.is_empty() {
-        AUDIO_LEVEL.store(0, Ordering::Relaxed);
-        return;
+        return 0;
     }
 
     let rms = (samples
@@ -1443,8 +1448,30 @@ fn update_audio_level_from_samples(samples: &[f32]) {
         .sum::<f64>()
         / samples.len() as f64)
         .sqrt();
-    let level = (rms * 2000.0).min(100.0) as u32;
-    AUDIO_LEVEL.store(level, Ordering::Relaxed);
+    (rms * 2000.0).min(100.0) as u32
+}
+
+/// Levels of the most recent slot, one per source and measured before mixing.
+///
+/// The shared [`audio_level`] is the mix, so remote call audio keeps it up even
+/// when the microphone delivers nothing. Microphone health needs its own number.
+#[cfg(feature = "streaming")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DualSourceLevels {
+    voice: u32,
+    system: u32,
+}
+
+#[cfg(feature = "streaming")]
+impl DualSourceLevels {
+    fn mic_sample(self, mic_muted: bool) -> crate::mic_silence::MicLevelSample {
+        crate::mic_silence::MicLevelSample {
+            mic_level: self.voice,
+            mic_muted,
+            // Same threshold the native call path uses for live remote audio.
+            remote_audio_active: self.system >= 2,
+        }
+    }
 }
 
 /// Running tally of how much of a stem is actually audio.
@@ -1873,11 +1900,9 @@ fn record_to_wav_dual_source(
         let current_level = audio_level();
         if let Some(event) = mic_silence.observe(
             Instant::now(),
-            crate::mic_silence::MicLevelSample {
-                mic_level: current_level,
-                mic_muted: crate::streaming::is_mic_muted(),
-                remote_audio_active: false,
-            },
+            writers
+                .source_levels
+                .mic_sample(crate::streaming::is_mic_muted()),
         ) {
             match event {
                 crate::mic_silence::MicSilenceEvent::Alert(alert) => {
@@ -4940,6 +4965,51 @@ mod tests {
     #[test]
     fn dual_source_restart_twice_does_not_pad_the_middle_of_either_stem() {
         assert_dual_source_restart_preserves_stems(&[400, 50, 25]);
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn dual_source_remote_audio_never_masks_a_silent_microphone() {
+        use crate::mic_silence::{MicSilenceAlertKind, MicSilenceDetector, MicSilenceEvent};
+
+        let speech: Vec<f32> = (0..DUAL_SOURCE_SLOT_SAMPLES)
+            .map(|i| 0.2 * (i as f32 * 0.17).sin())
+            .collect();
+        let silence = vec![0.0f32; DUAL_SOURCE_SLOT_SAMPLES];
+
+        // Replays one minute of slots through the real writer and the detector.
+        let run = |voice: &[f32], system: &[f32]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writers = DualCaptureWriters::new(&dir.path().join("call.wav")).unwrap();
+            let mut detector = MicSilenceDetector::default();
+            let start = Instant::now();
+            let event = (0..600u64).find_map(|slot| {
+                writers.write_slot(voice, system, &None).unwrap();
+                detector.observe(
+                    start + std::time::Duration::from_millis(slot * 100),
+                    writers.source_levels.mic_sample(false),
+                )
+            });
+            (writers.source_levels, event)
+        };
+
+        let (levels, event) = run(&silence, &speech);
+        assert_eq!(levels.voice, 0);
+        assert!(levels.system >= 2);
+        assert!(
+            levels.mic_sample(false).remote_audio_active,
+            "system audio must be reported as remote activity"
+        );
+        assert!(
+            matches!(event, Some(MicSilenceEvent::Alert(alert))
+                if alert.kind == MicSilenceAlertKind::NeverHeard),
+            "a loud call must not hide a dead microphone, got {event:?}"
+        );
+
+        let (levels, event) = run(&speech, &silence);
+        assert!(levels.voice >= 2);
+        assert!(!levels.mic_sample(false).remote_audio_active);
+        assert_eq!(event, None, "a working microphone must not alert");
     }
 
     fn test_config() -> crate::config::RecordingConfig {

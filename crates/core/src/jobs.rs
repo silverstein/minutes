@@ -605,40 +605,91 @@ fn move_stems_with_audio(src_audio: &Path, dest_audio: &Path) -> std::io::Result
     Ok(())
 }
 
-fn preserve_sidecar_stems(audio_src: &Path, audio_dest: &Path) {
-    let Some(src_stems) = crate::capture::stem_paths_for(audio_src) else {
-        return;
-    };
-    let Some(dest_stems) = crate::capture::stem_paths_for(audio_dest) else {
-        return;
-    };
-
-    for (src, dest) in [
-        (src_stems.voice, dest_stems.voice),
-        (src_stems.system, dest_stems.system),
-    ] {
+/// Move a recording's files to their final names as one unit.
+///
+/// Either every existing source ends up at its destination, or all of them stay
+/// where they were. A half-moved recording would leave stems behind that no
+/// longer look like part of any job, and cleanup would later delete them.
+fn hand_off_audio(pairs: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    let mut placed: Vec<(&Path, &Path, bool)> = Vec::new();
+    for (src, dest) in pairs {
         if !src.exists() {
             continue;
         }
-        if let Err(rename_error) = fs::rename(&src, &dest) {
-            if let Err(copy_error) = fs::copy(&src, &dest) {
-                tracing::warn!(
-                    src = %src.display(),
-                    dest = %dest.display(),
-                    rename_error = %rename_error,
-                    copy_error = %copy_error,
-                    "failed to preserve capture stem alongside output"
-                );
-                continue;
-            }
-            fs::remove_file(&src).ok();
+        let copied = match fs::rename(src, dest) {
+            Ok(()) => false,
+            // rename fails across filesystems; copy, and drop the source only
+            // once the whole recording has arrived.
+            Err(rename_error) => match copy_durably(src, dest) {
+                Ok(()) => true,
+                Err(copy_error) => {
+                    for (src, dest, copied) in placed.into_iter().rev() {
+                        let undone = if copied {
+                            fs::remove_file(dest)
+                        } else {
+                            fs::rename(dest, src)
+                        };
+                        if let Err(error) = undone {
+                            tracing::error!(
+                                src = %src.display(),
+                                dest = %dest.display(),
+                                %error,
+                                "could not undo a partial audio handoff"
+                            );
+                        }
+                    }
+                    return Err(std::io::Error::new(
+                        copy_error.kind(),
+                        format!(
+                            "{} -> {} (rename: {rename_error}, copy: {copy_error})",
+                            src.display(),
+                            dest.display()
+                        ),
+                    ));
+                }
+            },
+        };
+        placed.push((src, dest, copied));
+    }
+    for (src, dest, copied) in placed {
+        if copied {
+            fs::remove_file(src).ok();
         }
+        // Same permissions as the markdown (0600)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).ok();
+            fs::set_permissions(dest, fs::Permissions::from_mode(0o600)).ok();
         }
+        #[cfg(not(unix))]
+        let _ = dest;
     }
+    Ok(())
+}
+
+/// Copy `src` to `dest` so that `dest` only ever appears complete: a full disk
+/// or a crash leaves no truncated file under the final name.
+fn copy_durably(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let partial = dest.with_file_name(format!(".{}.partial", name.to_string_lossy()));
+    let result = (|| {
+        let copied = fs::copy(src, &partial)?;
+        if copied != fs::metadata(src)?.len() {
+            return Err(std::io::Error::other("audio changed while being copied"));
+        }
+        // Windows needs a writable handle to flush.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)?
+            .sync_all()?;
+        fs::rename(&partial, dest)
+    })();
+    if result.is_err() {
+        fs::remove_file(&partial).ok();
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1474,111 +1525,127 @@ fn apply_transcript_artifact_metadata(
     job.recording_health = artifact.frontmatter.recording_health.clone();
 }
 
+/// Where a finished job's audio is and where it belongs.
+struct AudioHandoff {
+    /// Final path of the job's primary audio file.
+    audio_dest: PathBuf,
+    /// Path the job's screen captures are derived from.
+    screens_source: PathBuf,
+    /// `(current, final)` path of every file the recording can consist of.
+    pairs: Vec<(PathBuf, PathBuf)>,
+}
+
+impl AudioHandoff {
+    fn for_job(job: &ProcessingJob) -> Option<Self> {
+        let output = PathBuf::from(job.output_path.as_ref()?);
+        let audio_src = PathBuf::from(&job.audio_path);
+        if let Some(role) = native_stem_role(&audio_src) {
+            let audio_dest = output.with_extension(format!("{role}.wav"));
+            let src = native_stem_group_for_survivor(&audio_src)?;
+            let dest = native_stem_group_for_survivor(&audio_dest)?;
+            return Some(Self {
+                audio_dest,
+                screens_source: src.anchor.clone(),
+                pairs: vec![
+                    (src.anchor, dest.anchor),
+                    (src.voice, dest.voice),
+                    (src.system, dest.system),
+                ],
+            });
+        }
+        let audio_dest = match audio_src.extension().filter(|ext| !ext.is_empty()) {
+            Some(ext) => output.with_extension(ext),
+            None => output.with_extension("wav"),
+        };
+        let mut pairs = vec![(audio_src.clone(), audio_dest.clone())];
+        if let (Some(src), Some(dest)) = (
+            crate::capture::stem_paths_for(&audio_src),
+            crate::capture::stem_paths_for(&audio_dest),
+        ) {
+            pairs.push((src.voice, dest.voice));
+            pairs.push((src.system, dest.system));
+        }
+        Some(Self {
+            audio_dest,
+            screens_source: audio_src,
+            pairs,
+        })
+    }
+
+    /// Whether a later attempt can run without replacing anything. A file
+    /// already at a destination has to be this recording's own: moved there
+    /// earlier (its source is gone), or copied there whole.
+    fn is_safe_to_retry(&self) -> bool {
+        self.pairs.iter().any(|(src, _)| src.is_file())
+            && self.pairs.iter().all(|(src, dest)| {
+                match (fs::symlink_metadata(src), fs::symlink_metadata(dest)) {
+                    (Ok(src), Ok(dest)) => dest.is_file() && src.len() == dest.len(),
+                    (Ok(_), Err(error)) => error.kind() == ErrorKind::NotFound,
+                    (Err(error), _) => error.kind() == ErrorKind::NotFound,
+                }
+            })
+    }
+}
+
+/// Try again to move a completed job's audio beside its saved meeting, after the
+/// first attempt failed or was interrupted. Returns whether it is there now.
+///
+/// The caller makes sure no worker or other retry is moving the same files.
+pub(crate) fn retry_audio_handoff(job: &ProcessingJob, config: &Config) -> bool {
+    AudioHandoff::for_job(job).is_some_and(|handoff| handoff.is_safe_to_retry())
+        && preserve_audio_alongside_output(job, config)
+}
+
 /// Move the captured audio alongside the output markdown so users can reprocess later.
 /// e.g. ~/meetings/2026-04-02-standup.md → ~/meetings/2026-04-02-standup.wav
 /// or, for native call captures, ~/meetings/2026-04-02-call.mov.
-fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) {
-    let Some(ref output_path) = job.output_path else {
-        return;
+///
+/// If any file cannot be placed, the whole recording stays where it is and the
+/// job keeps pointing at it. Retention then sees a completed job without a
+/// preserved copy, leaves the audio alone, and retries the move at the next
+/// cleanup. Returns whether the audio was moved.
+fn preserve_audio_alongside_output(job: &ProcessingJob, config: &Config) -> bool {
+    let Some(AudioHandoff {
+        audio_dest,
+        screens_source,
+        pairs,
+    }) = AudioHandoff::for_job(job)
+    else {
+        return false;
     };
-    let output = PathBuf::from(output_path);
-    let audio_src = PathBuf::from(&job.audio_path);
-    if !audio_src.exists() {
-        return;
+    // Any file counts: an interrupted move can leave only the stems behind.
+    if !pairs.iter().any(|(src, _)| src.exists()) {
+        return false;
     }
-    if let Some(role) = native_stem_role(&audio_src) {
-        let audio_dest = output.with_extension(format!("{role}.wav"));
-        let Some(src_group) = native_stem_group_for_survivor(&audio_src) else {
-            return;
-        };
-        let Some(dest_group) = native_stem_group_for_survivor(&audio_dest) else {
-            return;
-        };
-        let source_screens_dir = crate::screen::screens_dir_for(&src_group.anchor);
-        let preserved_anchor = dest_group.anchor.clone();
-        for (src, dest) in [
-            (src_group.anchor, dest_group.anchor),
-            (src_group.voice, dest_group.voice),
-            (src_group.system, dest_group.system),
-        ] {
-            if !src.exists() {
-                continue;
-            }
-            if let Err(rename_error) = fs::rename(&src, &dest) {
-                if let Err(copy_error) = fs::copy(&src, &dest) {
-                    tracing::warn!(
-                        src = %src.display(),
-                        dest = %dest.display(),
-                        error = %copy_error,
-                        "failed to preserve native-call artifact (rename: {rename_error})"
-                    );
-                    continue;
-                }
-                fs::remove_file(&src).ok();
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).ok();
-            }
-        }
-        if !config.screen_context.keep_after_summary && source_screens_dir.exists() {
-            fs::remove_dir_all(source_screens_dir).ok();
-        }
-        update_job_state(&job.id, |j| {
-            j.audio_path = audio_dest.display().to_string();
-        })
-        .ok();
-        tracing::info!(
-            path = %preserved_anchor.display(),
-            survivor = %audio_dest.display(),
-            "preserved native-call capture group alongside transcript"
-        );
-        return;
-    }
-    let audio_dest = match audio_src.extension().filter(|ext| !ext.is_empty()) {
-        Some(ext) => output.with_extension(ext),
-        None => output.with_extension("wav"),
-    };
-    if let Err(e) = fs::rename(&audio_src, &audio_dest) {
-        // rename fails across filesystems; fall back to copy + delete
-        if let Err(e2) = fs::copy(&audio_src, &audio_dest) {
-            tracing::warn!(
-                src = %audio_src.display(),
-                dest = %audio_dest.display(),
-                error = %e2,
-                "failed to preserve audio alongside output (rename: {}, copy: {})", e, e2
-            );
-            return;
-        }
-        fs::remove_file(&audio_src).ok();
-    }
-    // Preserve same permissions as the markdown (0600)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&audio_dest, fs::Permissions::from_mode(0o600)).ok();
-    }
+
     // Clean up any screen capture artifacts left in the jobs dir, unless the
     // user opted to keep screenshots after summarization. Without this guard we
     // would delete screenshots the pipeline deliberately preserved.
     if !config.screen_context.keep_after_summary {
-        let screens_dir = crate::screen::screens_dir_for(&audio_src);
+        let screens_dir = crate::screen::screens_dir_for(&screens_source);
         if screens_dir.exists() {
             fs::remove_dir_all(screens_dir).ok();
         }
     }
+
+    if let Err(error) = hand_off_audio(&pairs) {
+        tracing::warn!(
+            job_id = %job.id,
+            %error,
+            "failed to preserve audio alongside output; keeping it in place"
+        );
+        return false;
+    }
     // Update the job record so audio_path points to the new location
-    let dest_str = audio_dest.display().to_string();
     update_job_state(&job.id, |j| {
-        j.audio_path = dest_str;
+        j.audio_path = audio_dest.display().to_string();
     })
     .ok();
-    preserve_sidecar_stems(&audio_src, &audio_dest);
     tracing::info!(
         path = %audio_dest.display(),
         "preserved audio alongside transcript"
     );
+    true
 }
 
 fn sync_processing_status() {
@@ -3087,6 +3154,106 @@ mod tests {
             assert!(!stems.voice.exists());
             assert!(!stems.system.exists());
         });
+    }
+
+    /// A completed job whose Markdown is saved and whose audio is still in the
+    /// jobs directory, exactly as it stands right before the handoff.
+    fn completed_job_before_handoff(id: &str, audio: &Path, output: &Path) -> ProcessingJob {
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(output, "# saved").unwrap();
+        let job: ProcessingJob = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "mode": CaptureMode::Meeting,
+            "content_type": ContentType::Meeting,
+            "title": "handoff",
+            "audio_path": audio,
+            "output_path": output,
+            "state": JobState::Complete,
+            "created_at": Local::now(),
+            "finished_at": Local::now(),
+        }))
+        .unwrap();
+        write_job(&job).unwrap();
+        job
+    }
+
+    #[test]
+    fn failed_audio_handoff_leaves_the_whole_recording_in_place_and_out_of_cleanup() {
+        // (primary audio, every file of the recording) for a native call and
+        // for an ordinary mixed recording with stems.
+        let shapes: [(&str, &[&str]); 2] = [
+            ("system.wav", &["mov", "voice.wav", "system.wav"]),
+            ("wav", &["wav", "voice.wav", "system.wav"]),
+        ];
+        for (primary, extensions) in shapes {
+            with_temp_home(|tmp| {
+                let config = Config {
+                    output_dir: tmp.path().join("meetings"),
+                    ..Config::default()
+                };
+                fs::create_dir_all(jobs_dir()).unwrap();
+                let source = |ext: &str| jobs_dir().join(format!("job-blocked.{ext}"));
+                for ext in extensions {
+                    fs::write(source(ext), format!("audio {ext}")).unwrap();
+                }
+                let output = config.output_dir.join("blocked.md");
+                let job = completed_job_before_handoff("job-blocked", &source(primary), &output);
+
+                // The last file cannot be placed, after the others already were.
+                let blocker = output.with_extension("system.wav");
+                fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+                preserve_audio_alongside_output(&job, &config);
+
+                for ext in extensions {
+                    assert_eq!(
+                        fs::read_to_string(source(ext)).unwrap(),
+                        format!("audio {ext}"),
+                        "{ext} must stay with the rest of the recording"
+                    );
+                }
+                assert!(!output.with_extension(extensions[0]).exists());
+                assert_eq!(
+                    load_job("job-blocked").unwrap().audio_path,
+                    source(primary).display().to_string()
+                );
+                let leftovers: Vec<_> = fs::read_dir(&config.output_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| name.to_string_lossy().ends_with(".partial"))
+                    .collect();
+                assert!(leftovers.is_empty(), "left {leftovers:?} behind");
+
+                // Long past every retention window, it is still the only copy.
+                let later = Local::now() + chrono::Duration::days(400);
+                let plan = crate::retention::preview_audio_retention(&config, later);
+                assert_eq!(plan.totals.raw_audio_files, 3);
+                assert_eq!(plan.totals.delete_candidate_files, 0, "{:?}", plan.items);
+
+                // Once the way is clear the same handoff completes.
+                fs::remove_dir_all(&blocker).unwrap();
+                preserve_audio_alongside_output(&job, &config);
+                for ext in extensions {
+                    assert!(!source(ext).exists());
+                    assert!(output.with_extension(ext).is_file());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn copy_fallback_only_exposes_a_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.wav");
+        let dest = dir.path().join("meeting.wav");
+        fs::write(&src, b"recorded audio").unwrap();
+
+        copy_durably(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"recorded audio");
+        assert!(src.exists(), "the caller decides when the source goes");
+
+        assert!(copy_durably(&dir.path().join("missing.wav"), &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"recorded audio");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

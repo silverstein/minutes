@@ -126,6 +126,7 @@ pub struct RoomArgs {
     pub scoped: bool,
     pub allow_network: bool,
     pub allow_read: Vec<PathBuf>,
+    pub allow_env: Vec<String>,
     pub scope_person: Option<String>,
     pub scope_meeting: Option<String>,
     pub max_meetings: usize,
@@ -1217,6 +1218,7 @@ fn run_scoped_room(
         meeting_filter: args.scope_meeting.clone(),
         allow_network: args.allow_network,
         extra_read_paths: args.allow_read.clone(),
+        allow_env: args.allow_env.clone(),
     };
 
     let exporter = ScopedRoomExporter::for_config(config).with_workspace(workspace.clone());

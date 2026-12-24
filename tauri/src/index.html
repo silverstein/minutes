@@ -301,7 +301,7 @@
       position: fixed;
       left: 16px;
       top: 88px;
-      z-index: 41;
+      z-index: 45;
       width: 28px;
       height: 28px;
       padding: 0;
@@ -425,8 +425,9 @@
     }
 
     /* The chat/document divider shows only while chat and a docked document
-       are both open, including with the list collapsed. */
-    body:not(.doc-overlay):has(#recall-panel.expanded):has(#md-viewer.active) .doc-split-handle {
+       are both open, including with the list collapsed. Hide it while Live Doc
+       is occupying the right-hand slot so no orphan handle sits beside Recall. */
+    body:not(.doc-overlay):not(.live-doc-open):has(#recall-panel.expanded):has(#md-viewer.active) .doc-split-handle {
       display: block;
     }
 
@@ -1505,7 +1506,8 @@
       padding-left: 114px;
     }
 
-    html[data-platform="macos"] body.sidebar-collapsed .recall-panel:not(.expanded) ~ .md-viewer .md-viewer-header {
+    html[data-platform="macos"] body.sidebar-collapsed .recall-panel:not(.expanded) ~ .md-viewer .md-viewer-header,
+    html[data-platform="macos"] body.sidebar-collapsed .recall-panel:not(.expanded) ~ #live-doc-overlay.active .readiness-header {
       padding-left: 120px;
     }
 
@@ -1513,7 +1515,8 @@
       padding-left: 44px;
     }
 
-    html[data-platform="macos"].is-fullscreen body.sidebar-collapsed .recall-panel:not(.expanded) ~ .md-viewer .md-viewer-header {
+    html[data-platform="macos"].is-fullscreen body.sidebar-collapsed .recall-panel:not(.expanded) ~ .md-viewer .md-viewer-header,
+    html[data-platform="macos"].is-fullscreen body.sidebar-collapsed .recall-panel:not(.expanded) ~ #live-doc-overlay.active .readiness-header {
       padding-left: 50px;
     }
 
@@ -2373,7 +2376,8 @@
       border-color: var(--border-mid);
     }
 
-    .list-toggle-btn.is-active {
+    .list-toggle-btn.is-active,
+    .list-toggle-btn[aria-pressed="true"] {
       color: var(--text);
       border-color: var(--border-mid);
       background: var(--surface-fill);
@@ -2383,6 +2387,13 @@
       transform: rotate(180deg);
     }
 
+    body.sidebar-collapsed .app-left > .header {
+      /* .header creates a z-index: 10 stacking context; lift it above docked
+         panes (Live Doc z-index: 40, doc-overlay z-index: 30) while collapsed
+         so the fixed macOS sidebar expand button stays clickable on top. */
+      z-index: 45;
+    }
+
     body.sidebar-collapsed .sidebar-collapse-btn {
       position: fixed;
       /* Match the button's expanded in-flow spot (search-wrap has 16px left
@@ -2390,7 +2401,7 @@
          the chevron instead of teleporting it vertically. */
       left: 16px;
       top: 88px;
-      z-index: 40;
+      z-index: 45;
       background: var(--bg);
     }
 
@@ -4553,8 +4564,9 @@
       position: relative;
       inset: auto;
       display: none;
-      flex: 0 0 clamp(360px, 38vw, 520px);
+      flex: 0 1 clamp(360px, 38vw, 520px);
       width: clamp(360px, 38vw, 520px);
+      min-width: 340px;
       max-width: 100%;
       height: 100vh;
       padding: 0;
@@ -4570,6 +4582,14 @@
       flex-direction: column;
     }
 
+    /* Live Doc shares the right-hand slot with the Markdown document viewer so
+       opening Live Doc (or clicking Prep for call) never creates a 4-column
+       squeeze that pushes Live Doc offscreen. Hiding .md-viewer preserves any
+       unsaved edits in the DOM until Live Doc closes. */
+    body.live-doc-open .md-viewer.active {
+      display: none;
+    }
+
     #live-doc-overlay .readiness-card {
       width: 100%;
       max-width: none;
@@ -4582,32 +4602,67 @@
       flex-direction: column;
     }
 
+    body.live-doc-open:not(.sidebar-collapsed) .app-left {
+      flex: 0 0 var(--list-width, 22%);
+      min-width: 260px;
+      max-width: calc(100vw - 340px);
+    }
+
+    /* Two panes (list + Live Doc) or one pane (collapsed list + Live Doc):
+       let Live Doc claim the remaining width cleanly so no dead gap appears. */
+    body.live-doc-open .recall-panel:not(.expanded) ~ #live-doc-overlay.active {
+      flex: 1 1 auto;
+      width: auto;
+      min-width: 340px;
+      max-width: none;
+    }
+
     body.live-doc-open .recall-panel.expanded {
       width: auto;
       flex: 1 1 auto;
       min-width: 260px;
     }
 
-    body.live-doc-open:has(.recall-panel.expanded) .app-left {
-      flex: 0 0 var(--list-width, 22%);
+    body.live-doc-open:not(.sidebar-collapsed):has(.recall-panel.expanded) .app-left {
+      flex: 0 1 var(--list-width, 22%);
       min-width: 220px;
+      max-width: calc(100vw - 620px);
     }
 
     body.sidebar-collapsed.live-doc-open .app-left {
       flex: 0 0 0;
       width: 0;
       min-width: 0;
+      max-width: none;
     }
 
     @media (max-width: 860px) {
-      #live-doc-overlay {
+      /* On narrow windows with the list expanded behind the floating Live Doc
+         drawer, let the list keep its full canvas rather than leaving a gap. */
+      body.live-doc-open:not(.sidebar-collapsed) .app-left {
+        flex: 1 1 auto;
+        max-width: none;
+      }
+
+      #live-doc-overlay,
+      body.live-doc-open .recall-panel:not(.expanded) ~ #live-doc-overlay.active {
         position: fixed;
         top: 0;
         right: 0;
         bottom: 0;
         width: min(100vw, 440px);
+        min-width: 0;
+        max-width: 100%;
         flex: none;
         box-shadow: -8px 0 24px var(--shadow-soft);
+      }
+
+      /* When both list and Recall are closed/collapsed at narrow widths, fill
+         the full viewport rather than leaving an empty band on the left. */
+      body.sidebar-collapsed.live-doc-open .recall-panel:not(.expanded) ~ #live-doc-overlay.active {
+        left: 0;
+        width: 100vw;
+        box-shadow: none;
       }
     }
 
@@ -5168,6 +5223,41 @@
       font-size: var(--text-xs);
       color: var(--text-tertiary);
       line-height: 1.45;
+    }
+
+    .live-doc-prep-empty-card {
+      padding: 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .live-doc-prep-empty-title {
+      font-size: var(--text-xs);
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.4;
+    }
+
+    .live-doc-prep-empty-copy {
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    .live-doc-prep-empty-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .live-doc-custom-agent-row {
+      margin-top: 10px;
+      margin-bottom: 8px;
     }
 
     .live-doc-preview {
@@ -8355,6 +8445,10 @@
         <div class="live-doc-section" id="live-doc-grants-section" hidden>
           <div class="live-doc-section-title">Agent Access</div>
           <div class="live-doc-grants-row" id="live-doc-agent-grants"></div>
+          <div class="live-doc-form-row live-doc-custom-agent-row">
+            <input class="live-doc-input" id="live-doc-custom-agent-input" type="text" placeholder="Add custom agent ID (e.g. pi, cursor)…" autocomplete="off" spellcheck="false" />
+            <button class="btn btn-secondary btn-sm" id="live-doc-custom-agent-btn" type="button">Allow</button>
+          </div>
           <div class="live-doc-warnings" id="live-doc-grants-warnings" role="alert" hidden></div>
           <div class="live-doc-empty-line" id="live-doc-grants-hint">Allowed agents can suggest outlines, questions, and draft decisions for your approval. They never edit your notes or saved meetings.</div>
         </div>
@@ -8370,8 +8464,9 @@
               <input class="live-doc-input" id="live-doc-empty-topic" type="text" placeholder="Prep topic (e.g. pricing, SOC2)…" />
               <input class="live-doc-input" id="live-doc-empty-person" type="text" placeholder="Person (e.g. Sarah)…" />
               <button class="btn btn-secondary btn-sm" id="live-doc-empty-prep-btn" type="button">Prep from Memory</button>
+              <button class="btn btn-secondary btn-sm" id="live-doc-empty-recall-prep-btn" type="button" title="Open Recall with a tailored research and prep-brief prompt">Prep with Recall</button>
             </div>
-            <div class="live-doc-empty-line">Uses local meeting memory only — restricted meetings are always excluded.</div>
+            <div class="live-doc-empty-line">Prep from Memory searches past Minutes recordings offline (restricted meetings excluded). Use Prep with Recall for new contacts or deeper research.</div>
           </div>
         </div>
 
@@ -8399,6 +8494,7 @@
                 <input class="live-doc-input" id="live-doc-prep-topic" type="text" placeholder="Filter topic (optional)…" />
                 <input class="live-doc-input" id="live-doc-prep-person" type="text" placeholder="Filter person (optional)…" />
                 <button class="btn btn-secondary btn-sm" id="live-doc-prep-btn" type="button">Prep from Memory</button>
+                <button class="btn btn-secondary btn-sm" id="live-doc-prep-recall-btn" type="button" title="Open Recall with a tailored research and prep-brief prompt">Prep with Recall</button>
               </div>
               <div class="live-doc-stack" id="live-doc-advice-list"></div>
             </div>
@@ -18723,7 +18819,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
 
     function hasVisibleSecondaryPane() {
       // Read rendered pane state instead of later-initialized Recall variables.
-      return !!document.querySelector('#recall-panel.expanded, #md-viewer.active');
+      return !!document.querySelector('#recall-panel.expanded, #md-viewer.active, #live-doc-overlay.active');
     }
 
     const storedSidebarCollapsed = localStorage.getItem('minutes.sidebarCollapsed') === 'true';
@@ -18731,17 +18827,18 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
 
     // Responsive layout policy. Three panes need ~820px just to reach their
     // minimums and only stop fighting near 1000px; the default window is
-    // 560px. So with a document open the list auto-collapses to the rail
-    // below 1000px (two panes: chat + document), and below 820px the document
-    // overlays chat rather than crushing both. This is responsive, not a mode
-    // change: it reverses with width, the rail is one click away, and an
+    // 560px. So with a document or Live Doc open the list auto-collapses to the
+    // rail below 1000px (two panes: chat + right pane), and below 820px the
+    // document overlays chat rather than crushing both. This is responsive, not
+    // a mode change: it reverses with width, the rail is one click away, and an
     // explicit expand this session is respected.
     const SIDEBAR_AUTO_COLLAPSE_WIDTH = 720;
     const DOC_OPEN_COLLAPSE_WIDTH = 1000;
     const DOC_OVERLAY_WIDTH = 820;
     function syncNarrowLayout() {
       const docOpen = document.body.classList.contains('doc-open');
-      const threshold = docOpen ? DOC_OPEN_COLLAPSE_WIDTH : SIDEBAR_AUTO_COLLAPSE_WIDTH;
+      const liveDocOpen = document.body.classList.contains('live-doc-open');
+      const threshold = (docOpen || liveDocOpen) ? DOC_OPEN_COLLAPSE_WIDTH : SIDEBAR_AUTO_COLLAPSE_WIDTH;
       const width = window.innerWidth;
       const pinnedCollapsed = localStorage.getItem('minutes.sidebarCollapsed') === 'true';
       const secondaryPaneVisible = hasVisibleSecondaryPane();
@@ -18787,6 +18884,15 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       if (typeof recallExpanded !== 'undefined' && recallExpanded) applyRecallRatio(getStoredRecallRatio());
     });
 
+    window.MinutesLayout = {
+      syncLiveDocLayout() {
+        syncNarrowLayout();
+        if (typeof fitRecallTerminal === 'function') {
+          requestAnimationFrame(() => fitRecallTerminal());
+        }
+      },
+    };
+
     // ── Draggable split handle ──
     // The list's real floor is its CSS min-width (260px, enough for the
     // Meeting / Memo / Live switch). A fixed 66.7% cap on Recall kept the list
@@ -18829,9 +18935,15 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     function docWidthPx() {
       return mdViewerPane?.classList.contains('active') ? mdViewerPane.offsetWidth : 0;
     }
+    function rightDockedWidthPx() {
+      if (document.body.classList.contains('live-doc-open')) {
+        return document.getElementById('live-doc-overlay')?.offsetWidth || 0;
+      }
+      return docWidthPx();
+    }
     function clampListRatioDocOpen(ratio) {
       const bodyW = document.body.clientWidth || 1;
-      const max = (bodyW - docWidthPx() - RECALL_MIN_WIDTH_PX) / bodyW;
+      const max = (bodyW - rightDockedWidthPx() - RECALL_MIN_WIDTH_PX) / bodyW;
       return Math.max(LIST_MIN_WIDTH_PX / bodyW, Math.min(max, ratio));
     }
     function clampDocRatio(ratio) {
@@ -18891,7 +19003,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       if (document.body.classList.contains('sidebar-collapsed')) return;
       if (!recallExpanded) return;
       e.preventDefault();
-      if (document.body.classList.contains('doc-open')) {
+      if (document.body.classList.contains('doc-open') || document.body.classList.contains('live-doc-open')) {
         // Chat is the remainder here; dragging this divider sizes the list.
         startPaneDrag(splitHandle, (ev) => {
           const bodyW = document.body.clientWidth || 1;
@@ -18931,7 +19043,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
     });
 
     splitHandle.addEventListener('dblclick', () => {
-      if (document.body.classList.contains('doc-open')) {
+      if (document.body.classList.contains('doc-open') || document.body.classList.contains('live-doc-open')) {
         localStorage.removeItem('minutes.listRatioDocOpen');
         applyListRatioDocOpen(DEFAULT_LIST_RATIO_DOC_OPEN);
         fitRecallTerminal();
@@ -19707,6 +19819,62 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       }
       return true;
     }
+
+    window.MinutesRecallBridge = {
+      async prepInRecall({ prompt, chatPrompt } = {}) {
+        const text = typeof prompt === 'string' ? prompt.trim() : '';
+        const nativeText = typeof chatPrompt === 'string' && chatPrompt.trim() ? chatPrompt.trim() : text;
+        if (!text && !nativeText) return { mode: 'none', sent: false, copied: false };
+        if (recallPhase === 'weekly') {
+          setRecallPhase('recall');
+        }
+        const opened = await openRecall('assistant', null);
+        if (!opened) {
+          return { mode: 'blocked', sent: false, copied: false };
+        }
+        if (!recallDevMode && recallChatInput) {
+          if (recallChatInput.disabled) {
+            return { mode: 'chat', sent: false, copied: false, reason: 'busy' };
+          }
+          if (recallChatInput.value.trim().length > 0) {
+            let copied = false;
+            if (navigator.clipboard?.writeText) {
+              try {
+                await navigator.clipboard.writeText(nativeText);
+                copied = true;
+              } catch (_) {
+                copied = false;
+              }
+            }
+            recallChatInput.focus();
+            return { mode: 'chat', sent: false, copied, reason: 'draft' };
+          }
+          recallChatInput.value = nativeText;
+          recallChatInput.focus();
+          void recallChatController.send();
+          return { mode: 'chat', sent: true, copied: false };
+        }
+        let copied = false;
+        if (navigator.clipboard?.writeText) {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch (_) {
+            copied = false;
+          }
+        }
+        if (copied) {
+          setRecallProviderNotice('Prep prompt copied. Paste (⌘V) into your agent in Recall.');
+        } else {
+          setRecallProviderNotice(`Paste this prep prompt into Recall: ${text}`);
+        }
+        const tabState = typeof activeRecallState === 'function' ? activeRecallState() : null;
+        if (tabState?.terminal?.focus) {
+          requestAnimationFrame(() => tabState.terminal.focus());
+        }
+        return { mode: 'terminal', sent: false, copied };
+      },
+    };
 
     const recallTabsController = window.MinutesRecallTabs.create({
       strip: document.getElementById('recall-tabs'), prompt: document.getElementById('recall-tab-prompt'),
@@ -22495,7 +22663,13 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         !confirmedDiscard
       ) {
         await flushOpenArtifactSave();
-        if (openArtifactDirty) return false;
+        if (openArtifactDirty) {
+          // Reveal the document pane so the failed-save status is visible.
+          if (document.body.classList.contains('live-doc-open')) {
+            window.MinutesLiveDoc?.close?.();
+          }
+          return false;
+        }
       }
       const initialMode = options.mode === 'source' ? 'source' : 'preview';
       const editable = options.editable === true;
@@ -22520,7 +22694,13 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       mdViewerEditor.value = kind === 'json' ? formatJsonSource(markdownText) : markdownText;
       mdViewer.classList.add('active');
       // Drives the three-pane split: chat yields, the list keeps its width.
+      // Add doc-open before closing Live Doc so syncNarrowLayout() never sees
+      // an intermediate state with neither right pane active and bounces the
+      // sidebar open then closed again.
       document.body.classList.add('doc-open');
+      if (document.body.classList.contains('live-doc-open')) {
+        window.MinutesLiveDoc?.close?.();
+      }
       syncNarrowLayout();
       // The detail overlay is a fixed full-screen layer (z-index 120) — leaving it
       // open would render the draft behind the meeting note. Close it so the

@@ -84,7 +84,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     total_segments += 1;
                 }
                 received += samples.len() as u64;
-                let now = processed_samples(received, sortformer.chunk_len, sortformer.right_context);
+                let now =
+                    processed_samples(received, sortformer.chunk_len, sortformer.right_context);
                 if now > processed {
                     processed = now;
                     emit(
@@ -99,7 +100,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    for seg in &sortformer.flush().map_err(|e| format!("flush() failed: {e}"))? {
+    for seg in &sortformer
+        .flush()
+        .map_err(|e| format!("flush() failed: {e}"))?
+    {
         emit_segment(&mut out, seg)?;
         total_segments += 1;
     }
@@ -178,7 +182,10 @@ fn read_frame<R: Read>(r: &mut R) -> Result<Frame, Box<dyn std::error::Error>> {
 
 /// `read_exact`, but distinguishes a clean EOF (zero bytes read => `Ok(false)`)
 /// from a truncated read mid-buffer (=> `Err`). Retries on `Interrupted`.
-fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, Box<dyn std::error::Error>> {
+fn read_exact_or_eof<R: Read>(
+    r: &mut R,
+    buf: &mut [u8],
+) -> Result<bool, Box<dyn std::error::Error>> {
     let mut filled = 0;
     while filled < buf.len() {
         match r.read(&mut buf[filled..]) {
@@ -196,7 +203,10 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, Box<dyn
     Ok(true)
 }
 
-fn emit_segment<W: Write>(w: &mut W, seg: &SpeakerSegment) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_segment<W: Write>(
+    w: &mut W,
+    seg: &SpeakerSegment,
+) -> Result<(), Box<dyn std::error::Error>> {
     emit(
         w,
         &serde_json::json!({

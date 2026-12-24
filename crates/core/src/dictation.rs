@@ -689,6 +689,8 @@ where
             },
         );
         let mut final_utterance_samples: Vec<f32> = Vec::new();
+        let mut pre_roll =
+            crate::vad::AudioPreRollBuffer::new(crate::vad::DEFAULT_PRE_ROLL_SAMPLES);
         let mut accumulated_results: Vec<DictationResult> = Vec::new();
         let mut was_speaking = false;
         let mut has_spoken = false;
@@ -714,6 +716,7 @@ where
                     // do not flush accumulated results: that path writes the
                     // dictation file and daily note before delivering text.
                     final_utterance_samples.clear();
+                    pre_roll.clear();
                     discard_accumulated_results(&mut accumulated_results);
                     settle_recovery_capture(
                         &mut recovery_capture,
@@ -823,6 +826,7 @@ where
                         );
                         device_monitor.update_device(&new_stream.device_name);
                         stream = new_stream;
+                        pre_roll.clear();
                         continue;
                     }
                     Err(e) => {
@@ -848,6 +852,7 @@ where
                             );
                             device_monitor.update_device(&new_stream.device_name);
                             stream = new_stream;
+                            pre_roll.clear();
                             continue;
                         }
                         Err(_) => break,
@@ -868,6 +873,18 @@ where
                 if !was_speaking {
                     on_event(DictationEvent::Accumulating);
                     total_silence_ms = 0;
+                    let pre_roll_samples = pre_roll.take();
+                    if !pre_roll_samples.is_empty() {
+                        utterance_samples += pre_roll_samples.len();
+                        if final_backend.needs_utterance_samples() {
+                            final_utterance_samples.extend_from_slice(&pre_roll_samples);
+                        }
+                        if whisper_ctx.is_some() {
+                            // Prepend pre-roll without triggering a duplicate partial
+                            // decode before the current speech chunk is fed below.
+                            streaming.accumulate(&pre_roll_samples);
+                        }
+                    }
                 }
                 was_speaking = true;
                 has_spoken = true;
@@ -917,6 +934,7 @@ where
                         continue;
                     }
                     final_utterance_samples.clear();
+                    pre_roll.clear();
                     streaming.reset();
                     utterance_samples = 0;
                     was_speaking = false;
@@ -950,11 +968,16 @@ where
                         continue;
                     }
                     final_utterance_samples.clear();
+                    pre_roll.clear();
                     streaming.reset();
                     utterance_samples = 0;
                     was_speaking = false;
                     total_silence_ms = 0;
                     on_event(DictationEvent::Listening);
+                } else {
+                    // Keep a bounded ring of recent silence/soft-onset audio so the
+                    // next speech onset preserves leading consonants.
+                    pre_roll.push(&chunk.samples);
                 }
 
                 if options.auto_stop_on_silence {

@@ -1785,6 +1785,7 @@ fn run_inner(
     let mut was_speaking = false;
     let mut utterance_samples: usize = 0;
     let mut speech_samples_total: usize = 0;
+    let mut pre_roll = crate::vad::AudioPreRollBuffer::new(crate::vad::DEFAULT_PRE_ROLL_SAMPLES);
     let max_utterance_secs = config.live_transcript.max_utterance_secs.max(5);
     let max_utterance_samples = (max_utterance_secs as usize).saturating_mul(16000);
 
@@ -1996,6 +1997,7 @@ fn run_inner(
                     apple_utterance_samples.clear();
                     #[cfg(feature = "parakeet")]
                     parakeet_utterance_samples.clear();
+                    pre_roll.clear();
                     utterance_samples = 0;
                     was_speaking = false;
                     continue;
@@ -2079,6 +2081,7 @@ fn run_inner(
                         apple_utterance_samples.clear();
                         #[cfg(feature = "parakeet")]
                         parakeet_utterance_samples.clear();
+                        pre_roll.clear();
                         utterance_samples = 0;
                         was_speaking = false;
                         continue;
@@ -2135,9 +2138,14 @@ fn run_inner(
         let vad_result = vad.process(chunk.rms);
 
         if vad_result.speaking {
+            let pre_roll_samples = if !was_speaking {
+                pre_roll.take()
+            } else {
+                Vec::new()
+            };
             was_speaking = true;
-            utterance_samples += chunk.samples.len();
-            speech_samples_total += chunk.samples.len();
+            utterance_samples += pre_roll_samples.len() + chunk.samples.len();
+            speech_samples_total += pre_roll_samples.len() + chunk.samples.len();
             if let Some(publisher) = partial_publisher.as_mut() {
                 publisher.begin_utterance(audio_received_at);
             }
@@ -2145,16 +2153,26 @@ fn run_inner(
             if apple_live_enabled {
                 #[cfg(target_os = "macos")]
                 {
+                    if !pre_roll_samples.is_empty() {
+                        apple_utterance_samples.extend_from_slice(&pre_roll_samples);
+                    }
                     apple_utterance_samples.extend_from_slice(&chunk.samples);
                 }
             } else if parakeet_live_enabled {
                 #[cfg(feature = "parakeet")]
                 {
+                    if !pre_roll_samples.is_empty() {
+                        parakeet_utterance_samples.extend_from_slice(&pre_roll_samples);
+                    }
                     parakeet_utterance_samples.extend_from_slice(&chunk.samples);
                 }
             } else if let Ok(whisper_ctx) = ensure_live_whisper_ctx(&mut whisper_ctx, config) {
                 // Shadow keeps its own copy of what whisper is fed: StreamingWhisper
                 // does not hand its buffer back. No-op unless shadow is armed.
+                if !pre_roll_samples.is_empty() {
+                    writer.push_shadow_samples(&pre_roll_samples);
+                    streaming.accumulate(&pre_roll_samples);
+                }
                 writer.push_shadow_samples(&chunk.samples);
                 if let Some(sr) = streaming.feed(&chunk.samples, whisper_ctx) {
                     if let Some(publisher) = partial_publisher.as_mut() {
@@ -2212,6 +2230,7 @@ fn run_inner(
                     tracing::error!("JSONL write failed — stopping session to prevent data loss");
                     break;
                 }
+                pre_roll.clear();
                 utterance_samples = 0;
                 was_speaking = false;
             }
@@ -2255,9 +2274,12 @@ fn run_inner(
                 tracing::error!("JSONL write failed — stopping session to prevent data loss");
                 break;
             }
+            pre_roll.clear();
             utterance_samples = 0;
             was_speaking = false;
             // No silence timeout — keep running until stop
+        } else {
+            pre_roll.push(&chunk.samples);
         }
     }
 
@@ -2353,10 +2375,10 @@ impl RecordingSidecarVad {
     fn new(config: &Config) -> Self {
         #[cfg(feature = "vad-ort")]
         {
-            return Self::new_with_ort_constructor(
+            Self::new_with_ort_constructor(
                 config,
                 crate::silero_vad::OrtSileroVad::new_catching_unwind,
-            );
+            )
         }
         #[cfg(not(feature = "vad-ort"))]
         {

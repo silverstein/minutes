@@ -32,6 +32,32 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// boundary-grazing window flips the segment.
 pub const HYSTERESIS_DROP: f32 = 0.15;
 
+/// Number of consecutive confirmed non-triggered windows (32 ms each at
+/// 16 kHz) after which streaming Silero VAD refreshes its recurrent LSTM
+/// hidden/cell state (~1.024 s of post-hangover silence).
+pub const SILENCE_STATE_RESET_WINDOWS: usize = 32;
+
+/// Decide whether a streaming Silero VAD should refresh its recurrent LSTM
+/// state after processing a window.
+///
+/// Any triggered window (candidate onset before `min_speech`, active speech,
+/// or post-speech hangover) resets `quiet_windows` to `0` and returns `false`.
+/// Once `SILENCE_STATE_RESET_WINDOWS` consecutive non-triggered windows
+/// elapse, `quiet_windows` resets to `0` and this returns `true`.
+pub fn should_reset_quiet_state(is_triggered: bool, quiet_windows: &mut usize) -> bool {
+    if is_triggered {
+        *quiet_windows = 0;
+        return false;
+    }
+    *quiet_windows = quiet_windows.saturating_add(1);
+    if *quiet_windows >= SILENCE_STATE_RESET_WINDOWS {
+        *quiet_windows = 0;
+        true
+    } else {
+        false
+    }
+}
+
 /// Per-window decision the FSM produces. `speaking` is the in-segment
 /// flag; `silence_ms` is the run-length of consecutive non-speaking
 /// windows since the last speech segment ended (resets to 0 on entry
@@ -245,6 +271,15 @@ impl Smoothing {
     pub fn current_sample(&self) -> u64 {
         self.current_sample
     }
+
+    /// Whether the smoother is currently inside a candidate, active, or
+    /// hangover speech segment. Unlike `SmoothedDecision::speaking`, this
+    /// turns `true` as soon as probability crosses `threshold` (even before
+    /// `min_speech_duration_ms` validates) and stays `true` until
+    /// `min_silence_duration_ms` elapses.
+    pub fn is_triggered(&self) -> bool {
+        self.triggered
+    }
 }
 
 // Note on `min_speech_duration` enforcement: snakers4's VADIterator
@@ -447,5 +482,91 @@ mod tests {
             out[5..].iter().all(|d| d.speaking),
             "exactly-at-neg_threshold must keep segment open"
         );
+    }
+
+    #[test]
+    fn quiet_state_reset_fires_periodically_on_sustained_silence() {
+        let mut quiet_windows = 0usize;
+        let mut resets = 0usize;
+        for i in 1..=(SILENCE_STATE_RESET_WINDOWS * 3) {
+            let fired = should_reset_quiet_state(false, &mut quiet_windows);
+            if i % SILENCE_STATE_RESET_WINDOWS == 0 {
+                assert!(fired, "expected reset at window {}", i);
+                assert_eq!(quiet_windows, 0);
+                resets += 1;
+            } else {
+                assert!(!fired, "unexpected early reset at window {}", i);
+                assert_eq!(quiet_windows, i % SILENCE_STATE_RESET_WINDOWS);
+            }
+        }
+        assert_eq!(resets, 3);
+    }
+
+    #[test]
+    fn quiet_state_reset_waits_for_candidate_and_hangover_to_clear() {
+        let mut sm = Smoothing::new(SmoothingParams::whisper_silero_defaults());
+        let mut quiet_windows = 0usize;
+
+        // Almost reach the reset threshold during silence.
+        for _ in 0..(SILENCE_STATE_RESET_WINDOWS - 1) {
+            let d = sm.feed(0.0);
+            assert!(!d.speaking);
+            assert!(!sm.is_triggered());
+            assert!(!should_reset_quiet_state(
+                sm.is_triggered(),
+                &mut quiet_windows
+            ));
+        }
+        assert_eq!(quiet_windows, SILENCE_STATE_RESET_WINDOWS - 1);
+
+        // A single above-threshold window enters candidate onset (`triggered`
+        // true, `speaking` still false behind min_speech). It must clear the
+        // quiet counter so we never reset LSTM state mid-onset.
+        let d = sm.feed(0.9);
+        assert!(!d.speaking);
+        assert!(sm.is_triggered());
+        assert!(!should_reset_quiet_state(
+            sm.is_triggered(),
+            &mut quiet_windows
+        ));
+        assert_eq!(quiet_windows, 0);
+
+        // Hangover silence windows keep `triggered == true` until min_silence
+        // elapses; none of them may trigger a state reset.
+        let mut hangover_windows = 0usize;
+        while sm.is_triggered() {
+            let _ = sm.feed(0.0);
+            if sm.is_triggered() {
+                assert!(!should_reset_quiet_state(
+                    sm.is_triggered(),
+                    &mut quiet_windows
+                ));
+                assert_eq!(quiet_windows, 0);
+                hangover_windows += 1;
+            }
+        }
+        assert!(hangover_windows >= 10);
+
+        // The transition window that cleared `triggered` counts as quiet #1.
+        assert!(!should_reset_quiet_state(
+            sm.is_triggered(),
+            &mut quiet_windows
+        ));
+        assert_eq!(quiet_windows, 1);
+
+        // Next 30 quiet windows stay below threshold; the 32nd fires reset.
+        for _ in 0..(SILENCE_STATE_RESET_WINDOWS - 2) {
+            let _ = sm.feed(0.0);
+            assert!(!should_reset_quiet_state(
+                sm.is_triggered(),
+                &mut quiet_windows
+            ));
+        }
+        let _ = sm.feed(0.0);
+        assert!(should_reset_quiet_state(
+            sm.is_triggered(),
+            &mut quiet_windows
+        ));
+        assert_eq!(quiet_windows, 0);
     }
 }

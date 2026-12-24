@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 // ──────────────────────────────────────────────────────────────
 // Voice Activity Detection (VAD).
 //
@@ -185,6 +187,85 @@ impl VadEngine for Vad {
     }
 }
 
+/// Default pre-roll duration (ms) retained before speech onset so soft
+/// leading consonants and first syllables are not clipped by VAD latency.
+pub const DEFAULT_PRE_ROLL_MS: u64 = 400;
+
+/// Default pre-roll capacity in 16 kHz mono samples (`DEFAULT_PRE_ROLL_MS`).
+pub const DEFAULT_PRE_ROLL_SAMPLES: usize = (DEFAULT_PRE_ROLL_MS as usize) * 16;
+
+/// Bounded ring buffer of recent non-speech 16 kHz audio samples.
+///
+/// While VAD reports silence, callers push each audio chunk into the
+/// pre-roll buffer. When VAD transitions from silence to speech, the
+/// caller drains the buffer via [`take`](Self::take) and prepends those
+/// samples to the new utterance.
+#[derive(Debug, Clone)]
+pub struct AudioPreRollBuffer {
+    samples: VecDeque<f32>,
+    capacity_samples: usize,
+}
+
+impl AudioPreRollBuffer {
+    /// Create a bounded pre-roll buffer holding at most `capacity_samples`.
+    pub fn new(capacity_samples: usize) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(capacity_samples),
+            capacity_samples,
+        }
+    }
+
+    /// Append recent audio samples, evicting the oldest samples when the
+    /// buffer exceeds `capacity_samples`.
+    pub fn push(&mut self, samples: &[f32]) {
+        if self.capacity_samples == 0 || samples.is_empty() {
+            return;
+        }
+        if samples.len() >= self.capacity_samples {
+            self.samples.clear();
+            let start = samples.len() - self.capacity_samples;
+            self.samples.extend(samples[start..].iter().copied());
+            return;
+        }
+        let overflow = self
+            .samples
+            .len()
+            .saturating_add(samples.len())
+            .saturating_sub(self.capacity_samples);
+        if overflow > 0 {
+            self.samples.drain(..overflow);
+        }
+        self.samples.extend(samples.iter().copied());
+    }
+
+    /// Drain and return all buffered pre-roll samples in chronological order.
+    pub fn take(&mut self) -> Vec<f32> {
+        self.samples.drain(..).collect()
+    }
+
+    /// Drop any buffered pre-roll samples (for example after finalizing an
+    /// utterance, rolling over a max-length utterance, cancelling, or
+    /// reconnecting an audio device).
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Number of currently buffered samples.
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Whether the buffer currently holds no samples.
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Maximum number of samples retained.
+    pub fn capacity(&self) -> usize {
+        self.capacity_samples
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +390,115 @@ mod tests {
             vad.process(0.003);
         }
         assert!(vad.noise_floor > initial);
+    }
+
+    #[test]
+    fn pre_roll_buffer_retains_latest_samples_in_fifo_order() {
+        let mut buf = AudioPreRollBuffer::new(6);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 6);
+
+        buf.push(&[1.0, 2.0, 3.0]);
+        buf.push(&[4.0, 5.0]);
+        assert_eq!(buf.len(), 5);
+
+        // Overflow trims oldest samples while preserving chronological order.
+        buf.push(&[6.0, 7.0, 8.0]);
+        assert_eq!(buf.len(), 6);
+        assert_eq!(buf.take(), vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn pre_roll_buffer_handles_oversized_chunk_zero_capacity_and_clear() {
+        let mut zero = AudioPreRollBuffer::new(0);
+        zero.push(&[1.0, 2.0]);
+        assert!(zero.is_empty());
+        assert!(zero.take().is_empty());
+
+        let mut buf = AudioPreRollBuffer::new(4);
+        buf.push(&[0.1, 0.2]);
+        buf.push(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(buf.len(), 4);
+        assert_eq!(buf.take(), vec![3.0, 4.0, 5.0, 6.0]);
+
+        buf.push(&[9.0, 10.0]);
+        buf.clear();
+        assert!(buf.is_empty());
+        assert!(buf.take().is_empty());
+    }
+
+    #[test]
+    fn pre_roll_buffer_preserves_soft_onset_without_leaking_between_utterances() {
+        let mut vad = Vad::new();
+        let mut pre_roll = AudioPreRollBuffer::new(DEFAULT_PRE_ROLL_SAMPLES);
+        let mut was_speaking = false;
+        let mut captured_utterances: Vec<Vec<f32>> = Vec::new();
+        let mut current_utterance: Vec<f32> = Vec::new();
+
+        // Feed chunks representing:
+        // - 5 quiet chunks (marker 0.0..4.0), last 4 fit in the 400 ms pre-roll
+        // - 2 loud chunks (marker 10.0, 11.0)
+        // - 7 quiet chunks to expire 500 ms hangover and finalize utterance 1
+        // - 2 quiet chunks before utterance 2 (marker 20.0, 21.0)
+        // - 1 loud chunk (marker 30.0)
+        let chunks: Vec<(f32, Vec<f32>)> = vec![
+            (0.0005, vec![0.0; 1600]),
+            (0.0005, vec![1.0; 1600]),
+            (0.0005, vec![2.0; 1600]),
+            (0.0005, vec![3.0; 1600]),
+            (0.0005, vec![4.0; 1600]),
+            (0.05, vec![10.0; 1600]),
+            (0.05, vec![11.0; 1600]),
+            (0.0005, vec![12.0; 1600]), // hangover 1
+            (0.0005, vec![13.0; 1600]), // hangover 2
+            (0.0005, vec![14.0; 1600]), // hangover 3
+            (0.0005, vec![15.0; 1600]), // hangover 4
+            (0.0005, vec![16.0; 1600]), // hangover 5
+            (0.0005, vec![17.0; 1600]), // finalize chunk (must not leak)
+            (0.0005, vec![20.0; 1600]), // pre-roll for utterance 2
+            (0.0005, vec![21.0; 1600]), // pre-roll for utterance 2
+            (0.05, vec![30.0; 1600]),   // utterance 2 onset
+        ];
+
+        for (rms, samples) in chunks {
+            let res = vad.process(rms);
+            if res.speaking {
+                if !was_speaking {
+                    current_utterance.extend(pre_roll.take());
+                }
+                was_speaking = true;
+                current_utterance.extend_from_slice(&samples);
+            } else if was_speaking && !current_utterance.is_empty() {
+                captured_utterances.push(std::mem::take(&mut current_utterance));
+                pre_roll.clear();
+                was_speaking = false;
+            } else {
+                pre_roll.push(&samples);
+            }
+        }
+        if !current_utterance.is_empty() {
+            captured_utterances.push(current_utterance);
+        }
+
+        assert_eq!(captured_utterances.len(), 2);
+        // Utterance 1 starts with the 4 most recent pre-roll chunks (1..=4),
+        // dropping chunk 0 beyond 400 ms, followed by speech + hangover chunks.
+        let u1_markers: Vec<f32> = captured_utterances[0]
+            .chunks_exact(1600)
+            .map(|c| c[0])
+            .collect();
+        assert_eq!(
+            u1_markers,
+            vec![1.0, 2.0, 3.0, 4.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+        );
+
+        // Utterance 2 starts cleanly with chunks 20, 21 and speech chunk 30,
+        // with zero leakage from utterance 1 or its finalize chunk (17).
+        let u2_markers: Vec<f32> = captured_utterances[1]
+            .chunks_exact(1600)
+            .map(|c| c[0])
+            .collect();
+        assert_eq!(u2_markers, vec![20.0, 21.0, 30.0]);
     }
 }

@@ -26,6 +26,7 @@
 //! span covers. Lines are kept before the transcript cleanup pipeline, which
 //! runs once over the whole source, as it does without a checkpoint.
 
+use crate::audio_enhance::AudioPurpose;
 use crate::config::Config;
 use crate::decode_groups::{DecodeGroup, DecodePlan};
 use crate::error::TranscribeError;
@@ -352,14 +353,21 @@ pub(crate) fn source_inputs(
     hints: &DecodeHints,
 ) -> (Config, DecodeHints) {
     match source {
-        CheckpointSource::Recording => (config.clone(), hints.clone()),
+        CheckpointSource::Recording => (
+            config.clone(),
+            hints.clone().with_purpose(AudioPurpose::MeetingMix),
+        ),
         CheckpointSource::Voice | CheckpointSource::System => {
             let mut config = config.clone();
             config.transcription.min_words = 0;
             let hints = hints
                 .clone()
                 .with_audio_format_extension("wav")
-                .with_source_timeline();
+                .with_source_timeline()
+                .with_purpose(match source {
+                    CheckpointSource::Voice => AudioPurpose::VoiceStem,
+                    _ => AudioPurpose::SystemStem,
+                });
             (config, hints)
         }
     }
@@ -987,11 +995,15 @@ mod tests {
                 .clone()
                 .with_audio_format_extension("wav")
                 .with_source_timeline()
+                .with_purpose(AudioPurpose::VoiceStem)
         );
         let (recording_config, recording_hints) =
             source_inputs(CheckpointSource::Recording, &config, &hints);
         assert_eq!(recording_config.transcription.min_words, 3);
-        assert_eq!(recording_hints, hints);
+        assert_eq!(
+            recording_hints,
+            hints.with_purpose(AudioPurpose::MeetingMix)
+        );
     }
 
     #[test]

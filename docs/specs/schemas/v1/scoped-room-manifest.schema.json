@@ -4,7 +4,6 @@
   "title": "Minutes Scoped Room Evidence Manifest (v1)",
   "description": "Schema for evidence/manifest.json inside an OS-enforced Scoped Room (RFC 0009).",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "schema_version",
     "room_id",
@@ -49,7 +48,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "required": ["relative_path", "title", "date", "sha256", "bytes"],
         "properties": {
           "relative_path": { "type": "string", "minLength": 1 },

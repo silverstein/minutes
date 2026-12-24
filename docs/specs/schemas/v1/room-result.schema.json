@@ -4,7 +4,6 @@
   "title": "Minutes Room Launch Result (v1)",
   "description": "Schema for JSON output emitted by `minutes room --json` (RFC 0009).",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "host",
     "trust_mode",
@@ -34,7 +33,6 @@
     },
     "capabilities": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "open_layout",
         "program_status_osc7501",
@@ -72,7 +70,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "required": ["program", "args"],
         "properties": {
           "program": { "type": "string", "minLength": 1 },

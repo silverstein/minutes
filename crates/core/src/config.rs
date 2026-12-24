@@ -345,7 +345,10 @@ pub struct TranscriptionConfig {
     pub denoise_engine: String,
     /// Opt-in voiceprint-gated Target Speaker Extraction (`MossFormer2-SS-16K`
     /// paired with the enrolled `WeSpeaker CAM++` voiceprint) for noisy-room
-    /// dictation and bleed cleanup. Bypasses clean solo speech automatically
+    /// dictation and bleed cleanup. Only runs on dictation and on your own
+    /// microphone stem of a dual-source recording, never on a mixed meeting or
+    /// the call stem, because it removes whoever talks over the enrolled voice.
+    /// Bypasses clean solo speech automatically
     /// and abstains when voiceprint separation is ambiguous. Install the model
     /// via `minutes setup --enhance --model mossformer2-tse`. Default: false.
     pub target_speaker_extraction: bool,

@@ -2441,6 +2441,30 @@ impl PreparedTranscriptionInput {
         matches!(self, Self::Mixed(_)).then_some("wav")
     }
 
+    /// What this input holds. Only a stem that capture itself separated counts
+    /// as one person's audio.
+    fn audio_purpose(&self, content_type: ContentType) -> crate::audio_enhance::AudioPurpose {
+        use crate::audio_enhance::AudioPurpose;
+        match (self, content_type) {
+            (Self::SingleStem { path, .. }, _) => {
+                let voice = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".voice.wav"));
+                if voice {
+                    AudioPurpose::VoiceStem
+                } else {
+                    AudioPurpose::SystemStem
+                }
+            }
+            (Self::Original | Self::OriginalWavRecovery { .. }, ContentType::Dictation) => {
+                AudioPurpose::Dictation
+            }
+            (_, ContentType::Meeting) => AudioPurpose::MeetingMix,
+            _ => AudioPurpose::Unspecified,
+        }
+    }
+
     fn internal_authority(&self) -> Option<&AuthorizedProcessAudioInput> {
         match self {
             Self::Mixed(input) => Some(input),
@@ -2520,6 +2544,7 @@ fn transcribe_prepared_input_with_hints(
     checkpoint_path: Option<&Path>,
 ) -> Result<PreparedTranscriptionResult, crate::error::TranscribeError> {
     use crate::transcript_checkpoint::{self as checkpoints, CheckpointSource};
+    let decode_hints = decode_hints.with_purpose(prepared.audio_purpose(content_type));
     // Checkpoints apply to ambient meeting sources only; an authorized
     // capability is always transcribed in full.
     let ambient_meeting = input_authority.is_none() && content_type == ContentType::Meeting;
@@ -2739,6 +2764,56 @@ fn append_over_budget_stem_recovery_hint(base: String, canonical: &Path, reason:
             "{base}. Recordings longer than 4 hours are preserved on disk — split each stem losslessly into 1-hour parts and process each part:\n  {}\nThen run `minutes process <part-0001.wav>` on each recovered part.",
             recovery_cmds.join("\n  ")
         )
+    }
+}
+
+#[cfg(test)]
+mod audio_purpose_tests {
+    use super::*;
+    use crate::audio_enhance::AudioPurpose;
+
+    #[test]
+    fn only_dictation_and_the_voice_stem_count_as_one_persons_audio() {
+        let single = |name: &str| PreparedTranscriptionInput::SingleStem {
+            path: PathBuf::from(name),
+            recording_health: Default::default(),
+        };
+        let original = PreparedTranscriptionInput::Original;
+        for (input, content_type, expected) in [
+            (&original, ContentType::Meeting, AudioPurpose::MeetingMix),
+            (&original, ContentType::Memo, AudioPurpose::Unspecified),
+            (&original, ContentType::Dictation, AudioPurpose::Dictation),
+            (
+                &single("call.voice.wav"),
+                ContentType::Meeting,
+                AudioPurpose::VoiceStem,
+            ),
+            (
+                &single("call.system.wav"),
+                ContentType::Meeting,
+                AudioPurpose::SystemStem,
+            ),
+        ] {
+            assert_eq!(input.audio_purpose(content_type), expected);
+        }
+    }
+
+    #[test]
+    fn each_recorded_source_carries_its_own_purpose() {
+        use crate::transcript_checkpoint::{source_inputs, CheckpointSource};
+        let hints = crate::transcribe::DecodeHints::from_candidates(&["Priya".into()], &[]);
+        for (source, expected) in [
+            (CheckpointSource::Recording, AudioPurpose::MeetingMix),
+            (CheckpointSource::Voice, AudioPurpose::VoiceStem),
+            (CheckpointSource::System, AudioPurpose::SystemStem),
+        ] {
+            let (_, hints) = source_inputs(source, &Config::default(), &hints);
+            assert_eq!(hints.purpose(), expected);
+            // Retries and added terms must not lose it.
+            assert_eq!(hints.without_prompt().purpose(), expected);
+            let more = hints.with_additional_candidates(&["Acme".into()], &[]);
+            assert_eq!(more.purpose(), expected);
+        }
     }
 }
 

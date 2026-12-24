@@ -4,7 +4,6 @@
   "title": "Minutes Workspace Live Session Metadata (v1)",
   "description": "Schema for live/session.json inside a Minutes Harness Workspace (RFC 0009).",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "schema_version",
     "session_id",
@@ -52,7 +51,6 @@
     },
     "files": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "transcript_jsonl",
         "transcript_md",

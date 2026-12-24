@@ -71,6 +71,8 @@ def main():
             ready = obj
         elif obj.get("event") == "flush_done":
             flush_done = obj
+        elif obj.get("event") == "progress":
+            continue
         else:
             segments.append(obj)
     rc = proc.wait()

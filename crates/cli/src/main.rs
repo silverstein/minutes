@@ -5618,6 +5618,26 @@ struct ConsistencyWithWikiReport {
     wiki_provenance: minutes_core::wiki_lint::WikiLintReport,
 }
 
+fn format_wiki_provenance_header(wiki: &minutes_core::wiki_lint::WikiLintReport) -> String {
+    let mut header = format!(
+        "Wiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
+        wiki.files_scanned,
+        wiki.citations_verified,
+        wiki.citations_found,
+        wiki.errors,
+        wiki.warnings,
+        wiki.infos
+    );
+    if wiki.scan_truncated {
+        header.push_str(&format!(
+            "\n  Incomplete: a scan limit was reached. Checked against the {} newest meeting(s) \
+             ({} wiki file(s) skipped).",
+            wiki.meetings_indexed, wiki.files_skipped
+        ));
+    }
+    header
+}
+
 fn cmd_consistency(
     owner: Option<&str>,
     stale_after_days: i64,
@@ -5705,15 +5725,7 @@ fn cmd_consistency(
         .is_some_and(minutes_core::wiki_lint::WikiLintReport::has_errors);
 
     if let Some(wiki) = wiki_report {
-        eprintln!(
-            "\nWiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
-            wiki.files_scanned,
-            wiki.citations_verified,
-            wiki.citations_found,
-            wiki.errors,
-            wiki.warnings,
-            wiki.infos
-        );
+        eprintln!("\n{}", format_wiki_provenance_header(&wiki));
         for finding in &wiki.findings {
             let sev = match finding.severity {
                 minutes_core::wiki_lint::WikiLintSeverity::Error => "ERROR",
@@ -9312,6 +9324,25 @@ fn cmd_setup_demo() -> Result<()> {
     Ok(())
 }
 
+/// Whether the model at `dest` is the pinned one. A file with another hash (an
+/// interrupted or corrupted download) is removed so it can be downloaded again.
+fn keep_verified_model(dest: &Path, expected_sha256: &str) -> Result<bool> {
+    if !dest.exists() {
+        return Ok(false);
+    }
+    let verified = minutes_core::audio_enhance::verify_sha256(dest, expected_sha256)
+        .with_context(|| format!("could not check {}", dest.display()))?;
+    if !verified {
+        eprintln!(
+            "Existing {} failed checksum verification; removing and re-downloading.",
+            dest.display()
+        );
+        std::fs::remove_file(dest)
+            .with_context(|| format!("could not remove {}", dest.display()))?;
+    }
+    Ok(verified)
+}
+
 fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
     use minutes_core::diarize;
     use minutes_core::streaming_diarize;
@@ -9321,10 +9352,10 @@ fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
         let model_dir = &config.diarization.model_path;
         std::fs::create_dir_all(model_dir)?;
         let dest = model_dir.join(streaming_diarize::SORTFORMER_LL_FILENAME);
-        if dest.exists() {
+        if keep_verified_model(&dest, streaming_diarize::SORTFORMER_LL_SHA256)? {
             let size = std::fs::metadata(&dest)?.len();
             eprintln!(
-                "Already downloaded: {} ({:.1} MB)",
+                "Already downloaded and verified: {} ({:.1} MB)",
                 streaming_diarize::SORTFORMER_LL_FILENAME,
                 size as f64 / 1_048_576.0
             );
@@ -9477,9 +9508,7 @@ fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
 
     for (filename, url, expected_sha256, label) in files {
         let dest = model_dir.join(filename);
-        let already_valid =
-            dest.is_file() && audio_enhance::verify_sha256(&dest, expected_sha256).unwrap_or(false);
-        if already_valid {
+        if keep_verified_model(&dest, expected_sha256)? {
             let size = std::fs::metadata(&dest)?.len();
             eprintln!(
                 "Already downloaded and verified: {} ({:.2} MB)",
@@ -9487,13 +9516,6 @@ fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
                 size as f64 / 1_048_576.0
             );
             continue;
-        }
-        if dest.exists() {
-            eprintln!(
-                "Existing {} failed checksum verification; removing and re-downloading.",
-                filename
-            );
-            let _ = std::fs::remove_file(&dest);
         }
         eprintln!("Downloading {} ...", label);
         download_file(url, &dest)?;
@@ -15389,6 +15411,47 @@ life (qmd://life/)
 
         assert!(active, "the active-engine path must still issue stop");
         assert_eq!(order.borrow().as_slice(), ["stop", "status"]);
+    }
+
+    #[test]
+    fn an_existing_model_is_kept_only_when_its_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.onnx");
+        // SHA-256 of "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(!keep_verified_model(&model, abc).unwrap());
+        std::fs::write(&model, "abc").unwrap();
+        assert!(keep_verified_model(&model, abc).unwrap());
+        assert!(model.exists());
+        std::fs::write(&model, "ab").unwrap();
+        assert!(!keep_verified_model(&model, abc).unwrap());
+        assert!(
+            !model.exists(),
+            "a broken download must not block a new one"
+        );
+    }
+
+    #[test]
+    fn wiki_header_says_when_the_scan_was_incomplete() {
+        let mut wiki = minutes_core::wiki_lint::WikiLintReport {
+            wiki_root: PathBuf::new(),
+            meetings_dir: PathBuf::new(),
+            files_scanned: 3,
+            files_skipped: 0,
+            meetings_indexed: 4000,
+            scan_truncated: false,
+            citations_found: 2,
+            citations_verified: 2,
+            errors: 0,
+            warnings: 0,
+            infos: 0,
+            findings: Vec::new(),
+        };
+        assert!(!format_wiki_provenance_header(&wiki).contains("Incomplete"));
+        wiki.scan_truncated = true;
+        let header = format_wiki_provenance_header(&wiki);
+        assert!(header.contains("Incomplete"), "{header}");
+        assert!(header.contains("4000 newest"), "{header}");
     }
 
     #[test]
@@ -21706,6 +21769,9 @@ struct ClipCliArgs {
 }
 
 fn format_doubt_report_text(report: &minutes_core::acoustic_doubt::DoubtReport) -> String {
+    if let Some(note) = &report.not_analyzed {
+        return note.clone();
+    }
     if report.spans.is_empty() {
         return format!(
             "No high-stakes acoustic doubts found across {} segment(s).",

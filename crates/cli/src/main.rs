@@ -2931,6 +2931,19 @@ fn main() -> Result<()> {
             Some(RoomCliAction::Corrections { action }) => {
                 room::cmd_room_corrections(action, &config)
             }
+            Some(RoomCliAction::List { ttl_hours, json }) => {
+                room::cmd_room_list(ttl_hours, json || args.json, &config)
+            }
+            Some(RoomCliAction::Prune {
+                ttl_hours,
+                dry_run,
+                json,
+            }) => room::cmd_room_prune(
+                ttl_hours,
+                dry_run || args.dry_run,
+                json || args.json,
+                &config,
+            ),
             None => room::cmd_room(
                 room::RoomArgs {
                     host: room::HostSelection::parse(&args.host)?,
@@ -21736,6 +21749,27 @@ enum RoomCliAction {
     Corrections {
         #[command(subcommand)]
         action: room::CorrectionsAction,
+    },
+    /// List preserved or stale Scoped Rooms under `~/.minutes/scoped-rooms/`
+    List {
+        /// Age threshold in hours before a room is marked stale
+        #[arg(long, default_value_t = minutes_core::scoped_room::DEFAULT_SCOPED_ROOM_TTL_HOURS)]
+        ttl_hours: u64,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune expired Scoped Rooms older than `--ttl-hours`
+    Prune {
+        /// Age threshold in hours before a room is eligible for removal
+        #[arg(long, default_value_t = minutes_core::scoped_room::DEFAULT_SCOPED_ROOM_TTL_HOURS)]
+        ttl_hours: u64,
+        /// Show which rooms would be removed without deleting them
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 

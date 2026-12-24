@@ -4709,6 +4709,15 @@ fn read_since_line_from_path(
     path: &Path,
     since_line: usize,
 ) -> Result<Vec<TranscriptLine>, MinutesError> {
+    let events_path = crate::events::active_events_path();
+    read_since_line_with_events(path, &events_path, since_line)
+}
+
+fn read_since_line_with_events(
+    path: &Path,
+    events_path: &Path,
+    since_line: usize,
+) -> Result<Vec<TranscriptLine>, MinutesError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -4716,6 +4725,7 @@ fn read_since_line_from_path(
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut lines = Vec::new();
+    let mut earliest_ts: Option<DateTime<Local>> = None;
 
     for line_result in reader.lines() {
         let line_str = match line_result {
@@ -4730,15 +4740,48 @@ fn read_since_line_from_path(
             continue;
         }
         match serde_json::from_str::<TranscriptLine>(&line_str) {
-            Ok(tl) if tl.line > since_line => lines.push(tl),
-            Ok(_) => {} // before cursor
+            Ok(tl) => {
+                if earliest_ts.is_none() {
+                    earliest_ts = Some(tl.ts);
+                }
+                if tl.line > since_line {
+                    lines.push(tl);
+                }
+            }
             Err(e) => {
                 tracing::warn!("skipping malformed JSONL line: {}", e);
             }
         }
     }
 
+    if !lines.is_empty() {
+        apply_live_speaker_backfills(&mut lines, path, events_path, earliest_ts);
+    }
+
     Ok(lines)
+}
+
+fn apply_live_speaker_backfills(
+    lines: &mut [TranscriptLine],
+    transcript_path: &Path,
+    events_path: &Path,
+    earliest_ts: Option<DateTime<Local>>,
+) {
+    let backfills =
+        crate::events::load_live_speaker_backfills(events_path, transcript_path, earliest_ts);
+    if backfills.is_empty() {
+        return;
+    }
+    let mut by_key: std::collections::HashMap<(usize, u64, u64), String> =
+        std::collections::HashMap::with_capacity(backfills.len());
+    for bf in backfills {
+        by_key.insert((bf.line, bf.offset_ms, bf.duration_ms), bf.speaker);
+    }
+    for tl in lines.iter_mut() {
+        if let Some(speaker) = by_key.get(&(tl.line, tl.offset_ms, tl.duration_ms)) {
+            tl.speaker = Some(speaker.clone());
+        }
+    }
 }
 
 /// Read transcript lines from the last N milliseconds (wall clock time).
@@ -5287,6 +5330,79 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].line, 4);
         assert_eq!(lines[1].line, 5);
+    }
+
+    #[test]
+    fn read_since_line_overlays_live_speaker_assigned_without_cross_session_bleed() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript_path = dir.path().join("live-transcript.jsonl");
+        let events_path = dir.path().join("events.jsonl");
+        let now = Local::now();
+
+        let line1 = TranscriptLine {
+            line: 1,
+            ts: now,
+            offset_ms: 1000,
+            duration_ms: 2500,
+            text: "First utterance".into(),
+            speaker: None,
+        };
+        let line2 = TranscriptLine {
+            line: 2,
+            ts: now,
+            offset_ms: 4000,
+            duration_ms: 1800,
+            text: "Second utterance".into(),
+            speaker: Some("Mat".into()),
+        };
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&line1).unwrap(),
+                serde_json::to_string(&line2).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // Stale event from an hour ago must be ignored even if line/offset match.
+        let mut stale =
+            crate::events::EventEnvelope::new(crate::events::MinutesEvent::LiveSpeakerAssigned {
+                session_id: Some("old-session".into()),
+                source: "recording-sidecar".into(),
+                transcript_path: transcript_path.display().to_string(),
+                line: 2,
+                speaker: "STALE_SPEAKER".into(),
+                offset_ms: 4000,
+                duration_ms: 1800,
+            });
+        stale.timestamp = now - chrono::Duration::hours(1);
+
+        // Current-session backfill for line 1 must apply cleanly.
+        let fresh =
+            crate::events::EventEnvelope::new(crate::events::MinutesEvent::LiveSpeakerAssigned {
+                session_id: Some("cur-session".into()),
+                source: "recording-sidecar".into(),
+                transcript_path: transcript_path.display().to_string(),
+                line: 1,
+                speaker: "SPEAKER_1".into(),
+                offset_ms: 1000,
+                duration_ms: 2500,
+            });
+        std::fs::write(
+            &events_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&stale).unwrap(),
+                serde_json::to_string(&fresh).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let read = read_since_line_with_events(&transcript_path, &events_path, 0).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].speaker.as_deref(), Some("SPEAKER_1"));
+        assert_eq!(read[1].speaker.as_deref(), Some("Mat"));
     }
 
     #[test]

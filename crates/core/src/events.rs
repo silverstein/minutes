@@ -425,6 +425,90 @@ fn events_path() -> PathBuf {
     Config::minutes_dir().join("events.jsonl")
 }
 
+/// Active event log path (`~/.minutes/events.jsonl`).
+pub(crate) fn active_events_path() -> PathBuf {
+    events_path()
+}
+
+/// Resolved `live.speaker.assigned` backfill read from `events.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveSpeakerBackfill {
+    pub line: usize,
+    pub offset_ms: u64,
+    pub duration_ms: u64,
+    pub speaker: String,
+}
+
+fn normalized_transcript_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Scan `events_path` for `live.speaker.assigned` events matching `transcript_path`.
+///
+/// Uses a fast line-level substring pre-filter so non-diarization events are
+/// skipped without JSON parsing. When `earliest_ts` is supplied, events older
+/// than `earliest_ts - 2s` are ignored so prior sessions that wrote to the same
+/// `live-transcript.jsonl` path never bleed into a newer session.
+pub(crate) fn load_live_speaker_backfills(
+    events_path: &Path,
+    transcript_path: &Path,
+    earliest_ts: Option<DateTime<Local>>,
+) -> Vec<LiveSpeakerBackfill> {
+    let Ok(file) = std::fs::File::open(events_path) else {
+        return Vec::new();
+    };
+    let target_norm = normalized_transcript_path(transcript_path);
+    let target_raw = transcript_path.to_path_buf();
+    let cutoff = earliest_ts.map(|ts| ts - chrono::Duration::seconds(2));
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+
+    for line_result in reader.lines() {
+        let Ok(line_str) = line_result else {
+            continue;
+        };
+        if !line_str.contains("live.speaker.assigned") {
+            continue;
+        }
+        let Ok(envelope) = serde_json::from_str::<EventEnvelope>(&line_str) else {
+            continue;
+        };
+        if let Some(min_ts) = cutoff {
+            if envelope.timestamp < min_ts {
+                continue;
+            }
+        }
+        if let MinutesEvent::LiveSpeakerAssigned {
+            transcript_path: ev_path,
+            line,
+            speaker,
+            offset_ms,
+            duration_ms,
+            ..
+        } = envelope.event
+        {
+            let trimmed = speaker.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ev_path_buf = PathBuf::from(&ev_path);
+            let matches_path = ev_path_buf == target_raw
+                || ev_path_buf == target_norm
+                || normalized_transcript_path(&ev_path_buf) == target_norm;
+            if matches_path {
+                out.push(LiveSpeakerBackfill {
+                    line,
+                    offset_ms,
+                    duration_ms,
+                    speaker: trimmed.to_string(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
 fn events_lock_path() -> PathBuf {
     Config::minutes_dir().join("events.lock")
 }

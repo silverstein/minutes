@@ -455,6 +455,66 @@ pub enum CorrectionsAction {
     },
 }
 
+/// List preserved/active Scoped Rooms under `~/.minutes/scoped-rooms/`.
+pub fn cmd_room_list(ttl_hours: u64, json: bool, config: &Config) -> Result<()> {
+    let exporter = ScopedRoomExporter::for_config(config);
+    let ttl = std::time::Duration::from_secs(ttl_hours.saturating_mul(3600));
+    let rooms = exporter.list_rooms(ttl)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rooms)?);
+        return Ok(());
+    }
+    if rooms.is_empty() {
+        println!("No scoped rooms found.");
+        return Ok(());
+    }
+    for room in rooms {
+        let mode = room
+            .mode
+            .map(|m| m.as_str())
+            .unwrap_or(if room.has_manifest {
+                "unknown"
+            } else {
+                "partial"
+            });
+        let status = if room.stale { "stale" } else { "fresh" };
+        println!(
+            "{}  [{} | {} | {}m old]  {}",
+            room.room_id,
+            mode,
+            status,
+            room.age_secs / 60,
+            room.root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Remove stale Scoped Rooms older than `ttl_hours`.
+pub fn cmd_room_prune(ttl_hours: u64, dry_run: bool, json: bool, config: &Config) -> Result<()> {
+    let exporter = ScopedRoomExporter::for_config(config);
+    let ttl = std::time::Duration::from_secs(ttl_hours.saturating_mul(3600));
+    let report = exporter.prune_expired_rooms(ttl, dry_run)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let verb = if dry_run { "Would remove" } else { "Removed" };
+    println!(
+        "{verb} {} stale scoped room(s); kept {} (TTL: {}h).",
+        report.removed_ids.len(),
+        report.kept_ids.len(),
+        ttl_hours
+    );
+    for id in &report.removed_ids {
+        println!("  - {id}");
+    }
+    for (id, err) in &report.failed_ids {
+        eprintln!("  ! failed to remove {id}: {err}");
+    }
+    Ok(())
+}
+
 /// Run a corrections action against the default workspace's active session.
 pub fn cmd_room_corrections(action: CorrectionsAction, config: &Config) -> Result<()> {
     use std::io::Write as _;

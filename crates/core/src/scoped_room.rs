@@ -67,6 +67,10 @@ const MAX_CORPUS_SCAN_FILES: usize = 2_000;
 const MAX_CORPUS_SCAN_DEPTH: usize = 4;
 /// Maximum room ID length.
 const MAX_ROOM_ID_LEN: usize = 64;
+/// Default age threshold (hours) before a preserved/stale Scoped Room is eligible for pruning.
+pub const DEFAULT_SCOPED_ROOM_TTL_HOURS: u64 = 24;
+/// Maximum room directories inspected during listing/pruning.
+const MAX_SCOPED_ROOM_LIST_ENTRIES: usize = 500;
 
 static ROOM_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -289,6 +293,30 @@ pub struct SandboxLaunchPlan {
     pub profile_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_text: Option<String>,
+}
+
+/// Summary of an existing Scoped Room directory under `rooms_root`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScopedRoomSummary {
+    pub room_id: String,
+    pub root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RoomMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<DateTime<Local>>,
+    pub age_secs: u64,
+    pub stale: bool,
+    pub has_manifest: bool,
+}
+
+/// Result of pruning expired Scoped Rooms under `rooms_root`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ScopedRoomPruneReport {
+    pub dry_run: bool,
+    pub ttl_secs: u64,
+    pub removed_ids: Vec<String>,
+    pub kept_ids: Vec<String>,
+    pub failed_ids: Vec<(String, String)>,
 }
 
 /// Capability-bound exporter that constructs isolated [`ScopedRoom`]s.
@@ -549,6 +577,127 @@ impl ScopedRoomExporter {
             extra_read_paths,
             allow_env,
         })
+    }
+
+    /// List materialized Scoped Room directories under `rooms_root`, marking
+    /// rooms whose age meets or exceeds `ttl` as `stale`.
+    ///
+    /// Symlinks and non-directory entries under `rooms_root` are skipped without
+    /// ever being followed.
+    pub fn list_rooms(
+        &self,
+        ttl: std::time::Duration,
+    ) -> Result<Vec<ScopedRoomSummary>, ScopedRoomError> {
+        if !self.rooms_root.exists() {
+            return Ok(Vec::new());
+        }
+        let read_dir = fs::read_dir(&self.rooms_root).map_err(|source| ScopedRoomError::Io {
+            path: self.rooms_root.clone(),
+            source,
+        })?;
+        let now = Local::now();
+        let now_sys = std::time::SystemTime::now();
+        let ttl_secs = ttl.as_secs();
+        let mut summaries = Vec::new();
+
+        for entry_result in read_dir.take(MAX_SCOPED_ROOM_LIST_ENTRIES) {
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            let room_id = entry.file_name().to_string_lossy().into_owned();
+            let manifest_path = path.join("evidence").join("manifest.json");
+            let parsed_manifest = read_bound_utf8_file(&path, &manifest_path)
+                .ok()
+                .and_then(|snap| serde_json::from_str::<ScopedRoomManifest>(&snap.content).ok());
+
+            let (mode, exported_at, has_manifest, age_secs) = match parsed_manifest {
+                Some(manifest) => {
+                    let age = now
+                        .signed_duration_since(manifest.exported_at)
+                        .num_seconds()
+                        .max(0) as u64;
+                    (Some(manifest.mode), Some(manifest.exported_at), true, age)
+                }
+                None => {
+                    let modified = meta.modified().ok();
+                    let age = modified
+                        .and_then(|ts| now_sys.duration_since(ts).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let exported = modified.map(DateTime::<Local>::from);
+                    (None, exported, false, age)
+                }
+            };
+
+            summaries.push(ScopedRoomSummary {
+                room_id,
+                root: path,
+                mode,
+                exported_at,
+                age_secs,
+                stale: age_secs >= ttl_secs,
+                has_manifest,
+            });
+        }
+
+        summaries.sort_by(|a, b| {
+            a.age_secs
+                .cmp(&b.age_secs)
+                .then_with(|| a.room_id.cmp(&b.room_id))
+        });
+        Ok(summaries)
+    }
+
+    /// Remove stale Scoped Room directories whose age meets or exceeds `ttl`.
+    ///
+    /// When `dry_run` is `true`, reports candidate rooms in `removed_ids`
+    /// without deleting anything. Symlinks are never followed or removed.
+    pub fn prune_expired_rooms(
+        &self,
+        ttl: std::time::Duration,
+        dry_run: bool,
+    ) -> Result<ScopedRoomPruneReport, ScopedRoomError> {
+        let rooms = self.list_rooms(ttl)?;
+        let mut report = ScopedRoomPruneReport {
+            dry_run,
+            ttl_secs: ttl.as_secs(),
+            ..ScopedRoomPruneReport::default()
+        };
+
+        for room in rooms {
+            if !room.stale {
+                report.kept_ids.push(room.room_id);
+                continue;
+            }
+            if dry_run {
+                report.removed_ids.push(room.room_id);
+                continue;
+            }
+            // Re-verify non-symlink directory right before removal.
+            match fs::symlink_metadata(&room.root) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {
+                    match remove_room_tree(&room.root) {
+                        Ok(()) => report.removed_ids.push(room.room_id),
+                        Err(err) => report.failed_ids.push((room.room_id, err.to_string())),
+                    }
+                }
+                Ok(_) => {
+                    report.kept_ids.push(room.room_id);
+                }
+                Err(err) => {
+                    report.failed_ids.push((room.room_id, err.to_string()));
+                }
+            }
+        }
+
+        Ok(report)
     }
 }
 
@@ -862,13 +1011,16 @@ pub fn render_macos_seatbelt_profile(
     let mut lines = vec![
         "(version 1)".to_string(),
         "(deny default)".to_string(),
+        // `system.sb` already grants minimal core OS Mach lookups (logd,
+        // cfprefsd, opendirectoryd, trustd, runningboard) while denying
+        // clipboard (`com.apple.pasteboard.1`), Keychain, and AppleEvents.
+        // Never grant blanket `(allow mach-lookup)`.
         "(import \"system.sb\")".to_string(),
         "(allow process-exec)".to_string(),
         "(allow process-fork)".to_string(),
         "(allow process-info* (target self))".to_string(),
         "(allow signal (target self))".to_string(),
         "(allow sysctl-read)".to_string(),
-        "(allow mach-lookup)".to_string(),
         "(allow file-map-executable)".to_string(),
         "(allow file-read-metadata)".to_string(),
         "(allow file-read*".to_string(),
@@ -923,6 +1075,24 @@ pub fn render_macos_seatbelt_profile(
     lines.push(")".to_string());
 
     if room.manifest.allow_network {
+        // Explicit DNS, network reachability, and TLS certificate-trust Mach
+        // services needed for outbound HTTPS without opening pasteboard,
+        // Keychain, or arbitrary user-session XPC services.
+        lines.push("(allow mach-lookup".to_string());
+        for service in [
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+            "com.apple.SystemConfiguration.SCNetworkReachability",
+            "com.apple.dnssd.service",
+            "com.apple.networkd",
+            "com.apple.nehelper",
+            "com.apple.cfnetwork.cfnetworkagent",
+            "com.apple.TrustEvaluationAgent",
+            "com.apple.ocspd",
+        ] {
+            lines.push(format!("    (global-name \"{service}\")"));
+        }
+        lines.push(")".to_string());
         // Outbound IP + macOS system DNS resolver socket only; all other local
         // Unix control sockets remain denied by `(deny default)`.
         lines.push("(allow network-outbound (remote ip))".to_string());
@@ -1917,6 +2087,9 @@ mod tests {
             let sb_offline = render_macos_seatbelt_profile(&offline, None).unwrap();
             assert!(sb_offline.contains("(deny default)"));
             assert!(sb_offline.contains("(import \"system.sb\")"));
+            assert!(!sb_offline.contains("(allow mach-lookup)"));
+            assert!(!sb_offline.contains("com.apple.pasteboard"));
+            assert!(!sb_offline.contains("com.apple.TrustEvaluationAgent"));
             assert!(!sb_offline.contains("network-outbound"));
             assert!(!sb_offline.contains("mDNSResponder"));
             let deny_idx = sb_offline.find("(deny file-read*").unwrap();
@@ -1963,6 +2136,9 @@ mod tests {
         #[cfg(unix)]
         {
             let sb_online = render_macos_seatbelt_profile(&online, None).unwrap();
+            assert!(!sb_online.contains("(allow mach-lookup)"));
+            assert!(!sb_online.contains("com.apple.pasteboard"));
+            assert!(sb_online.contains("(global-name \"com.apple.TrustEvaluationAgent\")"));
             assert!(sb_online.contains("(allow network-outbound (remote ip))"));
             assert!(sb_online.contains("/private/var/run/mDNSResponder"));
             assert!(!sb_online.contains("local unix"));
@@ -2476,5 +2652,123 @@ mod tests {
 
         room.cleanup().unwrap();
         assert_outside_untouched(&dir, &script);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_blocks_pbpaste_clipboard_reads() {
+        let fx = fixture();
+        for (room_id, allow_network) in [("no-paste-off", false), ("no-paste-net", true)] {
+            let room = plain_room(&fx, room_id, allow_network);
+            let plan = room
+                .prepare_launch_for_backend(
+                    IsolationBackend::MacosSeatbelt,
+                    &["/usr/bin/pbpaste".into()],
+                )
+                .unwrap();
+            let output = sandbox_command(&plan, |name| std::env::var_os(name))
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "pbpaste must fail inside macOS Scoped Room (allow_network={allow_network}); stdout={:?}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "pbpaste must not emit clipboard bytes inside macOS Scoped Room"
+            );
+            room.cleanup().unwrap();
+        }
+    }
+
+    #[test]
+    fn list_and_prune_expired_rooms_respects_ttl_and_skips_symlinks() {
+        let fx = fixture();
+        let exporter = ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false);
+
+        let fresh = exporter
+            .export(&ScopedRoomSpec {
+                room_id: Some("room-fresh".into()),
+                ..ScopedRoomSpec::default()
+            })
+            .unwrap();
+        let stale = exporter
+            .export(&ScopedRoomSpec {
+                room_id: Some("room-stale".into()),
+                ..ScopedRoomSpec::default()
+            })
+            .unwrap();
+
+        // Backdate stale room's manifest exported_at by 48 hours.
+        let manifest_path = stale.evidence_dir.join("manifest.json");
+        let mut stale_manifest = stale.manifest.clone();
+        stale_manifest.exported_at = Local::now() - chrono::Duration::hours(48);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(clippy::permissions_set_readonly_false)]
+            {
+                let mut perms = fs::metadata(&manifest_path).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&manifest_path, perms).unwrap();
+            }
+        }
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&stale_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Plant an outside directory and symlink it into rooms_root; list/prune must ignore it.
+        #[cfg(unix)]
+        let outside_dir = {
+            let dir = fx._dir.path().join("outside-keep");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("keep.txt"), "KEEP").unwrap();
+            std::os::unix::fs::symlink(&dir, fx.rooms_root.join("room-symlink")).unwrap();
+            dir
+        };
+
+        let ttl = std::time::Duration::from_secs(24 * 3600);
+        let listed = exporter.list_rooms(ttl).unwrap();
+        assert_eq!(listed.len(), 2);
+        let fresh_summary = listed.iter().find(|r| r.room_id == "room-fresh").unwrap();
+        let stale_summary = listed.iter().find(|r| r.room_id == "room-stale").unwrap();
+        assert!(!fresh_summary.stale);
+        assert!(fresh_summary.has_manifest);
+        assert!(stale_summary.stale);
+        assert!(stale_summary.age_secs >= 47 * 3600);
+
+        let dry = exporter.prune_expired_rooms(ttl, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.removed_ids, vec!["room-stale"]);
+        assert_eq!(dry.kept_ids, vec!["room-fresh"]);
+        assert!(stale.root.exists(), "dry-run must not delete stale room");
+
+        let pruned = exporter.prune_expired_rooms(ttl, false).unwrap();
+        assert!(!pruned.dry_run);
+        assert_eq!(pruned.removed_ids, vec!["room-stale"]);
+        assert_eq!(pruned.kept_ids, vec!["room-fresh"]);
+        assert!(pruned.failed_ids.is_empty());
+        assert!(!stale.root.exists(), "stale room should be removed");
+        assert!(fresh.root.exists(), "fresh room must remain");
+
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_to_string(outside_dir.join("keep.txt")).unwrap(),
+            "KEEP"
+        );
+
+        fresh.cleanup().unwrap();
     }
 }

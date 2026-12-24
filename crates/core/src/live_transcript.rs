@@ -8318,11 +8318,21 @@ mod tests {
             let (line_count, _, jsonl_path) = writer.finalize();
             assert_eq!(line_count, 3);
 
+            // Raw live-transcript.jsonl remains strictly append-only (line 3 has no inline speaker).
+            let raw_lines: Vec<TranscriptLine> = std::fs::read_to_string(&jsonl_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<TranscriptLine>(l).unwrap())
+                .collect();
+            assert_eq!(raw_lines.len(), 3);
+            assert_eq!(raw_lines[2].speaker, None);
+
+            // Reader path overlays the delayed append-only LiveSpeakerAssigned backfill.
             let lines = read_since_line_from_path(&jsonl_path, 0).unwrap();
             assert_eq!(lines.len(), 3);
             assert_eq!(lines[0].speaker.as_deref(), Some("Mat"));
             assert_eq!(lines[1].speaker.as_deref(), Some("Mat"));
-            assert_eq!(lines[2].speaker, None);
+            assert_eq!(lines[2].speaker.as_deref(), Some("SPEAKER_2"));
 
             // Verify delayed append-only LiveSpeakerAssigned event resolved line 3 -> SPEAKER_2.
             let events = crate::events::read_events(None, Some(50));

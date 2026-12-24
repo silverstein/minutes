@@ -2709,6 +2709,9 @@ mod tests {
         let manifest_path = stale.evidence_dir.join("manifest.json");
         let mut stale_manifest = stale.manifest.clone();
         stale_manifest.exported_at = Local::now() - chrono::Duration::hours(48);
+        let mut perms = fs::metadata(&manifest_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&manifest_path, perms).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

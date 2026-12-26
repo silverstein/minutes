@@ -538,6 +538,9 @@ impl CapturePlan {
                 }
                 crate::system_audio_backend::CaptureBackendKind::CoreAudioTap
                 | crate::system_audio_backend::CaptureBackendKind::PocketStation => true,
+                crate::system_audio_backend::CaptureBackendKind::WasapiLoopback => {
+                    windows_plays_to_an_output()
+                }
             },
         }
     }
@@ -556,6 +559,17 @@ fn is_system_audio_route(host: &cpal::Host, name: &str) -> bool {
         return false;
     };
     device.supports_output()
+}
+
+/// Whether WASAPI loopback has a device to record.
+#[cfg(all(target_os = "windows", feature = "streaming"))]
+fn windows_plays_to_an_output() -> bool {
+    crate::wasapi_loopback::followed_output_name().is_some()
+}
+
+#[cfg(not(all(target_os = "windows", feature = "streaming")))]
+fn windows_plays_to_an_output() -> bool {
+    false
 }
 
 const MISSING_DUAL_SOURCE_LOOPBACK_MESSAGE: &str =
@@ -626,7 +640,8 @@ fn resolve_capture_plan(config: &Config) -> Result<CapturePlan, CaptureError> {
 }
 
 pub fn resolve_system_audio_probe_device(config: &Config) -> Result<Option<String>, String> {
-    let capture_backend = crate::system_audio_backend::configured_capture_backend(config)?;
+    // A backend that this system does not have is an error with no call source as well.
+    crate::system_audio_backend::capture_backend_for_source(config, "")?;
     let Some(call_override) = config
         .recording
         .sources
@@ -637,6 +652,8 @@ pub fn resolve_system_audio_probe_device(config: &Config) -> Result<Option<Strin
     else {
         return Ok(None);
     };
+    let capture_backend =
+        crate::system_audio_backend::capture_backend_for_source(config, call_override)?;
 
     if capture_backend == crate::system_audio_backend::CaptureBackendKind::CoreAudioTap {
         if crate::system_audio_backend::core_audio_tap_source_is_supported(call_override) {
@@ -659,6 +676,17 @@ pub fn resolve_system_audio_probe_device(config: &Config) -> Result<Option<Strin
             );
         }
         return Ok(Some(call_override.to_string()));
+    }
+
+    if capture_backend == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback {
+        if crate::system_audio_backend::wasapi_loopback_source_is_supported(call_override) {
+            return Ok(Some(
+                crate::system_audio_backend::WASAPI_LOOPBACK_CAPTURE_BACKEND.to_string(),
+            ));
+        }
+        return Err(crate::system_audio_backend::wasapi_loopback_source_error(
+            call_override,
+        ));
     }
 
     if call_override.eq_ignore_ascii_case("auto") {
@@ -699,8 +727,9 @@ fn resolve_capture_plan_with_host(
     #[cfg(feature = "streaming")]
     if let Some(call_override) = call_override {
         let (_, voice_name) = select_device_with_override(host, voice_override.as_deref())?;
-        let capture_backend = crate::system_audio_backend::configured_capture_backend(config)
-            .map_err(|error| CaptureError::Io(std::io::Error::other(error)))?;
+        let capture_backend =
+            crate::system_audio_backend::capture_backend_for_source(config, call_override)
+                .map_err(|error| CaptureError::Io(std::io::Error::other(error)))?;
         if capture_backend == crate::system_audio_backend::CaptureBackendKind::CoreAudioTap {
             if !crate::system_audio_backend::core_audio_tap_source_is_supported(call_override) {
                 return Err(CaptureError::Io(std::io::Error::other(format!(
@@ -728,6 +757,20 @@ fn resolve_capture_plan_with_host(
                 voice_device_name: voice_name,
                 call_override: call_override.to_string(),
                 call_device_name: format!("PocketStation application: {call_override}"),
+                call_capture_backend: capture_backend,
+            }));
+        }
+        if capture_backend == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback {
+            if !crate::system_audio_backend::wasapi_loopback_source_is_supported(call_override) {
+                return Err(CaptureError::Io(std::io::Error::other(
+                    crate::system_audio_backend::wasapi_loopback_source_error(call_override),
+                )));
+            }
+            return Ok(CapturePlan::Dual(DualCapturePlan {
+                voice_override,
+                voice_device_name: voice_name,
+                call_override: crate::system_audio_backend::WASAPI_LOOPBACK_CAPTURE_BACKEND.into(),
+                call_device_name: crate::system_audio_backend::WASAPI_LOOPBACK_ROUTE_NAME.into(),
                 call_capture_backend: capture_backend,
             }));
         }
@@ -954,14 +997,15 @@ impl CaptureWriteQueue {
     }
 }
 
-// CoreAudio driver teardown can block inside AudioOutputUnitStop. Keep the
-// exact stream on a retiring worker and block another in-process capture until
-// it retires, instead of holding WAV finalization hostage to OS teardown.
-#[cfg(target_os = "macos")]
+// CoreAudio driver teardown can block inside AudioOutputUnitStop, and a Windows
+// driver can hang in the same way. Keep the exact stream on a retiring worker and
+// block another in-process capture until it retires, instead of holding WAV
+// finalization hostage to OS teardown.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 static INPUT_SHUTDOWNS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
     std::sync::LazyLock::new(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn retire_resource_with_timeout<T: Send + 'static>(
     resource: T,
     pending: Arc<std::sync::atomic::AtomicUsize>,
@@ -988,14 +1032,20 @@ fn retire_resource_with_timeout<T: Send + 'static>(
     worker.join().is_ok()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn retire_capture_resource<T: Send + 'static>(resource: T) {
     if !retire_resource_with_timeout(
         resource,
         Arc::clone(&INPUT_SHUTDOWNS),
         std::time::Duration::from_secs(2),
     ) {
-        let message = "Audio capture has stopped, but the input device is still shutting down. Another recording in this process must wait for the device to finish.";
+        // On Windows this can also be a microphone that is replaced while the recording
+        // goes on.
+        let message = if cfg!(target_os = "windows") {
+            "An audio device is still shutting down. Another recording in this process must wait for the device to finish."
+        } else {
+            "Audio capture has stopped, but the input device is still shutting down. Another recording in this process must wait for the device to finish."
+        };
         eprintln!("[minutes] {message}");
         tracing::warn!("{message}");
         crate::logging::append_log(&serde_json::json!({
@@ -1006,7 +1056,7 @@ fn retire_capture_resource<T: Send + 'static>(resource: T) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn retire_capture_resource<T>(resource: T) {
     drop(resource);
 }
@@ -1501,6 +1551,17 @@ const STEM_CORRUPTION_NONZERO_RATIO: f64 = 0.25;
 #[cfg(feature = "streaming")]
 type StemContentReport = [(&'static str, StemContent); 2];
 
+/// Whether exact zeros in this stem mean that the capture was corrupted.
+#[cfg(feature = "streaming")]
+fn zeros_mean_corruption(
+    source: &str,
+    call_backend: crate::system_audio_backend::CaptureBackendKind,
+) -> bool {
+    // Loopback has no input noise: Windows plays exact zeros between speakers.
+    source != "system"
+        || call_backend != crate::system_audio_backend::CaptureBackendKind::WasapiLoopback
+}
+
 #[cfg(feature = "streaming")]
 impl StemContent {
     fn record_sample(&mut self, sample: i16) {
@@ -1779,6 +1840,33 @@ impl DualSourceSlots {
         self.next_slot = Some(slot);
         Ok(())
     }
+}
+
+/// Say it in the terminal and in the log file. The desktop app has only the log file.
+/// A trace would show the message in the terminal a second time.
+#[cfg(feature = "streaming")]
+pub(crate) fn report_call_capture(level: &str, step: &str, message: &str) {
+    eprintln!("[minutes] {message}");
+    crate::logging::append_log(&serde_json::json!({
+        "ts": chrono::Local::now().to_rfc3339(),
+        "level": level,
+        "step": step,
+        "message": message,
+    }))
+    .ok();
+}
+
+/// Whether the call side of a finished recording holds nothing at all.
+#[cfg(feature = "streaming")]
+fn call_side_is_empty(
+    source: &str,
+    call_backend: crate::system_audio_backend::CaptureBackendKind,
+    content: &StemContent,
+) -> bool {
+    source == "system"
+        && call_backend == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback
+        && content.written > 0
+        && content.nonzero == 0
 }
 
 #[cfg(feature = "streaming")]
@@ -2081,7 +2169,15 @@ fn record_to_wav_dual_source(
     // budget error hours later in another subsystem, about audio that was by
     // then unrecoverable.
     for (source, content) in stem_contents {
-        if content.looks_zero_stuffed() {
+        if call_side_is_empty(source, plan.call_capture_backend, &content) {
+            report_call_capture(
+                "warn",
+                "system_audio_never_heard",
+                "WARNING: the call side of this recording is completely silent. Windows played nothing on the default output or on the default communications device. If you heard the other side, the call app plays on another device: choose the default device in its audio settings.",
+            );
+        }
+        if content.looks_zero_stuffed() && zeros_mean_corruption(source, plan.call_capture_backend)
+        {
             let percent = content.nonzero_ratio().unwrap_or(0.0) * 100.0;
             eprintln!(
                 "[minutes] WARNING: the {source} stem is {percent:.1}% audio and the rest exact silence. That is the signature of a corrupted capture, not a quiet room. Keep the recording and report it."
@@ -2254,7 +2350,7 @@ pub fn record_to_wav_with_lifecycle(
 ) -> Result<(), CaptureError> {
     use cpal::traits::DeviceTrait;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if INPUT_SHUTDOWNS.load(Ordering::Acquire) != 0 {
         return Err(CaptureError::CaptureOwnerBusy);
     }
@@ -3358,6 +3454,16 @@ fn infer_recording_intent(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+const MICROPHONE_ONLY_CALL_HINT: &str = "To record both sides, use the desktop app's native call capture path or choose a system-audio device like BlackHole.";
+#[cfg(target_os = "windows")]
+const MICROPHONE_ONLY_CALL_HINT: &str = "To record both sides, run `minutes record --call` or set [recording.sources] call = \"auto\". Both record what Windows plays, with no extra driver.";
+
+#[cfg(not(target_os = "windows"))]
+const MISSING_CALL_ROUTE_HINT: &str = "To record both sides, choose a loopback/system-audio device like BlackHole for the call source or use the desktop app's native call capture path.";
+#[cfg(target_os = "windows")]
+const MISSING_CALL_ROUTE_HINT: &str = "To record both sides, connect speakers or headphones, and run `minutes record --call` or set [recording.sources] call = \"auto\". Both record what Windows plays, with no extra driver.";
+
 fn evaluate_capture_preflight(
     mode: CaptureMode,
     requested_intent: Option<RecordingIntent>,
@@ -3390,7 +3496,7 @@ fn evaluate_capture_preflight(
             ));
         } else {
             blocking_reason = Some(format!(
-                "Minutes inferred a call capture, but '{}' looks like a microphone input, not a call-audio route. To record both sides, use the desktop app's native call capture path or choose a system-audio device like BlackHole. If you intentionally want mic-only capture, explicitly allow degraded call capture.",
+                "Minutes inferred a call capture, but '{}' looks like a microphone input, not a call-audio route. {MICROPHONE_ONLY_CALL_HINT} If you intentionally want mic-only capture, explicitly allow degraded call capture.",
                 input_device
             ));
             blocking_kind = Some(CapturePreflightBlockKind::CallRoute);
@@ -3474,7 +3580,7 @@ pub fn preflight_recording_with_native_call_capture(
             }
         } else if !preflight.allow_degraded {
             preflight.blocking_reason = Some(format!(
-                "Minutes inferred a call capture, but '{}' does not include a recognized system-audio route. To record both sides, choose a loopback/system-audio device like BlackHole for the call source or use the desktop app's native call capture path. If you intentionally want mic-only capture, explicitly allow degraded call capture.",
+                "Minutes inferred a call capture, but '{}' does not include a recognized system-audio route. {MISSING_CALL_ROUTE_HINT} If you intentionally want mic-only capture, explicitly allow degraded call capture.",
                 preflight.input_device
             ));
             preflight.blocking_kind = Some(CapturePreflightBlockKind::CallRoute);
@@ -3755,8 +3861,13 @@ pub fn list_devices_categorized() -> Vec<CategorizedDevice> {
 }
 
 /// Auto-detect a loopback/system-audio device for `--call` / `call = "auto"`.
-/// Returns the device name if found, None otherwise.
+/// Returns the value for `[recording.sources] call` if found, None otherwise.
+/// That is a device name, except on Windows: every output device can be recorded
+/// there, so the value is the WASAPI loopback route and no driver is needed.
 pub fn detect_loopback_device() -> Option<String> {
+    if windows_plays_to_an_output() {
+        return Some(crate::system_audio_backend::WASAPI_LOOPBACK_CAPTURE_BACKEND.into());
+    }
     let devices = list_devices_categorized();
     devices
         .into_iter()
@@ -4479,6 +4590,50 @@ mod tests {
         assert!(error.contains("application name"));
     }
 
+    #[cfg(all(target_os = "windows", feature = "streaming"))]
+    #[test]
+    fn windows_call_capture_needs_no_virtual_cable() {
+        let sources = |call: &str| crate::config::SourcesConfig {
+            voice: Some("default".into()),
+            call: Some(call.into()),
+        };
+        let mut config = Config::default();
+        config.recording.sources = Some(sources("auto"));
+        assert_eq!(
+            resolve_system_audio_probe_device(&config)
+                .unwrap()
+                .as_deref(),
+            Some("wasapi-loopback")
+        );
+
+        // A named device still wins over the automatic route.
+        config.recording.sources = Some(sources("CABLE Output"));
+        assert_eq!(
+            resolve_system_audio_probe_device(&config)
+                .unwrap()
+                .as_deref(),
+            Some("CABLE Output")
+        );
+
+        config.recording.capture_backend = "wasapi-loopback".into();
+        let error = resolve_system_audio_probe_device(&config).unwrap_err();
+        assert!(error.contains("CABLE Output"), "{error}");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn digital_silence_in_a_wasapi_loopback_stem_is_not_corruption() {
+        use crate::system_audio_backend::CaptureBackendKind::{CoreAudioTap, Cpal, WasapiLoopback};
+
+        // Nobody speaks for most of a call, and Windows then plays exact zeros.
+        assert!(!zeros_mean_corruption("system", WasapiLoopback));
+        assert!(zeros_mean_corruption("voice", WasapiLoopback));
+        for backend in [Cpal, CoreAudioTap] {
+            assert!(zeros_mean_corruption("system", backend));
+            assert!(zeros_mean_corruption("voice", backend));
+        }
+    }
+
     #[test]
     fn categorize_camo_microphone_is_not_false_positive() {
         // Critical regression test: Camo Microphone is a REAL microphone
@@ -4965,6 +5120,23 @@ mod tests {
     #[test]
     fn dual_source_restart_twice_does_not_pad_the_middle_of_either_stem() {
         assert_dual_source_restart_preserves_stems(&[400, 50, 25]);
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_call_side_with_no_sound_at_all_is_reported() {
+        use crate::system_audio_backend::CaptureBackendKind::{CoreAudioTap, WasapiLoopback};
+
+        let mut silent = StemContent::default();
+        silent.record(&[0; 1_600]);
+        let mut heard = silent;
+        heard.record(&[5]);
+        assert!(call_side_is_empty("system", WasapiLoopback, &silent));
+        assert!(!call_side_is_empty("system", WasapiLoopback, &heard));
+        assert!(!call_side_is_empty("voice", WasapiLoopback, &silent));
+        assert!(!call_side_is_empty("system", CoreAudioTap, &silent));
+        let nothing = StemContent::default();
+        assert!(!call_side_is_empty("system", WasapiLoopback, &nothing));
     }
 
     #[cfg(feature = "streaming")]

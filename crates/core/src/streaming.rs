@@ -323,7 +323,7 @@ impl Drop for AudioStream {
     }
 }
 
-fn compute_rms(samples: &[f32]) -> f32 {
+pub(crate) fn compute_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }

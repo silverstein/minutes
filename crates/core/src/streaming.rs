@@ -1,5 +1,6 @@
 use crate::error::CaptureError;
-use crate::microphone_clock::MicrophoneClock;
+use crate::microphone_clock::{chunk_time, MicrophoneClock};
+use crate::microphone_recovery::Silence;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -252,16 +253,20 @@ pub(crate) struct ClockedInput {
     pub(crate) packets: u64,
     /// When the first sample was captured.
     pub(crate) first_sample: Option<Instant>,
+    /// The silences for audio that pauses have lost. The callback writes no log.
+    lost: Vec<Silence>,
 }
 
 impl ClockedInput {
-    pub(crate) fn new(tx: Sender<AudioChunk>) -> Self {
+    /// With `grid`, the chunks begin a whole number of chunks after that time.
+    pub(crate) fn new(tx: Sender<AudioChunk>, grid: Option<Instant>) -> Self {
         Self {
-            clock: MicrophoneClock::default(),
+            clock: MicrophoneClock::new(grid),
             accumulator: ChunkAccumulator::new(),
             tx,
             packets: 0,
             first_sample: None,
+            lost: Vec::new(),
         }
     }
 
@@ -269,13 +274,18 @@ impl ClockedInput {
     pub(crate) fn push(&mut self, samples: &[f32], now: Instant) -> bool {
         self.packets += 1;
         let (clock, mut send) = self.parts();
-        clock.push(samples, now, &mut send)
+        let in_step = clock.push(samples, now, &mut send);
+        drop(send);
+        self.lost.extend(self.clock.take_lost());
+        in_step
     }
 
     /// Sends the audio that still waits after a stall, because no more will be read.
     pub(crate) fn finish(&mut self, now: Instant) {
         let (clock, mut send) = self.parts();
         clock.finish(now, &mut send);
+        drop(send);
+        self.lost.extend(self.clock.take_lost());
     }
 
     fn parts(&mut self) -> (&mut MicrophoneClock, impl FnMut(&[f32], Instant) + '_) {
@@ -295,7 +305,7 @@ impl ClockedInput {
                 let _ = tx.try_send(AudioChunk {
                     samples,
                     rms,
-                    timestamp: Instant::now(),
+                    timestamp: chunk_time(origin, index),
                     index,
                     source: SourceRole::Default,
                 });
@@ -319,6 +329,7 @@ pub struct AudioStream {
     pub device_name: String,
     /// Only for a stream that keeps to the clock.
     clocked: Option<Arc<Mutex<ClockedInput>>>,
+    device_id: Option<cpal::DeviceId>,
 }
 
 impl AudioStream {
@@ -368,16 +379,21 @@ impl AudioStream {
             sample_rate: 16000,
             device_name,
             clocked: None,
+            device_id: None,
         })
     }
 
     /// Like `start`, but silence takes the place of audio that the device lost. Use
-    /// it when another source of the recording is placed by the clock.
-    pub(crate) fn start_on_clock(device: &cpal::Device) -> Result<Self, CaptureError> {
+    /// it when another source of the recording is placed by the clock. With `grid`,
+    /// the chunks begin a whole number of chunks after that time.
+    pub(crate) fn start_on_clock(
+        device: &cpal::Device,
+        grid: Option<Instant>,
+    ) -> Result<Self, CaptureError> {
         let (tx, rx) = bounded(64);
         let stop = Arc::new(AtomicBool::new(false));
         let err_flag = Arc::new(AtomicBool::new(false));
-        let clocked = Arc::new(Mutex::new(ClockedInput::new(tx)));
+        let clocked = Arc::new(Mutex::new(ClockedInput::new(tx, grid)));
 
         let input = Arc::clone(&clocked);
         let out_of_step = Arc::clone(&err_flag);
@@ -403,12 +419,23 @@ impl AudioStream {
             sample_rate: 16000,
             device_name,
             clocked: Some(clocked),
+            device_id: cpal::traits::DeviceTrait::id(device).ok(),
         })
     }
 
-    /// The packets that arrived until now.
-    pub(crate) fn packets(&self) -> u64 {
-        self.clocked.as_ref().map_or(0, |input| lock(input).packets)
+    /// Sets the grid of a microphone that has sent nothing yet.
+    pub(crate) fn join(&self, grid: Instant) {
+        if let Some(input) = &self.clocked {
+            lock(input).clock.join(grid);
+        }
+    }
+
+    /// The silences since the last call, in place of audio that pauses have lost.
+    pub(crate) fn take_lost(&self) -> impl Iterator<Item = Silence> {
+        let lost = self.clocked.as_ref();
+        lost.map(|input| std::mem::take(&mut lock(input).lost))
+            .into_iter()
+            .flatten()
     }
 
     /// When the first sample was captured, if there is one already.
@@ -437,6 +464,28 @@ impl AudioStream {
 
 fn lock(input: &Mutex<ClockedInput>) -> MutexGuard<'_, ClockedInput> {
     input.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl crate::microphone_recovery::Microphone for AudioStream {
+    fn has_error(&self) -> bool {
+        self.has_error()
+    }
+
+    fn packets(&self) -> u64 {
+        self.clocked.as_ref().map_or(0, |input| lock(input).packets)
+    }
+
+    fn id(&self) -> Option<&cpal::DeviceId> {
+        self.device_id.as_ref()
+    }
+
+    fn name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn first_audio(&self) -> Option<Instant> {
+        self.first_sample()
+    }
 }
 
 impl Drop for AudioStream {

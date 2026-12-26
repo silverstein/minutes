@@ -5,6 +5,7 @@
 //! does not wait for it. A thread that hangs cannot be stopped, so their number has a
 //! limit.
 
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,13 @@ impl ThreadLimit {
         }
     }
 
-    fn is_full(&self) -> bool {
+    /// The next thread may start at once. Call this when another device is there.
+    pub(crate) fn forgive(&mut self) {
+        self.started = None;
+        self.pause = Self::FIRST_PAUSE;
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
         Arc::strong_count(&self.threads) > Self::FREE
     }
 
@@ -50,6 +57,24 @@ impl ThreadLimit {
         self.started = Some(now);
         Some(Arc::clone(&self.threads))
     }
+
+    /// Closes a device on a thread of its own, because that can take long as well. The
+    /// thread counts, so with too many of them no more devices are opened. It must not
+    /// wait for a permit, because an open device can keep another one from working.
+    pub(crate) fn close<T: Send + 'static>(&self, resource: T) {
+        let permit = Arc::clone(&self.threads);
+        let resource = ManuallyDrop::new(resource);
+        let spawned = std::thread::Builder::new()
+            .name("minutes-audio-close".into())
+            .spawn(move || {
+                let _permit = permit;
+                drop(ManuallyDrop::into_inner(resource));
+            });
+        if let Err(error) = spawned {
+            // The device stays open. To close it here could stop the recording.
+            tracing::warn!(%error, "no thread to close an audio device");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -57,7 +82,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_limit_opens_now_and_then() {
+    fn a_full_limit_opens_now_and_then_and_a_new_device_at_once() {
         let start = Instant::now();
         let mut limit = ThreadLimit::new();
         let mut hanging = Vec::new();
@@ -75,6 +100,8 @@ mod tests {
             .chain(every_minute)
             .collect();
         assert_eq!(times, expected);
+        limit.forgive();
+        assert!(limit.permit(start + Duration::from_secs(601)).is_some());
         // The threads ended, so the device works again.
         hanging.clear();
         for _ in 0..3 {

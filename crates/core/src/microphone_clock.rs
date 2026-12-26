@@ -6,6 +6,7 @@
 //! minute. The lost audio cannot come back. This type says how much silence must
 //! take its place, and it waits for a pause so that no word is cut.
 
+use crate::microphone_recovery::Silence;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -33,8 +34,19 @@ const ASLEEP: Duration = Duration::from_secs(10);
 /// Below this level nobody speaks. It is about -54 dBFS.
 const SILENT: f32 = 0.002;
 
-#[derive(Default)]
+/// The age of a chunk's first sample when the chunk is complete: the chunk itself
+/// and one device packet.
+pub(crate) const CHUNK_AGE: Duration = Duration::from_millis(110);
+
+/// When chunk `index` was complete on the clock, if chunk zero began at `origin`.
+pub(crate) fn chunk_time(origin: Instant, index: u64) -> Instant {
+    origin + Duration::from_millis(index * 100) + CHUNK_AGE
+}
+
 pub(crate) struct MicrophoneClock {
+    /// The first sample goes to its place in a chunk that begins a whole number of
+    /// chunks after this time. It can be set until the first sample arrives.
+    grid: Option<Instant>,
     /// When sample zero was captured, and the last callback.
     running: Option<(Instant, Instant)>,
     written: i64,
@@ -47,6 +59,8 @@ pub(crate) struct MicrophoneClock {
     /// The audio after a pause. The part that is late arrives all at once.
     held: Vec<f32>,
     waiting: Option<Waiting>,
+    /// The last silence for audio that a pause has lost.
+    lost: Option<Silence>,
 }
 
 struct Waiting {
@@ -55,9 +69,36 @@ struct Waiting {
     /// can arrive in many small steps.
     least: i64,
     least_then: i64,
+    /// When the last audio before the pause came.
+    after: Instant,
 }
 
 impl MicrophoneClock {
+    pub(crate) fn new(grid: Option<Instant>) -> Self {
+        Self {
+            grid,
+            running: None,
+            written: 0,
+            behind: VecDeque::with_capacity(64),
+            level: 0.0,
+            stalled_early: false,
+            held: Vec::with_capacity(SAMPLES_PER_SECOND as usize),
+            waiting: None,
+            lost: None,
+        }
+    }
+
+    /// Sets the grid, if there is none yet.
+    pub(crate) fn join(&mut self, grid: Instant) {
+        self.grid.get_or_insert(grid);
+    }
+
+    /// The silence that went in since the last call, in place of audio that a pause has
+    /// lost.
+    pub(crate) fn take_lost(&mut self) -> Option<Silence> {
+        self.lost.take()
+    }
+
     /// Writes `samples`, which arrived now, and silence in place of the audio that is lost.
     /// `write` also gets the time when sample zero was captured.
     ///
@@ -80,6 +121,7 @@ impl MicrophoneClock {
                 since: now,
                 least: i64::MAX,
                 least_then: i64::MAX,
+                after: last,
             });
         }
         if self.waiting.is_none() {
@@ -115,10 +157,14 @@ impl MicrophoneClock {
     }
 
     fn end_wait(&mut self, now: Instant, write: &mut impl FnMut(&[f32], Instant)) {
-        let Some(Waiting { least, .. }) = self.waiting.take() else {
+        let Some(Waiting { least, after, .. }) = self.waiting.take() else {
             return;
         };
         let missing = if least >= NOTICEABLE { least } else { 0 };
+        if missing > 0 {
+            let length = Duration::from_micros(missing as u64 * 1_000_000 / 16_000);
+            self.lost = Some((after, length));
+        }
         self.written += missing + self.held.len() as i64;
         self.behind.clear();
         let origin = self.origin(now);
@@ -138,6 +184,15 @@ impl MicrophoneClock {
         let count = samples.len() as i64;
         let length = Duration::from_micros(count.unsigned_abs() * 1_000_000 / 16_000);
         let start = now.checked_sub(length).unwrap_or(now);
+        let grid = self.grid.filter(|_| self.running.is_none());
+        if let Some(grid) = grid {
+            let into_chunk = start.saturating_duration_since(grid).as_micros() % 100_000;
+            let missing = into_chunk as i64 * SAMPLES_PER_SECOND / 1_000_000;
+            let origin = start.checked_sub(Duration::from_micros(into_chunk as u64));
+            self.running = Some((origin.unwrap_or(start), now));
+            self.written = missing + count;
+            return missing as usize;
+        }
         let (origin, last) = *self.running.get_or_insert((start, now));
         let pause = now.saturating_duration_since(last);
         self.running = Some((origin, now));
@@ -220,7 +275,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 start: Instant::now(),
-                clock: MicrophoneClock::default(),
+                clock: MicrophoneClock::new(None),
                 written: 0,
                 inserted: Vec::new(),
             }
@@ -339,6 +394,7 @@ mod tests {
             }
             assert_eq!(microphone.inserted, [], "{step} ms between two packets");
             assert_eq!(microphone.written, 2_900 * 160);
+            assert_eq!(microphone.clock.take_lost(), None);
         }
     }
 
@@ -370,7 +426,22 @@ mod tests {
         }
         // What came after the break waited for a moment.
         assert_eq!(microphone.inserted, [(5_260, 2_000)]);
+        let began = microphone.start + Duration::from_millis(3_000);
+        let lost = Some((began, Duration::from_millis(2_000)));
+        assert_eq!(microphone.clock.take_lost(), lost, "for the log");
         assert_eq!(microphone.behind_ms(10_000), 0);
+    }
+
+    #[test]
+    fn a_microphone_that_joins_begins_inside_the_chunk_of_the_call_side() {
+        let mut microphone = Microphone::new();
+        let call_side = microphone.start;
+        microphone.clock = MicrophoneClock::new(Some(call_side));
+        for index in 0..500 {
+            microphone.packet(5_240 + index * 10, 0.1);
+        }
+        assert_eq!(microphone.inserted, [(5_240, 30)]);
+        assert_eq!(microphone.behind_ms(10_230 - 5_200), 0);
     }
 
     #[test]

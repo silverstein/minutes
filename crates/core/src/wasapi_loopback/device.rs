@@ -71,14 +71,8 @@ fn followed_output(role: Role) -> Result<cpal::Device, OpenError> {
         .ok_or_else(|| OpenError::Failed("the output device is not available".into()))
 }
 
-/// The description of a device. cpal panics when a driver does not answer as it should.
-fn describe(device: &cpal::Device) -> Option<cpal::DeviceDescription> {
-    let ask = std::panic::AssertUnwindSafe(|| device.description().ok());
-    std::panic::catch_unwind(ask).ok()?
-}
-
 fn device_name(device: &cpal::Device) -> Option<String> {
-    Some(describe(device)?.name().to_string())
+    Some(crate::capture::describe(device)?.name().to_string())
 }
 
 struct WasapiSource {

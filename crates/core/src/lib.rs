@@ -247,7 +247,7 @@ pub mod template;
 /// Test scaffolding shared by unit and integration tests. Not public API.
 #[doc(hidden)]
 pub mod test_support;
-#[cfg(all(feature = "streaming", any(target_os = "windows", test)))]
+#[cfg(feature = "streaming")]
 mod thread_limit;
 pub mod tls_roots;
 pub mod transcribe;
@@ -272,7 +272,11 @@ pub mod workspace;
 
 // Streaming audio API (for Prompter and other real-time consumers)
 #[cfg(feature = "streaming")]
+mod background_open;
+#[cfg(feature = "streaming")]
 mod microphone_clock;
+#[cfg(feature = "streaming")]
+mod microphone_recovery;
 #[cfg(feature = "streaming")]
 pub mod streaming;
 #[cfg(feature = "streaming")]

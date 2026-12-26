@@ -14,7 +14,55 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// Pre-allocated realtime audio resampler handle for zero-allocation budget tests.
+pub struct ResamplerBudgetHarness(crate::resample::ResamplerStepper);
+
+impl ResamplerBudgetHarness {
+    pub fn new(input_rate: u32) -> Self {
+        Self(crate::resample::ResamplerStepper::new(input_rate))
+    }
+
+    /// Process one mono callback buffer and return the number of 16 kHz output samples emitted.
+    pub fn process_mono_chunk(&mut self, input: &[f32]) -> usize {
+        self.0.process_mono_chunk(input)
+    }
+}
+
+/// Pre-allocated realtime audio diagnostics handle for zero-allocation Xrun tests.
+pub struct OverloadBudgetHarness {
+    diagnostics: crate::resample::InputStreamDiagnostics,
+    fatal: AtomicBool,
+}
+
+impl OverloadBudgetHarness {
+    pub fn new() -> Self {
+        Self {
+            diagnostics: crate::resample::InputStreamDiagnostics::default(),
+            fatal: AtomicBool::new(false),
+        }
+    }
+
+    pub fn record_xrun(&self) {
+        self.diagnostics.record_xrun_for_budget_test(&self.fatal);
+    }
+
+    pub fn xrun_count(&self) -> u64 {
+        self.diagnostics.xrun_count()
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        self.fatal.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Default for OverloadBudgetHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Whether this process is a test binary built by `cargo test`.
 ///

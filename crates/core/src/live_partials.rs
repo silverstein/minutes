@@ -212,6 +212,14 @@ impl LivePartialPublisher {
             .store(self.utterance_sequence, Ordering::SeqCst);
         self.inner.end_freshness_write();
 
+        // Fast-path ring saturation before allocating `self.source.clone()`.
+        // Freshness was already published atomically above, so the consumer
+        // still observes the newer revision watermark even when this payload
+        // is dropped.
+        if self.inner.partials.is_full() {
+            return PartialPublishOutcome::DroppedFull;
+        }
+
         let partial_published_at = Instant::now();
         let partial = LivePartial {
             session_epoch: self.inner.epoch,
@@ -484,6 +492,305 @@ mod tests {
                     "real-time partial path contains forbidden operation: {forbidden}"
                 );
             }
+        }
+    }
+
+    // ── Blood-inspired exhaustive BFS model check for RFC 0004 channel ───
+
+    use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct PartialModelState {
+        producer_utterance: u64,
+        producer_revision: u64,
+        producer_active: bool,
+        queue: Vec<(u64, u64)>,
+        latest_u: u64,
+        latest_r: u64,
+        superseded_through: u64,
+        superseded_last_r: u64,
+        superseded_reason: u8,
+        seen_superseded_through: u64,
+        violation: Option<(&'static str, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PartialAction {
+        BeginUtterance,
+        Publish,
+        Supersede(SupersessionReason),
+        SubscriberTryRecv,
+    }
+
+    struct LivePartialModel {
+        capacity: usize,
+        max_utterances: u64,
+        max_revisions: u64,
+    }
+
+    impl LivePartialModel {
+        const EPOCH: u64 = 7;
+
+        fn hydrate(
+            &self,
+            state: &PartialModelState,
+        ) -> (LivePartialPublisher, LivePartialSubscriber) {
+            let queue = ArrayQueue::new(self.capacity);
+            let now = Instant::now();
+            for &(u, r) in &state.queue {
+                let _ = queue.push(LivePartial {
+                    session_epoch: Self::EPOCH,
+                    utterance_sequence: u,
+                    revision: r,
+                    is_final: false,
+                    source: "in-process-live".into(),
+                    text: format!("u{u}-r{r}"),
+                    speaker: None,
+                    offset_ms: r * 10,
+                    audio_received_at: now,
+                    audio_snapshot_at: now,
+                    partial_published_at: now,
+                });
+            }
+            let inner = Arc::new(ChannelInner {
+                epoch: Self::EPOCH,
+                partials: queue,
+                freshness_version: AtomicU64::new(0),
+                latest_utterance_sequence: AtomicU64::new(state.latest_u),
+                latest_revision: AtomicU64::new(state.latest_r),
+                superseded_through: AtomicU64::new(state.superseded_through),
+                superseded_last_revision: AtomicU64::new(state.superseded_last_r),
+                superseded_reason: AtomicU8::new(state.superseded_reason),
+            });
+            let publisher = LivePartialPublisher {
+                inner: Arc::clone(&inner),
+                source: "in-process-live".into(),
+                utterance_sequence: state.producer_utterance,
+                revision: state.producer_revision,
+                audio_received_at: state.producer_active.then_some(now),
+            };
+            let subscriber = LivePartialSubscriber {
+                inner,
+                seen_superseded_through: state.seen_superseded_through,
+            };
+            (publisher, subscriber)
+        }
+
+        fn snapshot(
+            publisher: &LivePartialPublisher,
+            subscriber: &LivePartialSubscriber,
+            violation: Option<(&'static str, String)>,
+        ) -> PartialModelState {
+            let mut queue = Vec::new();
+            while let Some(p) = subscriber.inner.partials.pop() {
+                queue.push((p.utterance_sequence, p.revision));
+            }
+            let freshness = subscriber.freshness_snapshot();
+            PartialModelState {
+                producer_utterance: publisher.utterance_sequence,
+                producer_revision: publisher.revision,
+                producer_active: publisher.audio_received_at.is_some(),
+                queue,
+                latest_u: freshness.utterance_sequence,
+                latest_r: freshness.revision,
+                superseded_through: freshness.superseded_through_utterance_sequence,
+                superseded_last_r: freshness.superseded_last_revision,
+                superseded_reason: freshness.superseded_reason.encode(),
+                seen_superseded_through: subscriber.seen_superseded_through,
+                violation,
+            }
+        }
+    }
+
+    impl Model for LivePartialModel {
+        type State = PartialModelState;
+        type Action = PartialAction;
+
+        fn init(&self) -> Vec<Self::State> {
+            let (publisher, subscriber) = channel(Self::EPOCH, self.capacity);
+            vec![Self::snapshot(&publisher, &subscriber, None)]
+        }
+
+        fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+            if state.violation.is_some() {
+                return;
+            }
+            if state.producer_utterance <= self.max_utterances {
+                if !state.producer_active {
+                    out.push(PartialAction::BeginUtterance);
+                }
+                if state.producer_revision < self.max_revisions {
+                    out.push(PartialAction::Publish);
+                }
+                if state.producer_active || state.producer_revision > 0 {
+                    out.push(PartialAction::Supersede(SupersessionReason::Finalized));
+                    out.push(PartialAction::Supersede(SupersessionReason::Discarded));
+                }
+            }
+            if !state.queue.is_empty() || state.superseded_through > state.seen_superseded_through {
+                out.push(PartialAction::SubscriberTryRecv);
+            }
+        }
+
+        fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            let (mut publisher, mut subscriber) = self.hydrate(state);
+            let mut violation = None;
+
+            match *action {
+                PartialAction::BeginUtterance => {
+                    publisher.begin_utterance(Instant::now());
+                }
+                PartialAction::Publish => {
+                    let was_full = state.queue.len() >= self.capacity;
+                    let outcome = publisher.try_publish("hyp".into(), 10);
+                    if was_full && outcome != PartialPublishOutcome::DroppedFull {
+                        violation = Some((
+                            "full_ring_drops",
+                            format!("expected DroppedFull on full ring, got {outcome:?}"),
+                        ));
+                    }
+                    if !was_full && outcome != PartialPublishOutcome::Published {
+                        violation = Some((
+                            "non_full_ring_publishes",
+                            format!("expected Published on non-full ring, got {outcome:?}"),
+                        ));
+                    }
+                }
+                PartialAction::Supersede(reason) => {
+                    publisher.supersede_current(reason);
+                }
+                PartialAction::SubscriberTryRecv => {
+                    let pending_supersession =
+                        state.superseded_through > state.seen_superseded_through;
+                    let pre_freshness = subscriber.freshness_snapshot();
+                    let ev = subscriber.try_recv();
+                    match ev {
+                        Some(LivePartialEvent::Superseded(sig)) => {
+                            if sig.session_epoch != Self::EPOCH {
+                                violation = Some((
+                                    "epoch_preserved",
+                                    format!("wrong epoch {}", sig.session_epoch),
+                                ));
+                            }
+                            if sig.through_utterance_sequence <= state.seen_superseded_through {
+                                violation = Some((
+                                    "supersession_monotonic",
+                                    format!(
+                                        "delivered non-advancing supersession {}",
+                                        sig.through_utterance_sequence
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(LivePartialEvent::Partial(p)) => {
+                            if pending_supersession {
+                                violation = Some((
+                                    "supersession_priority",
+                                    "delivered partial while supersession watermark was pending"
+                                        .into(),
+                                ));
+                            } else if p.utterance_sequence
+                                <= pre_freshness.superseded_through_utterance_sequence
+                            {
+                                violation = Some((
+                                    "no_superseded_partial",
+                                    format!(
+                                        "delivered superseded partial u={} <= {}",
+                                        p.utterance_sequence,
+                                        pre_freshness.superseded_through_utterance_sequence
+                                    ),
+                                ));
+                            } else if pre_freshness.latest_identity()
+                                != Some((p.utterance_sequence, p.revision))
+                            {
+                                violation = Some((
+                                    "no_stale_partial",
+                                    format!(
+                                        "delivered stale partial ({}, {}) when latest was {:?}",
+                                        p.utterance_sequence,
+                                        p.revision,
+                                        pre_freshness.latest_identity()
+                                    ),
+                                ));
+                            }
+                        }
+                        None => {
+                            if pending_supersession {
+                                violation = Some((
+                                    "supersession_never_lost",
+                                    "pending supersession watermark returned None".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Old epochs must never be treated as current in any state.
+            if violation.is_none()
+                && subscriber.is_identity_current(Self::EPOCH - 1, state.latest_u, state.latest_r)
+            {
+                violation = Some((
+                    "stale_epoch_rejected",
+                    "older session epoch was accepted as current".into(),
+                ));
+            }
+
+            Some(Self::snapshot(&publisher, &subscriber, violation))
+        }
+
+        fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+            if let Some((inv, detail)) = &state.violation {
+                broken.push(InvariantFailure::new(inv, detail.clone()));
+                return;
+            }
+            if state.queue.len() > self.capacity {
+                broken.push(InvariantFailure::new(
+                    "ring_capacity_bounded",
+                    format!(
+                        "queue len {} exceeded cap {}",
+                        state.queue.len(),
+                        self.capacity
+                    ),
+                ));
+            }
+            let freshness = LivePartialFreshness {
+                session_epoch: Self::EPOCH,
+                utterance_sequence: state.latest_u,
+                revision: state.latest_r,
+                superseded_through_utterance_sequence: state.superseded_through,
+                superseded_last_revision: state.superseded_last_r,
+                superseded_reason: SupersessionReason::decode(state.superseded_reason),
+            };
+            if let Some((u, _)) = freshness.latest_identity() {
+                if u <= state.superseded_through {
+                    broken.push(InvariantFailure::new(
+                        "latest_identity_never_superseded",
+                        format!(
+                            "latest_identity returned u={u} <= superseded_through={}",
+                            state.superseded_through
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_partial_channel_protocol_is_exhaustively_proved_for_cap_1_and_2() {
+        for capacity in [1usize, 2usize] {
+            let verdict = explore_bfs(
+                &LivePartialModel {
+                    capacity,
+                    max_utterances: 2,
+                    max_revisions: 2,
+                },
+                ExploreConfig {
+                    max_states: 10_000,
+                    max_depth: 16,
+                },
+            );
+            verdict.assert_proved(&format!("live_partials_cap_{capacity}"));
         }
     }
 }

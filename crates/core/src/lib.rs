@@ -253,6 +253,8 @@ pub mod transcribe;
 pub mod transcript_checkpoint;
 pub mod transcription_coordinator;
 pub mod vault;
+#[cfg(test)]
+pub(crate) mod verify;
 pub mod vocabulary;
 pub mod voice;
 #[cfg(feature = "voice-live")]

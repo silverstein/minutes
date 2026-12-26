@@ -467,6 +467,10 @@ jobs:
         run: cargo test -p minutes-core --no-default-features --lib -- --test-threads=1 --nocapture
         timeout-minutes: 15
 
+      - name: Zero-allocation real-time budget guards
+        run: cargo test -p minutes-core --no-default-features --test alloc_budget -- --test-threads=1
+        timeout-minutes: 4
+
       - name: Unit tests (streaming feature)
         # The step above runs with streaming off, so every #[cfg(test)] module
         # inside a streaming-gated file was compiled by "Build core with
@@ -1101,6 +1105,9 @@ jobs:
 
       - name: Test design-token checker
         run: node --test scripts/check_design_tokens.test.mjs
+
+      - name: Test headless Tauri UI layout auditor
+        run: node --test scripts/audit_tauri_ui.test.mjs
 
       - name: Test stored update offer restoration
         run: node scripts/test_update_offer.mjs

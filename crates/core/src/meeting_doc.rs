@@ -31,6 +31,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Canonical JSON store filename inside the meeting-doc directory.
@@ -448,13 +449,20 @@ impl MeetingDoc {
         session_id: impl Into<String>,
         title: Option<String>,
     ) -> Result<Self, MeetingDocError> {
+        Self::new_at(session_id, title, Utc::now())
+    }
+
+    fn new_at(
+        session_id: impl Into<String>,
+        title: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Self, MeetingDocError> {
         let session_id = session_id.into().trim().to_string();
         if session_id.is_empty() || session_id.chars().any(|c| c.is_control()) {
             return Err(MeetingDocError::InvalidInput(
                 "session_id must be non-empty without control characters".into(),
             ));
         }
-        let now = Utc::now();
         Ok(Self {
             schema_version: 1,
             session_id,
@@ -1478,12 +1486,82 @@ pub fn build_memory_prep_cards(
     Ok(cards)
 }
 
+trait DocClock: Send + Sync + std::fmt::Debug {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug)]
+struct SystemDocClock;
+
+impl DocClock for SystemDocClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+trait DocFs: Send + Sync + std::fmt::Debug {
+    fn create_dir_all_0700(&self, path: &Path) -> std::io::Result<()>;
+    fn exists(&self, path: &Path) -> bool;
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+    fn write_atomic_0600(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()>;
+    fn lock_exclusive(&self, root: &Path) -> Result<Box<dyn Send>, MeetingDocError>;
+    fn check_allowlist_scope(
+        &self,
+        agent_id: &str,
+        scope: &str,
+        allowlist_path: &Path,
+    ) -> std::io::Result<bool>;
+}
+
+#[derive(Debug)]
+struct RealDocFs;
+
+impl DocFs for RealDocFs {
+    fn create_dir_all_0700(&self, path: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(path)?;
+        set_dir_permissions_0700(path);
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn write_atomic_0600(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        write_atomic_0600(path, bytes)
+    }
+
+    fn lock_exclusive(&self, root: &Path) -> Result<Box<dyn Send>, MeetingDocError> {
+        fs::create_dir_all(root)?;
+        set_dir_permissions_0700(root);
+        let lock_path = root.join(".meeting-doc.lock");
+        let file = open_lock_file_0600(&lock_path)?;
+        file.lock_exclusive()?;
+        Ok(Box::new(file))
+    }
+
+    fn check_allowlist_scope(
+        &self,
+        agent_id: &str,
+        scope: &str,
+        allowlist_path: &Path,
+    ) -> std::io::Result<bool> {
+        events::is_agent_scope_explicitly_allowlisted(agent_id, scope, allowlist_path)
+    }
+}
+
 /// Filesystem-backed store for the active live meeting doc.
 #[derive(Debug, Clone)]
 pub struct MeetingDocStore {
     root: PathBuf,
     allowlist_path: PathBuf,
     notes_mirror_path: Option<PathBuf>,
+    fs: Arc<dyn DocFs>,
+    clock: Arc<dyn DocClock>,
 }
 
 fn open_lock_file_0600(lock_path: &Path) -> Result<fs::File, MeetingDocError> {
@@ -1502,11 +1580,11 @@ impl MeetingDocStore {
     /// `~/.minutes/agents.allow` and mirroring user notes to
     /// `~/.minutes/current-notes.md`.
     pub fn default_store() -> Self {
-        Self {
-            root: Config::minutes_dir().join("live-doc"),
-            allowlist_path: events::agents_allowlist_path(),
-            notes_mirror_path: Some(notes::notes_path()),
-        }
+        Self::in_dir(
+            Config::minutes_dir().join("live-doc"),
+            events::agents_allowlist_path(),
+            Some(notes::notes_path()),
+        )
     }
 
     /// Isolated store rooted at a custom directory (used in tests).
@@ -1519,6 +1597,25 @@ impl MeetingDocStore {
             root: root.into(),
             allowlist_path: allowlist_path.into(),
             notes_mirror_path,
+            fs: Arc::new(RealDocFs),
+            clock: Arc::new(SystemDocClock),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_capabilities(
+        root: impl Into<PathBuf>,
+        allowlist_path: impl Into<PathBuf>,
+        notes_mirror_path: Option<PathBuf>,
+        fs: Arc<dyn DocFs>,
+        clock: Arc<dyn DocClock>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            allowlist_path: allowlist_path.into(),
+            notes_mirror_path,
+            fs,
+            clock,
         }
     }
 
@@ -1532,13 +1629,8 @@ impl MeetingDocStore {
         self.root.join(PROJECTION_FILENAME)
     }
 
-    fn lock_exclusive(&self) -> Result<fs::File, MeetingDocError> {
-        fs::create_dir_all(&self.root)?;
-        set_dir_permissions_0700(&self.root);
-        let lock_path = self.root.join(".meeting-doc.lock");
-        let file = open_lock_file_0600(&lock_path)?;
-        file.lock_exclusive()?;
-        Ok(file)
+    fn lock_exclusive(&self) -> Result<Box<dyn Send>, MeetingDocError> {
+        self.fs.lock_exclusive(&self.root)
     }
 
     fn autopilot_lock_path(&self) -> PathBuf {
@@ -1653,7 +1745,8 @@ impl MeetingDocStore {
         policy: TranscriptInitPolicy,
     ) -> Result<MeetingDoc, MeetingDocError> {
         let _lock = self.lock_exclusive()?;
-        let mut doc = MeetingDoc::new(session_id, title)?;
+        let now = self.clock.now();
+        let mut doc = MeetingDoc::new_at(session_id, title, now)?;
         doc.bound_transcript_generation = policy.bound_transcript_generation;
         doc.excluded_transcript_generation = policy.excluded_transcript_generation;
         doc.bound_live_session_id = policy
@@ -1663,7 +1756,7 @@ impl MeetingDocStore {
         for item in agenda_items {
             let trimmed = item.trim();
             if !trimmed.is_empty() {
-                let id = format!("a{}", doc.agenda.items.len() + 1);
+                let id = next_prefixed_id('a', doc.agenda.items.iter().map(|i| i.id.as_str()));
                 doc.agenda.items.push(AgendaItem {
                     id,
                     text: trimmed.to_string(),
@@ -1676,17 +1769,17 @@ impl MeetingDocStore {
         if !doc.agenda.items.is_empty() {
             doc.agenda.rev = 1;
         }
-        let outcome = self.save_and_project(doc, true)?;
+        let outcome = self.save_and_project(doc, true, now)?;
         Ok(outcome.doc)
     }
 
     /// Load the current meeting doc, optionally asserting it matches `session_id`.
     pub fn load(&self, session_id: Option<&str>) -> Result<MeetingDoc, MeetingDocError> {
         let path = self.store_path();
-        if !path.exists() {
+        if !self.fs.exists(&path) {
             return Err(MeetingDocError::NotFound);
         }
-        let raw = fs::read(&path)?;
+        let raw = self.fs.read(&path)?;
         if raw.len() > MAX_DOC_BYTES {
             return Err(MeetingDocError::InvalidInput(
                 "meeting doc store exceeds 512 KiB budget".into(),
@@ -1713,8 +1806,8 @@ impl MeetingDocStore {
         }
         let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
-        let id = format!("n{}", doc.notes.entries.len() + 1);
-        let now = Utc::now();
+        let id = next_prefixed_id('n', doc.notes.entries.iter().map(|e| e.id.as_str()));
+        let now = self.clock.now();
         doc.notes.entries.push(NoteEntry {
             id,
             created_at: now,
@@ -1724,7 +1817,7 @@ impl MeetingDocStore {
         doc.notes.rev += 1;
         doc.revision += 1;
         doc.updated_at = now;
-        self.save_and_project(doc, true)
+        self.save_and_project(doc, true, now)
     }
 
     /// Add a user-owned agenda item. Allowed even after the doc is frozen.
@@ -1741,7 +1834,8 @@ impl MeetingDocStore {
         }
         let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
-        let id = format!("a{}", doc.agenda.items.len() + 1);
+        let id = next_prefixed_id('a', doc.agenda.items.iter().map(|i| i.id.as_str()));
+        let now = self.clock.now();
         doc.agenda.items.push(AgendaItem {
             id,
             text: trimmed.to_string(),
@@ -1751,8 +1845,8 @@ impl MeetingDocStore {
         });
         doc.agenda.rev += 1;
         doc.revision += 1;
-        doc.updated_at = Utc::now();
-        self.save_and_project(doc, false)
+        doc.updated_at = now;
+        self.save_and_project(doc, false, now)
     }
 
     /// Apply an allowlisted, revision-checked, citation-verified agent write to
@@ -1797,7 +1891,7 @@ impl MeetingDocStore {
             });
         }
 
-        let now = Utc::now();
+        let now = self.clock.now();
         match req.section {
             SectionKind::Outline => {
                 doc.outline.body = content.to_string();
@@ -1826,7 +1920,7 @@ impl MeetingDocStore {
                 doc.advice.rev += 1;
             }
             SectionKind::Questions => {
-                let id = format!("q{}", doc.questions.items.len() + 1);
+                let id = next_prefixed_id('q', doc.questions.items.iter().map(|i| i.id.as_str()));
                 doc.questions.items.push(ProposedItem {
                     id,
                     text: content.to_string(),
@@ -1839,7 +1933,7 @@ impl MeetingDocStore {
                 doc.questions.rev += 1;
             }
             SectionKind::Decisions => {
-                let id = format!("d{}", doc.decisions.items.len() + 1);
+                let id = next_prefixed_id('d', doc.decisions.items.iter().map(|i| i.id.as_str()));
                 doc.decisions.items.push(ProposedItem {
                     id,
                     text: content.to_string(),
@@ -1856,7 +1950,7 @@ impl MeetingDocStore {
 
         doc.revision += 1;
         doc.updated_at = now;
-        self.save_and_project(doc, false)
+        self.save_and_project(doc, false, now)
     }
 
     /// Apply an allowlisted agent status update to an existing agenda item.
@@ -1897,10 +1991,11 @@ impl MeetingDocStore {
         item.updated_by = Some(req.agent_id);
         item.citations = req.citations;
 
+        let now = self.clock.now();
         doc.agenda.rev += 1;
         doc.revision += 1;
-        doc.updated_at = Utc::now();
-        self.save_and_project(doc, false)
+        doc.updated_at = now;
+        self.save_and_project(doc, false, now)
     }
 
     /// User accepts or dismisses a proposed item in `questions` or `decisions`.
@@ -1933,7 +2028,7 @@ impl MeetingDocStore {
                 section: section.as_str().into(),
                 item_id: item_id.to_string(),
             })?;
-        let now = Utc::now();
+        let now = self.clock.now();
         item.status = match action {
             UserDecisionAction::Accept => ProposalStatus::Accepted,
             UserDecisionAction::Dismiss => ProposalStatus::Dismissed,
@@ -1942,7 +2037,7 @@ impl MeetingDocStore {
         proposal_section.rev += 1;
         doc.revision += 1;
         doc.updated_at = now;
-        self.save_and_project(doc, false)
+        self.save_and_project(doc, false, now)
     }
 
     /// Dismiss (remove) an advice card from the `advice` section.
@@ -1964,11 +2059,11 @@ impl MeetingDocStore {
                 item_id: card_id.to_string(),
             })?;
         doc.advice.cards.remove(idx);
-        let now = Utc::now();
+        let now = self.clock.now();
         doc.advice.rev += 1;
         doc.revision += 1;
         doc.updated_at = now;
-        self.save_and_project(doc, false)
+        self.save_and_project(doc, false, now)
     }
 
     /// Record a leftover transcript generation to exclude when a new doc is
@@ -1986,7 +2081,8 @@ impl MeetingDocStore {
             return Ok(doc);
         }
         doc.excluded_transcript_generation = Some(generation);
-        let outcome = self.save_and_project(doc, false)?;
+        let now = self.clock.now();
+        let outcome = self.save_and_project(doc, false, now)?;
         Ok(outcome.doc)
     }
 
@@ -1998,11 +2094,12 @@ impl MeetingDocStore {
     pub fn freeze(&self, session_id: Option<&str>) -> Result<WriteOutcome, MeetingDocError> {
         let _lock = self.lock_exclusive()?;
         let mut doc = self.load(session_id)?;
+        let now = self.clock.now();
         if doc.frozen {
             let projection_path = self.projection_path();
             let needs_repair = match (
                 doc.last_projection_sha256.as_deref(),
-                fs::read(&projection_path).ok(),
+                self.fs.read(&projection_path).ok(),
             ) {
                 (Some(expected), Some(bytes)) => sha256_hex(&bytes) != expected,
                 _ => true,
@@ -2013,12 +2110,12 @@ impl MeetingDocStore {
                     projection_tamper_detected: false,
                 });
             }
-            return self.save_and_project(doc, false);
+            return self.save_and_project(doc, false, now);
         }
         doc.frozen = true;
         doc.revision += 1;
-        doc.updated_at = Utc::now();
-        self.save_and_project(doc, false)
+        doc.updated_at = now;
+        self.save_and_project(doc, false, now)
     }
 
     fn check_allowlist(&self, agent_id: &str, section: SectionKind) -> Result<(), MeetingDocError> {
@@ -2027,8 +2124,9 @@ impl MeetingDocStore {
                 section: section.as_str().into(),
             });
         };
-        let allowed =
-            events::is_agent_scope_explicitly_allowlisted(agent_id, scope, &self.allowlist_path)?;
+        let allowed = self
+            .fs
+            .check_allowlist_scope(agent_id, scope, &self.allowlist_path)?;
         if !allowed {
             return Err(MeetingDocError::NotAllowlisted {
                 agent_id: agent_id.to_string(),
@@ -2109,7 +2207,7 @@ impl MeetingDocStore {
         let outcome = if advice_added > 0 || questions_proposed > 0 {
             doc.revision += 1;
             doc.updated_at = now;
-            self.save_and_project(doc, false)?
+            self.save_and_project(doc, false, now)?
         } else {
             WriteOutcome {
                 doc,
@@ -2373,7 +2471,7 @@ impl MeetingDocStore {
                 doc.revision += 1;
                 doc.updated_at = now;
             }
-            self.save_and_project(doc, false)?
+            self.save_and_project(doc, false, now)?
         } else {
             WriteOutcome {
                 doc,
@@ -2484,15 +2582,15 @@ impl MeetingDocStore {
         &self,
         mut doc: MeetingDoc,
         mirror_notes: bool,
+        now: DateTime<Utc>,
     ) -> Result<WriteOutcome, MeetingDocError> {
-        fs::create_dir_all(&self.root)?;
-        set_dir_permissions_0700(&self.root);
+        self.fs.create_dir_all_0700(&self.root)?;
 
         let projection_path = self.projection_path();
         let mut tamper_detected = false;
         if let Some(expected_hash) = doc.last_projection_sha256.as_deref() {
-            if projection_path.exists() {
-                if let Ok(existing_bytes) = fs::read(&projection_path) {
+            if self.fs.exists(&projection_path) {
+                if let Ok(existing_bytes) = self.fs.read(&projection_path) {
                     let actual_hash = sha256_hex(&existing_bytes);
                     if actual_hash != expected_hash {
                         tamper_detected = true;
@@ -2505,7 +2603,7 @@ impl MeetingDocStore {
             }
         }
 
-        let markdown = doc.render_markdown();
+        let markdown = doc.render_markdown_at(now);
         let new_hash = sha256_hex(markdown.as_bytes());
         doc.last_projection_sha256 = Some(new_hash);
 
@@ -2516,16 +2614,18 @@ impl MeetingDocStore {
             ));
         }
 
-        write_atomic_0600(&self.store_path(), &json_bytes)?;
-        write_atomic_0600(&projection_path, markdown.as_bytes())?;
+        self.fs.write_atomic_0600(&self.store_path(), &json_bytes)?;
+        self.fs
+            .write_atomic_0600(&projection_path, markdown.as_bytes())?;
 
         if mirror_notes {
             if let Some(notes_path) = &self.notes_mirror_path {
                 if let Some(parent) = notes_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    self.fs.create_dir_all_0700(parent)?;
                 }
                 let rendered_notes = doc.render_current_notes();
-                write_atomic_0600(notes_path, rendered_notes.as_bytes())?;
+                self.fs
+                    .write_atomic_0600(notes_path, rendered_notes.as_bytes())?;
             }
         }
 
@@ -2550,6 +2650,14 @@ fn next_advice_card_id(prefix: &str, cards: &[AdviceCard]) -> String {
         }
         n += 1;
     }
+}
+
+fn next_prefixed_id<'a>(prefix: char, existing: impl Iterator<Item = &'a str>) -> String {
+    let max_num = existing
+        .filter_map(|id| id.strip_prefix(prefix)?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("{prefix}{}", max_num.saturating_add(1))
 }
 
 fn lock_meeting_target(meeting_path: &Path) -> Result<fs::File, MeetingDocError> {
@@ -2647,14 +2755,20 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
 
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp_path = unique_tmp_path(path);
-    let mut file = fs::File::create(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    set_file_permissions_0600(&tmp_path);
-    fs::rename(&tmp_path, path)?;
-    set_file_permissions_0600(path);
-    Ok(())
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        set_file_permissions_0600(&tmp_path);
+        fs::rename(&tmp_path, path)?;
+        set_file_permissions_0600(path);
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 fn write_atomic_preserve_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -3405,5 +3519,861 @@ mod tests {
             build_topic_search_prep_cards(&config, "Origin Ventures", Some("Nobody Else"), 5)
                 .unwrap();
         assert!(unrelated.is_empty());
+    }
+
+    // ── Blood-inspired deterministic simulation (SimFs + FixedClock) ─────
+
+    use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+    use chrono::TimeZone;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::ErrorKind;
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct FixedClock {
+        now: Mutex<DateTime<Utc>>,
+    }
+
+    impl FixedClock {
+        fn new(initial: DateTime<Utc>) -> Self {
+            Self {
+                now: Mutex::new(initial),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let mut guard = self.now.lock().unwrap();
+            *guard += delta;
+        }
+    }
+
+    impl DocClock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.now.lock().unwrap()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct WriteFault {
+        /// 1-indexed atomic write call on which to inject an error.
+        on_write_nth: usize,
+        kind: ErrorKind,
+    }
+
+    #[derive(Debug, Default)]
+    struct SimFsState {
+        files: BTreeMap<PathBuf, Vec<u8>>,
+        temp_files: BTreeSet<PathBuf>,
+        allowlist: BTreeSet<(String, String)>,
+        write_calls: usize,
+        fault: Option<WriteFault>,
+    }
+
+    #[derive(Debug)]
+    struct SimDocFs {
+        state: Mutex<SimFsState>,
+    }
+
+    impl SimDocFs {
+        fn new(grants: &[(&str, &str)]) -> Self {
+            let mut allowlist = BTreeSet::new();
+            for (agent, scope) in grants {
+                allowlist.insert(((*agent).to_string(), (*scope).to_string()));
+            }
+            Self {
+                state: Mutex::new(SimFsState {
+                    allowlist,
+                    ..SimFsState::default()
+                }),
+            }
+        }
+
+        fn inject_fault(&self, on_write_nth: usize, kind: ErrorKind) {
+            let mut st = self.state.lock().unwrap();
+            st.write_calls = 0;
+            st.fault = Some(WriteFault { on_write_nth, kind });
+        }
+
+        fn clear_fault(&self) {
+            self.state.lock().unwrap().fault = None;
+        }
+
+        fn overwrite_raw(&self, path: &Path, bytes: &[u8]) {
+            self.state
+                .lock()
+                .unwrap()
+                .files
+                .insert(path.to_path_buf(), bytes.to_vec());
+        }
+
+        fn read_text(&self, path: &Path) -> Option<String> {
+            self.state
+                .lock()
+                .unwrap()
+                .files
+                .get(path)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        }
+
+        fn temp_files(&self) -> Vec<PathBuf> {
+            self.state
+                .lock()
+                .unwrap()
+                .temp_files
+                .iter()
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl DocFs for SimDocFs {
+        fn create_dir_all_0700(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.state.lock().unwrap().files.contains_key(path)
+        }
+
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.state
+                .lock()
+                .unwrap()
+                .files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "simulated ENOENT"))
+        }
+
+        fn write_atomic_0600(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.write_calls += 1;
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+            let tmp_path = path.with_file_name(format!(".{file_name}.sim.tmp"));
+            st.temp_files.insert(tmp_path.clone());
+
+            if let Some(fault) = st.fault {
+                if st.write_calls == fault.on_write_nth {
+                    // Simulate errdefer cleanup on failed atomic write/sync/rename.
+                    st.temp_files.remove(&tmp_path);
+                    return Err(std::io::Error::new(
+                        fault.kind,
+                        format!("simulated disk fault on write #{}", st.write_calls),
+                    ));
+                }
+            }
+
+            st.files.insert(path.to_path_buf(), bytes.to_vec());
+            st.temp_files.remove(&tmp_path);
+            Ok(())
+        }
+
+        fn check_allowlist_scope(
+            &self,
+            agent_id: &str,
+            scope: &str,
+            _allowlist_path: &Path,
+        ) -> std::io::Result<bool> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .allowlist
+                .contains(&(agent_id.to_string(), scope.to_string())))
+        }
+
+        fn lock_exclusive(&self, _root: &Path) -> Result<Box<dyn Send>, MeetingDocError> {
+            Ok(Box::new(()))
+        }
+    }
+
+    fn sim_store(grants: &[(&str, &str)]) -> (Arc<SimDocFs>, Arc<FixedClock>, MeetingDocStore) {
+        let sim_fs = Arc::new(SimDocFs::new(grants));
+        let clock = Arc::new(FixedClock::new(
+            Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap(),
+        ));
+        let store = MeetingDocStore::with_capabilities(
+            PathBuf::from("/sim/live-doc"),
+            PathBuf::from("/sim/agents.allow"),
+            Some(PathBuf::from("/sim/current-notes.md")),
+            sim_fs.clone(),
+            clock.clone(),
+        );
+        (sim_fs, clock, store)
+    }
+
+    #[test]
+    fn advice_cap_eviction_keeps_card_ids_strictly_unique() {
+        let (_fs, _clock, store) = sim_store(&[("strategist", "live_doc.advice")]);
+        store.init("sess-cap", None, &[]).unwrap();
+
+        let mut rev = 0;
+        for i in 1..=(MAX_ADVICE_CARDS + 5) {
+            let out = store
+                .apply_agent_write(AgentSectionWrite {
+                    session_id: Some("sess-cap".into()),
+                    section: SectionKind::Advice,
+                    expected_rev: rev,
+                    agent_id: "strategist".into(),
+                    content: format!("Tip {i}"),
+                    citations: cite(&format!("line-{i}")),
+                    ttl_secs: None,
+                })
+                .unwrap();
+            rev = out.doc.advice.rev;
+        }
+
+        let doc = store.load(Some("sess-cap")).unwrap();
+        assert_eq!(doc.advice.cards.len(), MAX_ADVICE_CARDS);
+        let unique_ids: BTreeSet<&str> = doc.advice.cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            doc.advice.cards.len(),
+            "advice card IDs must stay strictly unique after cap eviction"
+        );
+        assert_eq!(doc.advice.cards.first().unwrap().id, "c6");
+        assert_eq!(
+            doc.advice.cards.last().unwrap().id,
+            format!("c{}", MAX_ADVICE_CARDS + 5)
+        );
+    }
+
+    #[test]
+    fn sim_fs_fault_on_store_write_preserves_prior_doc_and_leaves_no_temp_files() {
+        let (sim_fs, _clock, store) = sim_store(&[("strategist", "live_doc.outline")]);
+        store
+            .init("sess-fault", Some("Fault Proof".into()), &[])
+            .unwrap();
+        store
+            .append_user_note(Some("sess-fault"), "First committed note", None)
+            .unwrap();
+
+        // Inject ENOSPC on the 1st write of the next mutation (meeting-doc.json).
+        sim_fs.inject_fault(1, ErrorKind::StorageFull);
+        let err = store
+            .append_user_note(Some("sess-fault"), "Should fail atomically", None)
+            .unwrap_err();
+        assert!(matches!(err, MeetingDocError::Io(_)));
+        assert!(
+            sim_fs.temp_files().is_empty(),
+            "failed atomic write must not leave orphan temp files"
+        );
+
+        // Prior committed state must remain intact and readable.
+        let loaded = store.load(Some("sess-fault")).unwrap();
+        assert_eq!(loaded.notes.entries.len(), 1);
+        assert_eq!(loaded.notes.entries[0].text, "First committed note");
+        let md = sim_fs.read_text(&store.projection_path()).unwrap();
+        assert!(md.contains("First committed note"));
+        assert!(!md.contains("Should fail atomically"));
+    }
+
+    #[test]
+    fn sim_fs_fault_on_projection_write_recovers_cleanly_on_next_write() {
+        let (sim_fs, _clock, store) = sim_store(&[("strategist", "live_doc.outline")]);
+        store.init("sess-proj", None, &[]).unwrap();
+
+        // 1st write is meeting-doc.json (succeeds), 2nd write is meeting-doc.md (fails EIO).
+        sim_fs.inject_fault(2, ErrorKind::Other);
+        let err = store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-proj".into()),
+                section: SectionKind::Outline,
+                expected_rev: 0,
+                agent_id: "strategist".into(),
+                content: "- Authoritative outline".into(),
+                citations: cite("line-1"),
+                ttl_secs: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, MeetingDocError::Io(_)));
+        assert!(sim_fs.temp_files().is_empty());
+
+        // Canonical store kept the outline; next write heals the stale projection.
+        sim_fs.clear_fault();
+        let loaded = store.load(Some("sess-proj")).unwrap();
+        assert_eq!(loaded.outline.body, "- Authoritative outline");
+        let outcome = store
+            .append_user_note(Some("sess-proj"), "Follow up", None)
+            .unwrap();
+        assert!(outcome.projection_tamper_detected);
+        let md = sim_fs.read_text(&store.projection_path()).unwrap();
+        assert!(md.contains("- Authoritative outline"));
+        assert!(md.contains("Follow up"));
+    }
+
+    #[test]
+    fn real_write_atomic_cleans_up_temp_file_on_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // Put a directory at the target path so fs::rename(file, dir) fails on all platforms.
+        let blocking_dir = dir.path().join("meeting-doc.json");
+        fs::create_dir(&blocking_dir).unwrap();
+
+        let err = write_atomic_0600(&blocking_dir, b"payload").unwrap_err();
+        assert!(err.raw_os_error().is_some() || err.kind() != ErrorKind::NotFound);
+
+        let leftover_temps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "write_atomic_0600 leaked temp files after failure: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_clock_deterministically_expires_advice_cards_in_projection() {
+        let (sim_fs, clock, store) = sim_store(&[("strategist", "live_doc.advice")]);
+        store.init("sess-ttl", None, &[]).unwrap();
+
+        store
+            .apply_agent_write(AgentSectionWrite {
+                session_id: Some("sess-ttl".into()),
+                section: SectionKind::Advice,
+                expected_rev: 0,
+                agent_id: "strategist".into(),
+                content: "Ask about timeline risk".into(),
+                citations: cite("line-5"),
+                ttl_secs: Some(60),
+            })
+            .unwrap();
+
+        // At +59s, card is still active in the rendered projection.
+        clock.advance(Duration::seconds(59));
+        store
+            .append_user_note(Some("sess-ttl"), "t+59", None)
+            .unwrap();
+        let md_59 = sim_fs.read_text(&store.projection_path()).unwrap();
+        assert!(md_59.contains("Ask about timeline risk"));
+
+        // At +60s, card expires deterministically with zero wall-clock sleeps.
+        clock.advance(Duration::seconds(1));
+        store
+            .append_user_note(Some("sess-ttl"), "t+60", None)
+            .unwrap();
+        let md_60 = sim_fs.read_text(&store.projection_path()).unwrap();
+        assert!(!md_60.contains("Ask about timeline risk"));
+        assert!(md_60.contains("_No active advice._"));
+    }
+
+    // ── Blood-inspired exhaustive BFS model check for RFC 0008 MeetingDoc ─
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct DocModelState {
+        store_json: String,
+        projection_md: String,
+        projection_tampered: bool,
+        expected_notes: u8,
+        expected_agenda: Vec<&'static str>,
+        expected_accepted_decisions: Vec<&'static str>,
+        frozen: bool,
+        prior_rev: u64,
+        violation: Option<(&'static str, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DocAction {
+        UserAddNote,
+        UserAddAgenda,
+        AgentUpdateAgendaValid,
+        AgentWriteOutlineValid,
+        AgentWriteOutlineStale,
+        AgentWriteOutlineUncited,
+        AgentWriteOutlineUnauthorized,
+        AgentWriteUserNotes,
+        AgentProposeDecision,
+        UserAcceptDecision,
+        UserDismissDecision,
+        UserFreeze,
+        TamperProjection,
+    }
+
+    struct MeetingDocModel;
+
+    impl MeetingDocModel {
+        const GRANTS: &'static [(&'static str, &'static str)] = &[
+            ("strategist", "live_doc.agenda"),
+            ("strategist", "live_doc.outline"),
+            ("strategist", "live_doc.advice"),
+            ("strategist", "live_doc.questions"),
+            ("strategist", "live_doc.decisions"),
+        ];
+
+        fn hydrate(state: &DocModelState) -> (Arc<SimDocFs>, MeetingDocStore) {
+            let (sim_fs, _clock, store) = sim_store(Self::GRANTS);
+            sim_fs.overwrite_raw(&store.store_path(), state.store_json.as_bytes());
+            sim_fs.overwrite_raw(&store.projection_path(), state.projection_md.as_bytes());
+            (sim_fs, store)
+        }
+
+        fn fail_state(
+            state: &DocModelState,
+            invariant: &'static str,
+            detail: impl Into<String>,
+        ) -> DocModelState {
+            let mut next = state.clone();
+            next.violation = Some((invariant, detail.into()));
+            next
+        }
+    }
+
+    impl Model for MeetingDocModel {
+        type State = DocModelState;
+        type Action = DocAction;
+
+        fn init(&self) -> Vec<Self::State> {
+            let (sim_fs, _clock, store) = sim_store(Self::GRANTS);
+            let doc = store.init("sess-model", Some("Model".into()), &[]).unwrap();
+            let store_json = sim_fs.read_text(&store.store_path()).unwrap();
+            let projection_md = sim_fs.read_text(&store.projection_path()).unwrap();
+            vec![DocModelState {
+                store_json,
+                projection_md,
+                projection_tampered: false,
+                expected_notes: 0,
+                expected_agenda: Vec::new(),
+                expected_accepted_decisions: Vec::new(),
+                frozen: doc.frozen,
+                prior_rev: doc.revision,
+                violation: None,
+            }]
+        }
+
+        fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+            if state.violation.is_some() {
+                return;
+            }
+            let doc: MeetingDoc = serde_json::from_str(&state.store_json).unwrap();
+            if state.expected_notes < 1 {
+                out.push(DocAction::UserAddNote);
+            }
+            if state.expected_agenda.is_empty() {
+                out.push(DocAction::UserAddAgenda);
+            }
+            if doc
+                .agenda
+                .items
+                .first()
+                .is_some_and(|i| i.status == AgendaStatus::Open)
+            {
+                out.push(DocAction::AgentUpdateAgendaValid);
+            }
+            if doc.outline.rev < 1 {
+                out.push(DocAction::AgentWriteOutlineValid);
+            }
+            // Adversarial agent actions tested in EVERY reachable state (live + frozen).
+            out.push(DocAction::AgentWriteOutlineStale);
+            out.push(DocAction::AgentWriteOutlineUncited);
+            out.push(DocAction::AgentWriteOutlineUnauthorized);
+            out.push(DocAction::AgentWriteUserNotes);
+            if doc.decisions.items.is_empty() {
+                out.push(DocAction::AgentProposeDecision);
+            }
+            if doc
+                .decisions
+                .items
+                .first()
+                .is_some_and(|d| d.status == ProposalStatus::Proposed)
+            {
+                out.push(DocAction::UserAcceptDecision);
+                out.push(DocAction::UserDismissDecision);
+            }
+            if !state.frozen {
+                out.push(DocAction::UserFreeze);
+            }
+            if !state.projection_tampered {
+                out.push(DocAction::TamperProjection);
+            }
+        }
+
+        fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            let (sim_fs, store) = Self::hydrate(state);
+            let before_doc = store.load(Some("sess-model")).unwrap();
+
+            let mut expected_notes = state.expected_notes;
+            let mut expected_agenda = state.expected_agenda.clone();
+            let mut expected_accepted = state.expected_accepted_decisions.clone();
+
+            match action {
+                DocAction::TamperProjection => {
+                    sim_fs.overwrite_raw(&store.projection_path(), b"# AGENT TAMPERED\n");
+                    let mut next = state.clone();
+                    next.projection_md = sim_fs.read_text(&store.projection_path()).unwrap();
+                    next.projection_tampered = true;
+                    Some(next)
+                }
+                DocAction::AgentWriteOutlineStale => {
+                    let stale_rev = before_doc.outline.rev + 1;
+                    let res = store.apply_agent_write(AgentSectionWrite {
+                        session_id: Some("sess-model".into()),
+                        section: SectionKind::Outline,
+                        expected_rev: stale_rev,
+                        agent_id: "strategist".into(),
+                        content: "- Stale".into(),
+                        citations: cite("line-stale"),
+                        ttl_secs: None,
+                    });
+                    if res.is_ok() {
+                        return Some(Self::fail_state(
+                            state,
+                            "stale_revision_rejected",
+                            "stale outline write unexpectedly succeeded",
+                        ));
+                    }
+                    let after_json = sim_fs.read_text(&store.store_path()).unwrap();
+                    if after_json != state.store_json {
+                        return Some(Self::fail_state(
+                            state,
+                            "failed_write_is_atomic",
+                            "rejected stale write mutated store bytes",
+                        ));
+                    }
+                    Some(state.clone())
+                }
+                DocAction::AgentWriteOutlineUncited => {
+                    let res = store.apply_agent_write(AgentSectionWrite {
+                        session_id: Some("sess-model".into()),
+                        section: SectionKind::Outline,
+                        expected_rev: before_doc.outline.rev,
+                        agent_id: "strategist".into(),
+                        content: "- Uncited".into(),
+                        citations: vec![],
+                        ttl_secs: None,
+                    });
+                    if !matches!(res, Err(MeetingDocError::MissingCitation)) {
+                        return Some(Self::fail_state(
+                            state,
+                            "citations_mandatory",
+                            format!("uncited write returned {res:?}"),
+                        ));
+                    }
+                    Some(state.clone())
+                }
+                DocAction::AgentWriteOutlineUnauthorized => {
+                    let res = store.apply_agent_write(AgentSectionWrite {
+                        session_id: Some("sess-model".into()),
+                        section: SectionKind::Outline,
+                        expected_rev: before_doc.outline.rev,
+                        agent_id: "rogue".into(),
+                        content: "- Rogue".into(),
+                        citations: cite("line-rogue"),
+                        ttl_secs: None,
+                    });
+                    if !matches!(res, Err(MeetingDocError::NotAllowlisted { .. })) {
+                        return Some(Self::fail_state(
+                            state,
+                            "allowlist_enforced",
+                            format!("unauthorized agent write returned {res:?}"),
+                        ));
+                    }
+                    Some(state.clone())
+                }
+                DocAction::AgentWriteUserNotes => {
+                    let res = store.apply_agent_write(AgentSectionWrite {
+                        session_id: Some("sess-model".into()),
+                        section: SectionKind::Notes,
+                        expected_rev: before_doc.notes.rev,
+                        agent_id: "strategist".into(),
+                        content: "Hijacked".into(),
+                        citations: cite("line-hijack"),
+                        ttl_secs: None,
+                    });
+                    if !matches!(res, Err(MeetingDocError::UserOwnedSection { .. })) {
+                        return Some(Self::fail_state(
+                            state,
+                            "notes_immutable_to_agents",
+                            format!("agent write to notes returned {res:?}"),
+                        ));
+                    }
+                    Some(state.clone())
+                }
+                DocAction::UserAddNote => {
+                    let outcome = store
+                        .append_user_note(Some("sess-model"), "User note", None)
+                        .ok()?;
+                    expected_notes += 1;
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::UserAddAgenda => {
+                    let outcome = store
+                        .add_agenda_item(Some("sess-model"), "Confirm launch date")
+                        .ok()?;
+                    expected_agenda.push("Confirm launch date");
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::AgentUpdateAgendaValid => {
+                    let res = store.apply_agent_agenda_status(AgentAgendaUpdate {
+                        session_id: Some("sess-model".into()),
+                        item_id: "a1".into(),
+                        status: AgendaStatus::Covered,
+                        expected_rev: before_doc.agenda.rev,
+                        agent_id: "strategist".into(),
+                        citations: cite("line-agenda"),
+                    });
+                    if state.frozen {
+                        if !matches!(res, Err(MeetingDocError::Frozen { .. })) {
+                            return Some(Self::fail_state(
+                                state,
+                                "frozen_blocks_agent_writes",
+                                format!("frozen agenda update returned {res:?}"),
+                            ));
+                        }
+                        return Some(state.clone());
+                    }
+                    let outcome = res.ok()?;
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::AgentWriteOutlineValid => {
+                    let res = store.apply_agent_write(AgentSectionWrite {
+                        session_id: Some("sess-model".into()),
+                        section: SectionKind::Outline,
+                        expected_rev: before_doc.outline.rev,
+                        agent_id: "strategist".into(),
+                        content: "- Draft outline".into(),
+                        citations: cite("line-outline"),
+                        ttl_secs: None,
+                    });
+                    if state.frozen {
+                        if !matches!(res, Err(MeetingDocError::Frozen { .. })) {
+                            return Some(Self::fail_state(
+                                state,
+                                "frozen_blocks_agent_writes",
+                                format!("frozen outline write returned {res:?}"),
+                            ));
+                        }
+                        return Some(state.clone());
+                    }
+                    let outcome = res.ok()?;
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::AgentProposeDecision => {
+                    let res = store.apply_agent_write(AgentSectionWrite {
+                        session_id: Some("sess-model".into()),
+                        section: SectionKind::Decisions,
+                        expected_rev: before_doc.decisions.rev,
+                        agent_id: "strategist".into(),
+                        content: "Ship v1 Friday".into(),
+                        citations: cite("line-dec"),
+                        ttl_secs: None,
+                    });
+                    if state.frozen {
+                        if !matches!(res, Err(MeetingDocError::Frozen { .. })) {
+                            return Some(Self::fail_state(
+                                state,
+                                "frozen_blocks_agent_writes",
+                                format!("frozen decision proposal returned {res:?}"),
+                            ));
+                        }
+                        return Some(state.clone());
+                    }
+                    let outcome = res.ok()?;
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::UserAcceptDecision => {
+                    let outcome = store
+                        .decide_proposal(
+                            Some("sess-model"),
+                            SectionKind::Decisions,
+                            "d1",
+                            UserDecisionAction::Accept,
+                        )
+                        .ok()?;
+                    expected_accepted.push("Ship v1 Friday");
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::UserDismissDecision => {
+                    let outcome = store
+                        .decide_proposal(
+                            Some("sess-model"),
+                            SectionKind::Decisions,
+                            "d1",
+                            UserDecisionAction::Dismiss,
+                        )
+                        .ok()?;
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+                DocAction::UserFreeze => {
+                    let outcome = store.freeze(Some("sess-model")).ok()?;
+                    Some(finish_model_step(
+                        state,
+                        &sim_fs,
+                        &store,
+                        outcome,
+                        expected_notes,
+                        expected_agenda,
+                        expected_accepted,
+                    ))
+                }
+            }
+        }
+
+        fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+            if let Some((inv, detail)) = &state.violation {
+                broken.push(InvariantFailure::new(inv, detail.clone()));
+                return;
+            }
+            let doc: MeetingDoc = serde_json::from_str(&state.store_json).unwrap();
+            if doc.notes.entries.len() != state.expected_notes as usize {
+                broken.push(InvariantFailure::new(
+                    "notes_immutable_to_agents",
+                    format!(
+                        "expected {} notes, found {}",
+                        state.expected_notes,
+                        doc.notes.entries.len()
+                    ),
+                ));
+            }
+            let actual_agenda: Vec<&str> =
+                doc.agenda.items.iter().map(|i| i.text.as_str()).collect();
+            if actual_agenda != state.expected_agenda {
+                broken.push(InvariantFailure::new(
+                    "agenda_wording_immutable",
+                    format!(
+                        "agenda wording drifted: expected {:?}, got {:?}",
+                        state.expected_agenda, actual_agenda
+                    ),
+                ));
+            }
+            let actual_accepted: Vec<&str> = doc
+                .accepted_decisions()
+                .into_iter()
+                .map(|d| d.text.as_str())
+                .collect();
+            if actual_accepted != state.expected_accepted_decisions {
+                broken.push(InvariantFailure::new(
+                    "accepted_decisions_user_only",
+                    format!(
+                        "accepted decisions mismatch: expected {:?}, got {:?}",
+                        state.expected_accepted_decisions, actual_accepted
+                    ),
+                ));
+            }
+            if doc.revision < state.prior_rev {
+                broken.push(InvariantFailure::new(
+                    "revisions_monotonic",
+                    format!("revision regressed {} -> {}", state.prior_rev, doc.revision),
+                ));
+            }
+            if state.frozen && !doc.frozen {
+                broken.push(InvariantFailure::new(
+                    "freeze_is_irreversible",
+                    "frozen doc transitioned back to live",
+                ));
+            }
+        }
+    }
+
+    fn finish_model_step(
+        prev: &DocModelState,
+        sim_fs: &SimDocFs,
+        store: &MeetingDocStore,
+        outcome: WriteOutcome,
+        expected_notes: u8,
+        expected_agenda: Vec<&'static str>,
+        expected_accepted_decisions: Vec<&'static str>,
+    ) -> DocModelState {
+        if !sim_fs.temp_files().is_empty() {
+            return MeetingDocModel::fail_state(
+                prev,
+                "no_temp_files_leaked",
+                "temp files remained after write",
+            );
+        }
+        let projection_md = sim_fs.read_text(&store.projection_path()).unwrap();
+        if prev.projection_tampered && !outcome.projection_tamper_detected {
+            return MeetingDocModel::fail_state(
+                prev,
+                "tamper_always_detected",
+                "tampered projection was not reported on subsequent write",
+            );
+        }
+        if projection_md.contains("# AGENT TAMPERED") {
+            return MeetingDocModel::fail_state(
+                prev,
+                "tamper_always_healed",
+                "tampered projection content survived overwrite",
+            );
+        }
+        DocModelState {
+            store_json: sim_fs.read_text(&store.store_path()).unwrap(),
+            projection_md,
+            projection_tampered: false,
+            expected_notes,
+            expected_agenda,
+            expected_accepted_decisions,
+            frozen: outcome.doc.frozen,
+            prior_rev: outcome.doc.revision,
+            violation: None,
+        }
+    }
+
+    #[test]
+    fn meeting_doc_state_machine_is_exhaustively_proved_by_model_checker() {
+        let verdict = explore_bfs(
+            &MeetingDocModel,
+            ExploreConfig {
+                max_states: 10_000,
+                max_depth: 20,
+            },
+        );
+        verdict.assert_proved("meeting_doc_rfc_0008");
     }
 }

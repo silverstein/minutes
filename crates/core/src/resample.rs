@@ -34,6 +34,14 @@ impl InputStreamDiagnostics {
         }
     }
 
+    pub(crate) fn record_xrun_for_budget_test(&self, fatal: &AtomicBool) {
+        self.handle_error(cpal::ErrorKind::Xrun.into(), fatal);
+    }
+
+    pub(crate) fn xrun_count(&self) -> u64 {
+        self.xruns.load(Ordering::Relaxed)
+    }
+
     pub fn report_pending(&self) {
         self.report_pending_with(|entry| {
             // The desktop has no tracing subscriber. Persist content-free
@@ -172,6 +180,30 @@ impl BandLimitedResampler {
         if count > 0 {
             on_samples(&batch[..count]);
         }
+    }
+}
+
+/// Pre-allocated audio callback stepper used by allocation-budget integration tests.
+pub(crate) struct ResamplerStepper {
+    resampler: BandLimitedResampler,
+    batch: [f32; 1024],
+}
+
+impl ResamplerStepper {
+    pub(crate) fn new(input_rate: u32) -> Self {
+        Self {
+            resampler: BandLimitedResampler::new(input_rate),
+            batch: [0.0; 1024],
+        }
+    }
+
+    pub(crate) fn process_mono_chunk(&mut self, input: &[f32]) -> usize {
+        let mut emitted = 0usize;
+        self.resampler
+            .process(input.iter().copied(), &mut self.batch, &mut |samples| {
+                emitted += samples.len();
+            });
+        emitted
     }
 }
 

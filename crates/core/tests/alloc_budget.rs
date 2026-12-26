@@ -202,3 +202,44 @@ fn live_partial_control_and_saturation_paths_perform_zero_heap_allocations() {
     ));
     assert!(event.1.is_none());
 }
+
+#[cfg(feature = "streaming")]
+#[test]
+fn silero_vad_smoothing_performs_zero_heap_allocations() {
+    use minutes_core::silero_smoothing::{should_reset_quiet_state, Smoothing, SmoothingParams};
+
+    let mut smoother = Smoothing::new(SmoothingParams::whisper_silero_defaults());
+    let mut quiet_windows = 0usize;
+    let probs = [
+        0.0_f32,
+        0.1,
+        0.85,
+        0.92,
+        0.95,
+        0.90,
+        0.88,
+        0.12,
+        0.02,
+        f32::NAN,
+        f32::INFINITY,
+        0.0,
+    ];
+
+    let speaking_frames = assert_zero_allocs("silero_smoothing_steady_state", || {
+        let mut speaking = 0usize;
+        for _ in 0..64 {
+            for &prob in &probs {
+                let decision = smoother.feed(prob);
+                if decision.speaking {
+                    speaking += 1;
+                }
+                let _ = should_reset_quiet_state(smoother.is_triggered(), &mut quiet_windows);
+            }
+        }
+        speaking
+    });
+    assert!(
+        speaking_frames > 0,
+        "expected validated speech frames during smoothing budget check"
+    );
+}

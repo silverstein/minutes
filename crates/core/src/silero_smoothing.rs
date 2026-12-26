@@ -190,6 +190,10 @@ impl Smoothing {
     /// Feed one Silero probability for the next 512-sample window.
     /// Returns the smoothed per-window decision.
     pub fn feed(&mut self, prob: f32) -> SmoothedDecision {
+        // Fail-safe: non-finite ONNX outputs (NaN, +/-Inf) must be treated as
+        // silence so NaN cannot trap an active segment open in the hysteresis
+        // branch and +Inf cannot falsely trigger speech.
+        let prob = if prob.is_finite() { prob } else { 0.0 };
         let window_samples = WINDOW_SAMPLES as u64;
         let window_ms = window_samples * 1000 / SAMPLE_RATE as u64;
         let min_silence_samples =
@@ -568,5 +572,243 @@ mod tests {
             &mut quiet_windows
         ));
         assert_eq!(quiet_windows, 0);
+    }
+
+    #[test]
+    fn non_finite_probabilities_fail_safe_to_silence_and_never_trap_vad_open() {
+        let mut sm = Smoothing::new(SmoothingParams::whisper_silero_defaults());
+
+        // From silence, NaN and +/-Inf must never trigger or emit speech.
+        for prob in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let d = sm.feed(prob);
+            assert!(!d.speaking, "non-finite {prob:?} must not emit speech");
+            assert!(!sm.is_triggered(), "non-finite {prob:?} must not trigger");
+        }
+
+        // Open and validate a real speech segment.
+        for _ in 0..8 {
+            let _ = sm.feed(0.9);
+        }
+        assert!(sm.is_triggered());
+        assert!(sm.feed(0.9).speaking);
+
+        // A sustained stream of NaN/Inf must close the segment within
+        // min_silence_duration_ms instead of trapping it open in hysteresis.
+        for _ in 0..25 {
+            let _ = sm.feed(f32::NAN);
+        }
+        assert!(
+            !sm.is_triggered(),
+            "NaN stream trapped Silero smoothing open"
+        );
+        assert!(!sm.feed(f32::INFINITY).speaking);
+    }
+
+    // ── Blood-inspired exhaustive BFS model check for Silero VAD FSM ─────
+
+    use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct VadModelState {
+        triggered: bool,
+        validated: bool,
+        high_prob_windows: u8,
+        /// `None` when `temp_end_sample == 0`; otherwise `Some(elapsed_windows)` since `temp_end`.
+        hangover_elapsed_windows: Option<u8>,
+        quiet_windows: u8,
+        speaking: bool,
+        silence_ms_nonzero: bool,
+        violation: Option<(&'static str, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ProbInput {
+        High,
+        Hysteresis,
+        Low,
+        Nan,
+        PosInf,
+        NegInf,
+    }
+
+    impl ProbInput {
+        fn value(self) -> f32 {
+            match self {
+                Self::High => 0.8,
+                Self::Hysteresis => 0.1,
+                Self::Low => 0.0,
+                Self::Nan => f32::NAN,
+                Self::PosInf => f32::INFINITY,
+                Self::NegInf => f32::NEG_INFINITY,
+            }
+        }
+
+        fn is_non_finite(self) -> bool {
+            matches!(self, Self::Nan | Self::PosInf | Self::NegInf)
+        }
+    }
+
+    struct SileroSmoothingModel {
+        params: SmoothingParams,
+        min_speech_windows: u8,
+        min_silence_windows: u8,
+    }
+
+    impl SileroSmoothingModel {
+        fn hydrate(&self, state: &VadModelState) -> Smoothing {
+            let ws = WINDOW_SAMPLES as u64;
+            let current_sample = 100 * ws;
+            let temp_end_sample = state
+                .hangover_elapsed_windows
+                .map(|elapsed| current_sample - (elapsed as u64) * ws)
+                .unwrap_or(0);
+            Smoothing {
+                params: self.params,
+                triggered: state.triggered,
+                validated: state.validated,
+                high_prob_run_samples: (state.high_prob_windows as u64) * ws,
+                temp_end_sample,
+                current_sample,
+                active_segment_start_sample: state.triggered.then_some(current_sample),
+                silence_ms: if state.silence_ms_nonzero { 32 } else { 0 },
+            }
+        }
+    }
+
+    impl Model for SileroSmoothingModel {
+        type State = VadModelState;
+        type Action = ProbInput;
+
+        fn init(&self) -> Vec<Self::State> {
+            vec![VadModelState {
+                triggered: false,
+                validated: false,
+                high_prob_windows: 0,
+                hangover_elapsed_windows: None,
+                quiet_windows: 0,
+                speaking: false,
+                silence_ms_nonzero: false,
+                violation: None,
+            }]
+        }
+
+        fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+            if state.violation.is_some() {
+                return;
+            }
+            out.extend_from_slice(&[
+                ProbInput::High,
+                ProbInput::Hysteresis,
+                ProbInput::Low,
+                ProbInput::Nan,
+                ProbInput::PosInf,
+                ProbInput::NegInf,
+            ]);
+        }
+
+        fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            let mut sm = self.hydrate(state);
+            let decision = sm.feed(action.value());
+            let mut quiet = state.quiet_windows as usize;
+            let reset_fired = should_reset_quiet_state(sm.is_triggered(), &mut quiet);
+
+            let mut violation = None;
+            if decision.speaking && decision.silence_ms != 0 {
+                violation = Some((
+                    "speaking_resets_silence_ms",
+                    format!("speaking=true but silence_ms={}", decision.silence_ms),
+                ));
+            } else if decision.speaking != (sm.triggered && sm.validated) {
+                violation = Some((
+                    "speaking_matches_triggered_and_validated",
+                    "speaking output diverged from triggered && validated".into(),
+                ));
+            } else if sm.is_triggered() && (reset_fired || quiet != 0) {
+                violation = Some((
+                    "quiet_reset_never_fires_while_triggered",
+                    format!("quiet reset fired={reset_fired} quiet={quiet} while triggered"),
+                ));
+            } else if action.is_non_finite()
+                && !state.triggered
+                && (sm.triggered || decision.speaking)
+            {
+                violation = Some((
+                    "non_finite_never_triggers_speech",
+                    format!("{action:?} triggered speech from silence"),
+                ));
+            } else if action.is_non_finite() && sm.high_prob_run_samples != 0 {
+                violation = Some((
+                    "non_finite_clears_high_prob_run",
+                    format!(
+                        "{action:?} left high_prob_run_samples={}",
+                        sm.high_prob_run_samples
+                    ),
+                ));
+            }
+
+            let ws = WINDOW_SAMPLES as u64;
+            let high_prob_windows =
+                (sm.high_prob_run_samples / ws).min(self.min_speech_windows as u64) as u8;
+            let hangover_elapsed_windows = if sm.temp_end_sample == 0 {
+                None
+            } else {
+                let elapsed = (sm.current_sample.saturating_sub(sm.temp_end_sample) / ws)
+                    .min(self.min_silence_windows as u64) as u8;
+                Some(elapsed)
+            };
+
+            Some(VadModelState {
+                triggered: sm.triggered,
+                validated: sm.validated,
+                high_prob_windows,
+                hangover_elapsed_windows,
+                quiet_windows: (quiet.min(SILENCE_STATE_RESET_WINDOWS)) as u8,
+                speaking: decision.speaking,
+                silence_ms_nonzero: decision.silence_ms > 0,
+                violation,
+            })
+        }
+
+        fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+            if let Some((inv, detail)) = &state.violation {
+                broken.push(InvariantFailure::new(inv, detail.clone()));
+                return;
+            }
+            if state.validated && !state.triggered {
+                broken.push(InvariantFailure::new(
+                    "validated_implies_triggered",
+                    "validated stayed true after triggered cleared",
+                ));
+            }
+            if state.hangover_elapsed_windows.is_some() && !state.triggered {
+                broken.push(InvariantFailure::new(
+                    "hangover_cleared_on_segment_end",
+                    "temp_end remained set after triggered cleared",
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn silero_smoothing_fsm_is_exhaustively_proved_by_model_checker() {
+        let model = SileroSmoothingModel {
+            params: SmoothingParams {
+                threshold: 0.2,
+                neg_threshold: 0.05,
+                min_speech_duration_ms: 64,  // 2 windows
+                min_silence_duration_ms: 64, // 2 windows
+                speech_pad_ms: 32,
+            },
+            min_speech_windows: 2,
+            min_silence_windows: 2,
+        };
+        let verdict = explore_bfs(
+            &model,
+            ExploreConfig {
+                max_states: 20_000,
+                max_depth: 40,
+            },
+        );
+        verdict.assert_proved("silero_vad_smoothing_fsm");
     }
 }

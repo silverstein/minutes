@@ -1060,7 +1060,7 @@ fn write_event_seq_sidecar_inner(seq: u64) -> std::io::Result<()> {
     }
 
     let tmp_path = event_seq_tmp_path();
-    {
+    let write_result = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -1071,15 +1071,22 @@ fn write_event_seq_sidecar_inner(seq: u64) -> std::io::Result<()> {
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
 
         writeln!(file, "{seq}")?;
-        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+
+        fs::rename(&tmp_path, &path)?;
+
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
 
-    fs::rename(&tmp_path, &path)?;
-
-    #[cfg(unix)]
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-
-    Ok(())
+    write_result
 }
 
 fn write_event_seq_sidecar_at_least_inner(seq: u64) -> std::io::Result<()> {
@@ -1349,15 +1356,26 @@ fn read_all_event_envelopes_inner() -> std::io::Result<Vec<EventEnvelope>> {
 
 /// Rotate the event file if it exceeds 10MB.
 fn rotate_if_needed() -> std::io::Result<()> {
+    rotate_if_needed_at_limit(MAX_EVENT_FILE_BYTES)
+}
+
+fn rotate_if_needed_at_limit(limit_bytes: u64) -> std::io::Result<()> {
     let path = events_path();
     if !path.exists() {
         return Ok(());
     }
 
     let metadata = fs::metadata(&path)?;
-    if metadata.len() < MAX_EVENT_FILE_BYTES {
+    if metadata.len() < limit_bytes {
         return Ok(());
     }
+
+    // Durably persist the active log's high-water seq into events.seq BEFORE
+    // renaming events.jsonl into a dated archive. Otherwise, if a prior
+    // sidecar update failed and we crash after rename (before appending the
+    // new event), latest_event_seq_inner() would see the stale sidecar + an
+    // empty active log and reuse sequence numbers already in the archive.
+    write_event_seq_sidecar_at_least_inner(0)?;
 
     let rotated = rotated_events_path_for(Local::now());
     fs::rename(&path, &rotated)?;
@@ -3020,5 +3038,208 @@ claude-sidekick: live_doc.decision, live_doc.adivce, totally_bogus
 
         assert_eq!(warnings[2].scope, "totally_bogus");
         assert_eq!(warnings[2].suggestion, None);
+    }
+
+    #[test]
+    fn rotate_syncs_stale_seq_sidecar_before_renaming_active_log() {
+        with_temp_home(|_| {
+            // Append 3 events so active log holds seq 1..=3.
+            for idx in 1..=3 {
+                append_event_strict(MinutesEvent::NoteAdded {
+                    meeting_path: format!("/tmp/note-{idx}.md"),
+                    text: format!("note-{idx}"),
+                })
+                .unwrap();
+            }
+            assert_eq!(latest_event_seq(), 3);
+
+            // Simulate a prior best-effort sidecar failure that left events.seq
+            // lagging behind the active log at seq=1.
+            write_event_seq_sidecar_inner(1).unwrap();
+
+            // Rotate active log into an archive, then simulate crashing before
+            // appending any new event (events.jsonl is now absent).
+            with_event_log_lock(|| rotate_if_needed_at_limit(1)).unwrap();
+            assert!(!events_path().exists());
+
+            // Sequence cursor MUST NOT regress to 1: pre-rotation sidecar sync
+            // preserved seq=3 across the empty-active-log window.
+            assert_eq!(latest_event_seq(), 3);
+
+            // Next appended event must advance to seq=4 (never reusing 2 or 3).
+            append_event_strict(MinutesEvent::NoteAdded {
+                meeting_path: "/tmp/post-rotate.md".into(),
+                text: "post-rotate".into(),
+            })
+            .unwrap();
+            let after = read_events_since_seq(3, None);
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].seq, 4);
+        });
+    }
+
+    // ── Blood-inspired exhaustive BFS model check for event log seq + rotation ─
+
+    use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model, Verdict};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct EventBusState {
+        sidecar: Option<u64>,
+        active_max: Option<u64>,
+        archive_max: Option<u64>,
+        committed_max: u64,
+        violation: Option<(&'static str, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EventBusAction {
+        AppendOk,
+        AppendSidecarFail,
+        RotateAndCrashBeforeAppend,
+        DeleteOrCorruptSidecar,
+    }
+
+    struct EventBusSeqModel {
+        sync_sidecar_before_rotate: bool,
+        max_seq: u64,
+    }
+
+    impl EventBusSeqModel {
+        fn read_latest_seq(state: &EventBusState) -> u64 {
+            // Mirrors `latest_event_seq_inner()`: when the sidecar exists, it
+            // takes max(sidecar, active_log_tail); only when the sidecar is
+            // missing/corrupt does it scan rotated archives.
+            if let Some(sidecar) = state.sidecar {
+                sidecar.max(state.active_max.unwrap_or(0))
+            } else {
+                state
+                    .active_max
+                    .unwrap_or(0)
+                    .max(state.archive_max.unwrap_or(0))
+            }
+        }
+    }
+
+    impl Model for EventBusSeqModel {
+        type State = EventBusState;
+        type Action = EventBusAction;
+
+        fn init(&self) -> Vec<Self::State> {
+            vec![EventBusState {
+                sidecar: None,
+                active_max: None,
+                archive_max: None,
+                committed_max: 0,
+                violation: None,
+            }]
+        }
+
+        fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+            if state.violation.is_some() {
+                return;
+            }
+            if state.committed_max < self.max_seq {
+                out.push(EventBusAction::AppendOk);
+                out.push(EventBusAction::AppendSidecarFail);
+            }
+            if state.active_max.is_some() {
+                out.push(EventBusAction::RotateAndCrashBeforeAppend);
+            }
+            if state.sidecar.is_some() {
+                out.push(EventBusAction::DeleteOrCorruptSidecar);
+            }
+        }
+
+        fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            let mut next = state.clone();
+            match action {
+                EventBusAction::AppendOk | EventBusAction::AppendSidecarFail => {
+                    let seq = Self::read_latest_seq(state) + 1;
+                    if seq <= state.committed_max {
+                        next.violation = Some((
+                            "seq_strictly_monotonic",
+                            format!(
+                                "assigned seq {seq} <= committed_max {}",
+                                state.committed_max
+                            ),
+                        ));
+                        return Some(next);
+                    }
+                    next.active_max = Some(seq);
+                    next.committed_max = next.committed_max.max(seq);
+                    if matches!(action, EventBusAction::AppendOk) {
+                        let synced = seq
+                            .max(state.sidecar.unwrap_or(0))
+                            .max(next.active_max.unwrap_or(0));
+                        next.sidecar = Some(synced);
+                    }
+                }
+                EventBusAction::RotateAndCrashBeforeAppend => {
+                    let active_max = state.active_max?;
+                    if self.sync_sidecar_before_rotate {
+                        let synced = state.sidecar.unwrap_or(0).max(active_max);
+                        next.sidecar = Some(synced);
+                    }
+                    next.archive_max = Some(state.archive_max.unwrap_or(0).max(active_max));
+                    next.active_max = None;
+                }
+                EventBusAction::DeleteOrCorruptSidecar => {
+                    next.sidecar = None;
+                }
+            }
+            Some(next)
+        }
+
+        fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+            if let Some((inv, detail)) = &state.violation {
+                broken.push(InvariantFailure::new(inv, detail.clone()));
+                return;
+            }
+            let observable = Self::read_latest_seq(state);
+            if observable < state.committed_max {
+                broken.push(InvariantFailure::new(
+                    "latest_seq_never_regresses",
+                    format!(
+                        "latest_event_seq() returned {observable} < committed_max {}",
+                        state.committed_max
+                    ),
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn event_log_seq_model_catches_bug_without_pre_rotation_sync_and_proves_fix() {
+        // Without pre-rotation sidecar sync, BFS finds the exact stale-sidecar
+        // + rotate crash counterexample automatically.
+        let broken = explore_bfs(
+            &EventBusSeqModel {
+                sync_sidecar_before_rotate: false,
+                max_seq: 4,
+            },
+            ExploreConfig {
+                max_states: 5_000,
+                max_depth: 12,
+            },
+        );
+        assert!(
+            matches!(broken, Verdict::Violated { ref failure, .. } if failure.invariant == "latest_seq_never_regresses"),
+            "expected model checker to catch stale-sidecar rotation bug, got {broken}"
+        );
+
+        // With pre-rotation sidecar sync (matching `rotate_if_needed`), every
+        // reachable interleaving of appends, sidecar failures, rotations, and
+        // sidecar deletions is exhaustively proved safe.
+        let proved = explore_bfs(
+            &EventBusSeqModel {
+                sync_sidecar_before_rotate: true,
+                max_seq: 4,
+            },
+            ExploreConfig {
+                max_states: 5_000,
+                max_depth: 12,
+            },
+        );
+        proved.assert_proved("event_bus_seq_crash_rotation");
     }
 }

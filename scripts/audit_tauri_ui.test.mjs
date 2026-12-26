@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { auditFrameGeometry, createFakeShellScript } from "./audit_tauri_ui.mjs";
+import {
+  auditFrameGeometry,
+  createFakeShellScript,
+  STRESS_FIXTURES,
+} from "./audit_tauri_ui.mjs";
 
 function cleanSnapshot(overrides = {}) {
   return {
@@ -198,7 +202,11 @@ test("auditFrameGeometry catches degenerate hit targets, missing reduced motion,
   assert.ok(codes.has("console_error"));
 });
 
-test("createFakeShellScript produces syntactically valid JS", () => {
+test("createFakeShellScript produces syntactically valid JS for default and stress fixtures", () => {
   const src = createFakeShellScript();
   assert.doesNotThrow(() => new Function(src));
+  const stressSrc = createFakeShellScript(STRESS_FIXTURES);
+  assert.doesNotThrow(() => new Function(stressSrc));
+  assert.ok(stressSrc.includes("高橋美咲"));
+  assert.ok(stressSrc.includes("عمر الفاروق"));
 });

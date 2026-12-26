@@ -26,6 +26,59 @@ const DEFAULT_VIEWPORTS = [
 ];
 
 /**
+ * Worst-case stress fixtures (long unbreakable strings, CJK/RTL/emoji,
+ * massive attendee lists, 1-letter titles, missing fields) used to catch
+ * real overflow, clipping, and overlap bugs in `tauri/src/index.html`.
+ */
+export const STRESS_FIXTURES = {
+  meetings: [
+    {
+      path: "/Users/demo/meetings/2026-12-26-unbreakable-enterprise-architecture-review.md",
+      title:
+        "SupercalifragilisticexpialidociousPlatformInfrastructurePostmortem2026Q4LaunchReadinessSync — alexandra.bartholomew-montgomery@enterprise-subdomain.example.org",
+      date: "2026-12-26T15:00:00Z",
+      duration: "14h 59m",
+      content_type: "meeting",
+      attendees: [
+        "Mat Silverstein",
+        "Alexandra Bartholomew-Montgomery-Smythe",
+        "高橋美咲",
+        "عمر الفاروق",
+        "Priya Subramanian",
+        "Jean-Luc Picard",
+        "Elena Rostova",
+        "Soren Lindqvist",
+        "Mei-Ling Zhou",
+        "Kwame Mensah",
+        "Sofia Alvarez",
+        "Nikolai Petrov",
+        "Hannah O'Connor",
+        "Kenji Watanabe",
+        "Fatima Al-Mansoor",
+        "Diego Morales",
+      ],
+      action_items_open: 999,
+      decisions_count: 42,
+      snippet:
+        "https://very-long-internal-runbook-hostname.corp.example.com/incidents/2026/12/26/unbreakable-identifier-string-without-spaces 🚀",
+      sensitivity: "normal",
+    },
+    {
+      path: "/Users/demo/meetings/2026-12-25-x.md",
+      title: "X",
+      date: "2026-12-25T18:30:00Z",
+      duration: "0m",
+      content_type: "memo",
+      attendees: [],
+      action_items_open: 0,
+      decisions_count: 0,
+      snippet: "",
+      sensitivity: "normal",
+    },
+  ],
+};
+
+/**
  * Pure geometry and contract audit over one captured frame snapshot.
  * Exported for deterministic unit testing without a browser.
  */
@@ -585,6 +638,7 @@ export async function runHeadlessAudit({
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   htmlPath = resolve("tauri/src/index.html"),
   viewports = DEFAULT_VIEWPORTS,
+  includeStress = false,
 } = {}) {
   const profile = await mkdtemp(join(tmpdir(), "minutes-ui-audit-"));
   const frontendUrl = pathToFileURL(htmlPath).href;
@@ -634,18 +688,33 @@ export async function runHeadlessAudit({
       }
     });
 
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: createFakeShellScript(),
-    });
+    const scenarios = [
+      ...viewports.map((vp) => ({ ...vp, fixtures: {}, openSettings: vp.name === "desktop-standard" })),
+      ...(includeStress
+        ? [
+            { name: "desktop-empty", width: 1200, height: 800, fixtures: { meetings: [] }, openSettings: false },
+            { name: "desktop-stress-narrow", width: 760, height: 580, fixtures: STRESS_FIXTURES, openSettings: false },
+          ]
+        : []),
+    ];
 
     const reports = [];
-    for (const vp of viewports) {
+    let scriptId = null;
+    for (const sc of scenarios) {
       consoleErrors.length = 0;
       pageErrors.length = 0;
 
+      if (scriptId) {
+        await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId });
+      }
+      const added = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: createFakeShellScript(sc.fixtures),
+      });
+      scriptId = added.identifier;
+
       await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: vp.width,
-        height: vp.height,
+        width: sc.width,
+        height: sc.height,
         deviceScaleFactor: 1,
         mobile: false,
       });
@@ -671,7 +740,7 @@ export async function runHeadlessAudit({
       };
       const audit = auditFrameGeometry(snapshot);
       reports.push({
-        name: vp.name,
+        name: sc.name,
         invokesCount: snapshot.invokesCount,
         reducedMotionRuleCount: snapshot.reducedMotionRuleCount,
         ...audit,
@@ -679,7 +748,7 @@ export async function runHeadlessAudit({
 
       // On the primary desktop viewport, also exercise opening the Settings
       // overlay and audit its rendered controls.
-      if (vp.name === "desktop-standard") {
+      if (sc.openSettings) {
         consoleErrors.length = 0;
         pageErrors.length = 0;
         await cdp.send("Runtime.evaluate", {
@@ -726,11 +795,12 @@ const isCli =
 if (isCli) {
   const args = process.argv.slice(2);
   const asJson = args.includes("--json");
+  const includeStress = args.includes("--stress");
   const chromeIdx = args.indexOf("--chrome");
   const chromePath = chromeIdx >= 0 ? args[chromeIdx + 1] : undefined;
 
   try {
-    const result = await runHeadlessAudit({ chromePath });
+    const result = await runHeadlessAudit({ chromePath, includeStress });
     if (asJson) {
       console.log(JSON.stringify(result, null, 2));
     } else {

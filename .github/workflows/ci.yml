@@ -468,7 +468,7 @@ jobs:
         timeout-minutes: 15
 
       - name: Zero-allocation real-time budget guards
-        run: cargo test -p minutes-core --no-default-features --test alloc_budget -- --test-threads=1
+        run: cargo test -p minutes-core --no-default-features --features streaming --test alloc_budget -- --test-threads=1
         timeout-minutes: 4
 
       - name: Unit tests (streaming feature)

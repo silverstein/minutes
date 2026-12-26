@@ -243,3 +243,37 @@ fn silero_vad_smoothing_performs_zero_heap_allocations() {
         "expected validated speech frames during smoothing budget check"
     );
 }
+
+#[test]
+fn silence_detectors_perform_zero_heap_allocations() {
+    use minutes_core::mic_silence::{MicLevelSample, MicSilenceDetector};
+    use minutes_core::remote_silence::{LevelSample, RemoteSilenceDetector};
+    use std::time::Duration;
+
+    let start = Instant::now();
+    let mut remote = RemoteSilenceDetector::default();
+    let mut mic = MicSilenceDetector::default();
+
+    assert_zero_allocs("remote_and_mic_silence_detectors_steady_state", || {
+        for tick in 0..1000_u64 {
+            let now = start + Duration::from_millis(tick * 100);
+            let _ = remote.observe(
+                now,
+                Some(LevelSample {
+                    mic_level: if tick % 10 < 6 { 35 } else { 0 },
+                    system_level: if tick > 700 { 30 } else { 0 },
+                }),
+            );
+            let _ = mic.observe(
+                now,
+                MicLevelSample {
+                    mic_level: if tick > 600 { 25 } else { 0 },
+                    mic_muted: false,
+                    remote_audio_active: tick > 700,
+                },
+            );
+        }
+    });
+    assert!(!remote.is_alerting());
+    assert!(!mic.is_alerting());
+}

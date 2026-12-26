@@ -478,4 +478,226 @@ mod tests {
         }
         assert!(current_live_mic_silence().is_none());
     }
+
+    // ── Blood-inspired exhaustive BFS model check for MicSilenceDetector ─
+
+    use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct MicModelState {
+        heard_mic: bool,
+        alerting: bool,
+        silent_s: u8,
+        audible_s: u8,
+        cooldown_elapsed_s: Option<u8>,
+        violation: Option<(&'static str, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MicAction {
+        Audible,
+        QuietFloor,
+        DigitalZeroNoRemote,
+        DigitalZeroRemoteActive,
+        Muted,
+    }
+
+    struct MicSilenceModel {
+        thresholds: MicSilenceThresholds,
+    }
+
+    impl MicSilenceModel {
+        fn compact() -> Self {
+            Self {
+                thresholds: MicSilenceThresholds {
+                    mic_audible_level: 2,
+                    never_heard_window: Duration::from_secs(2),
+                    dropout_window: Duration::from_secs(3),
+                    mic_heard_audible: Duration::from_secs(1),
+                    rearm_audible: Duration::from_secs(2),
+                    renotify_cooldown: Duration::from_secs(3),
+                    max_step: Duration::from_secs(1),
+                },
+            }
+        }
+
+        fn hydrate(&self, state: &MicModelState, base: Instant) -> (MicSilenceDetector, Instant) {
+            let now = base + Duration::from_secs(100);
+            let last_alert_at = state
+                .cooldown_elapsed_s
+                .map(|elapsed| now - Duration::from_secs(elapsed as u64));
+            let detector = MicSilenceDetector {
+                thresholds: self.thresholds,
+                last_observed: Some(now),
+                heard_mic: state.heard_mic,
+                silent_accum: Duration::from_secs(state.silent_s as u64),
+                audible_accum: Duration::from_secs(state.audible_s as u64),
+                alerting: state.alerting,
+                last_alert_at,
+            };
+            (detector, now + Duration::from_secs(1))
+        }
+    }
+
+    impl Model for MicSilenceModel {
+        type State = MicModelState;
+        type Action = MicAction;
+
+        fn init(&self) -> Vec<Self::State> {
+            vec![MicModelState {
+                heard_mic: false,
+                alerting: false,
+                silent_s: 0,
+                audible_s: 0,
+                cooldown_elapsed_s: None,
+                violation: None,
+            }]
+        }
+
+        fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+            if state.violation.is_some() {
+                return;
+            }
+            out.extend_from_slice(&[
+                MicAction::Audible,
+                MicAction::QuietFloor,
+                MicAction::DigitalZeroNoRemote,
+                MicAction::DigitalZeroRemoteActive,
+                MicAction::Muted,
+            ]);
+        }
+
+        fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            let base = Instant::now();
+            let (mut det, next_now) = self.hydrate(state, base);
+            let sample = match action {
+                MicAction::Audible => MicLevelSample {
+                    mic_level: 25,
+                    mic_muted: false,
+                    remote_audio_active: false,
+                },
+                MicAction::QuietFloor => MicLevelSample {
+                    mic_level: 1,
+                    mic_muted: false,
+                    remote_audio_active: false,
+                },
+                MicAction::DigitalZeroNoRemote => MicLevelSample {
+                    mic_level: 0,
+                    mic_muted: false,
+                    remote_audio_active: false,
+                },
+                MicAction::DigitalZeroRemoteActive => MicLevelSample {
+                    mic_level: 0,
+                    mic_muted: false,
+                    remote_audio_active: true,
+                },
+                MicAction::Muted => MicLevelSample {
+                    mic_level: 0,
+                    mic_muted: true,
+                    remote_audio_active: false,
+                },
+            };
+
+            let ev = det.observe(next_now, sample);
+            let mut violation = None;
+
+            match ev {
+                Some(MicSilenceEvent::Alert(alert)) => {
+                    if state.alerting {
+                        violation = Some((
+                            "alert_only_when_not_alerting",
+                            "Alert fired while already alerting".into(),
+                        ));
+                    } else if matches!(action, MicAction::Muted | MicAction::Audible) {
+                        violation = Some((
+                            "muted_or_audible_never_alerts",
+                            format!("Alert fired on {action:?}"),
+                        ));
+                    } else if state.heard_mic && alert.kind != MicSilenceAlertKind::Lost {
+                        violation = Some((
+                            "lost_after_heard_mic",
+                            "fired NeverHeard after mic was already heard".into(),
+                        ));
+                    } else if !state.heard_mic && alert.kind != MicSilenceAlertKind::NeverHeard {
+                        violation = Some((
+                            "never_heard_before_heard_mic",
+                            "fired Lost before mic was ever heard".into(),
+                        ));
+                    } else if state.heard_mic
+                        && matches!(
+                            action,
+                            MicAction::QuietFloor | MicAction::DigitalZeroRemoteActive
+                        )
+                    {
+                        violation = Some((
+                            "quiet_room_and_remote_call_never_trigger_lost",
+                            format!("Lost fired on {action:?}"),
+                        ));
+                    } else if let Some(cd) = state.cooldown_elapsed_s {
+                        if (cd as u64 + 1) < self.thresholds.renotify_cooldown.as_secs() {
+                            violation = Some((
+                                "cooldown_respected",
+                                format!("re-alerted after {}s < cooldown", cd + 1),
+                            ));
+                        }
+                    }
+                }
+                Some(MicSilenceEvent::Recovered) => {
+                    if !state.alerting {
+                        violation = Some((
+                            "recovered_only_when_alerting",
+                            "Recovered fired while not alerting".into(),
+                        ));
+                    } else if !matches!(action, MicAction::Audible) {
+                        violation = Some((
+                            "recovered_requires_audible_unmuted_mic",
+                            format!("Recovered fired on {action:?}"),
+                        ));
+                    } else if !det.heard_mic() {
+                        violation = Some((
+                            "recovered_sets_heard_mic",
+                            "Recovered did not set heard_mic=true".into(),
+                        ));
+                    }
+                }
+                None => {}
+            }
+
+            let cooldown_elapsed_s = det.last_alert_at.map(|at| {
+                next_now
+                    .saturating_duration_since(at)
+                    .as_secs()
+                    .min(self.thresholds.renotify_cooldown.as_secs()) as u8
+            });
+            let max_silent = self.thresholds.dropout_window.as_secs();
+            let max_audible = self.thresholds.rearm_audible.as_secs();
+
+            Some(MicModelState {
+                heard_mic: det.heard_mic(),
+                alerting: det.is_alerting(),
+                silent_s: det.silent_accum.as_secs().min(max_silent) as u8,
+                audible_s: det.audible_accum.as_secs().min(max_audible) as u8,
+                cooldown_elapsed_s,
+                violation,
+            })
+        }
+
+        fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+            if let Some((inv, detail)) = &state.violation {
+                broken.push(InvariantFailure::new(inv, detail.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn mic_silence_detector_is_exhaustively_proved_by_model_checker() {
+        let verdict = explore_bfs(
+            &MicSilenceModel::compact(),
+            ExploreConfig {
+                max_states: 20_000,
+                max_depth: 25,
+            },
+        );
+        verdict.assert_proved("mic_silence_detector");
+    }
 }

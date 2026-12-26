@@ -29,5 +29,13 @@ mod worker;
 
 #[cfg(target_os = "windows")]
 pub(crate) use device::{followed_output_name, start};
+#[cfg(test)]
+pub(crate) use engine::{LoopbackEngine, LoopbackEvent};
+#[cfg(test)]
+pub(crate) use lane::{Role, StreamId};
+#[cfg(test)]
+pub(crate) use recovery::OpenError;
+#[cfg(test)]
+pub(crate) use timeline::LoopbackPacket;
 #[cfg(target_os = "windows")]
 pub(crate) use worker::{LoopbackCapture, MissingDevice};

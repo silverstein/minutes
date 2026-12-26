@@ -270,6 +270,8 @@ pub mod workspace;
 
 // Streaming audio API (for Prompter and other real-time consumers)
 #[cfg(feature = "streaming")]
+mod microphone_clock;
+#[cfg(feature = "streaming")]
 pub mod streaming;
 #[cfg(feature = "streaming")]
 pub mod vad;

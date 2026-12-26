@@ -290,11 +290,28 @@ PulseAudio fallback: `pactl load-module module-combine-source`.
 
 ## Windows backend strategy
 
-Windows is deferred, not blocked. The likely future backend is:
+Windows uses microphone capture + WASAPI loopback on the default output device for
+system/call audio (`wasapi-loopback`, `crates/core/src/wasapi_loopback/`). It
+follows a change of the device, and it adds the default communications device while
+that is another one.
 
-- microphone capture + WASAPI loopback on the render endpoint for system/call audio
+An output device can go away and come back at any time. Only the call side is opened
+again then, and the microphone goes on (`wasapi_loopback/recovery.rs`). When the
+microphone fails or changes, or when the computer slept, both sides start again
+together, as with the other backends. If that fails for about 10 s, the recording ends
+with a message and keeps the audio until then. Devices are always opened by their own
+id, never as the virtual default device of cpal, which fails after a device went away.
 
-That gives the architecture a viable Windows path without making it part of v1.
+The call side is placed by the capture time of its packets, with these limits:
+
+- An output that is suddenly late by more than about 250 ms loses about 200 ms of sound
+  when that begins. When it is on time again, no sound is cut, and the next pause takes
+  up the delay.
+- If the packets are normally 150 to 240 ms old, that delay does not go away in a pause.
+  The call side can then stay up to about 250 ms late for the rest of the call.
+- A pause corrects clock drift only when the file is ahead of the clock. With a slow
+  device clock and an output that sends zeros in pauses, the call side gets early: about
+  180 ms in an hour at 50 ppm, and 360 ms at 100 ppm.
 
 ## Codebase changes
 
@@ -370,7 +387,6 @@ For the fallback path: linear resample after recording may be good enough for ba
 - Full Linux PipeWire source-aware attribution (deferred to v2; PipeWire device auto-detection is v1)
 - Arbitrary N-device capture (v3)
 - Echo cancellation / sidetone cleanup (post-launch quality)
-- Windows system audio capture implementation (backend deferred, likely WASAPI loopback)
 - Per-source gain/label config (v3)
 
 ## References

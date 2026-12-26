@@ -1,23 +1,35 @@
 //! The WASAPI side of loopback capture, through cpal.
 
 use super::endpoints::communications_output_id;
-use super::engine::LoopbackEvent;
+use super::engine::{LoopbackEvent, Notice};
 use super::lane::{Role, StreamId};
-use super::notices::report;
-use super::recovery::OpenError;
+use super::notices::Reporter;
+use super::recovery::{OpenError, PATIENCE};
 use super::timeline::{mono_mix, LoopbackPacket};
 use super::worker::{LoopbackCapture, LoopbackSource, MissingDevice};
+use crate::background_open::{stand_in, BackgroundOpen};
 use crate::error::CaptureError;
 use crate::system_audio_backend::AudioSink;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamInstant};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{unbounded, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How often a quiet stream is compared with the format of its device.
 const FORMAT_CHECK: Duration = Duration::from_secs(2);
+
+/// A stand-in is recorded for at least this long. It is longer than the time after
+/// which a stream counts as stable, so the failures before it are forgotten.
+const STAND_IN_LEAST: Duration = Duration::from_millis(2_500);
+
+/// Pause between two attempts to return from a stand-in to the device to follow.
+const RETURN_RETRY: Duration = Duration::from_secs(1);
+
+/// A device sends no error for this long before it takes over from a stand-in. Some
+/// devices open and die at once.
+const TRIAL: Duration = Duration::from_millis(700);
 
 /// Start to capture what Windows plays, and send it to `sink` as call chunks. The
 /// first chunk begins at `origin`.
@@ -27,6 +39,8 @@ pub(crate) fn start(
     missing: MissingDevice,
 ) -> Result<LoopbackCapture, CaptureError> {
     let source = |role| WasapiSource { role };
+    let reporter = Reporter::default();
+    let report = move |notice: &Notice| reporter.report(notice);
     LoopbackCapture::start(source, sink, origin, missing, report).map_err(|error| match error {
         OpenError::NoOutputDevice => CaptureError::DeviceNotFound,
         OpenError::Failed(reason) => CaptureError::Io(std::io::Error::other(format!(
@@ -71,6 +85,35 @@ fn followed_output(role: Role) -> Result<cpal::Device, OpenError> {
         .ok_or_else(|| OpenError::Failed("the output device is not available".into()))
 }
 
+/// Another output, for when the default one cannot be recorded. It is not opened here:
+/// one dead driver among them must not hold up the others.
+fn other_output(index: usize) -> Option<cpal::Device> {
+    let followed = [Role::Default, Role::Communications].map(|role| followed_id(role).ok());
+    let devices = crate::capture::cached_default_host().devices().ok()?;
+    let mut others: Vec<_> = devices
+        .filter(|device| device.id().is_ok_and(|id| !followed.contains(&Some(id))))
+        .filter(|device| {
+            crate::capture::describe(device)
+                .is_some_and(|about| about.direction() == cpal::DeviceDirection::Output)
+        })
+        .collect();
+    let index = index.checked_rem(others.len())?;
+    Some(others.swap_remove(index))
+}
+
+/// Records the device to follow for a moment, and throws the audio away.
+fn works(role: Role, stream: StreamId) -> Result<(), OpenError> {
+    let (sender, events) = unbounded();
+    let _recording = WasapiStream::open(&followed_output(role)?, stream, sender)?;
+    let end = Instant::now() + TRIAL;
+    while let Ok(event) = events.recv_deadline(end) {
+        if let LoopbackEvent::StreamFailed { reason, .. } = event {
+            return Err(OpenError::Failed(reason));
+        }
+    }
+    Ok(())
+}
+
 fn device_name(device: &cpal::Device) -> Option<String> {
     Some(crate::capture::describe(device)?.name().to_string())
 }
@@ -80,11 +123,15 @@ struct WasapiSource {
 }
 
 struct WasapiStream {
+    id: StreamId,
     _stream: cpal::Stream,
     route: Route,
     /// Set by each packet, and cleared by each check of the route.
     active: Arc<AtomicBool>,
+    opened: Instant,
     format_checked: Instant,
+    /// Tries the device to follow, while this stream stands in for it.
+    stands_in: Option<BackgroundOpen<()>>,
 }
 
 /// What a stream was built for. A stream on another route records nothing useful.
@@ -100,19 +147,50 @@ impl LoopbackSource for WasapiSource {
     fn open(
         &mut self,
         stream: StreamId,
+        failures: u32,
         events: Sender<LoopbackEvent>,
     ) -> Result<(WasapiStream, String), OpenError> {
-        WasapiStream::open(&followed_output(self.role)?, stream, events)
+        let followed = followed_output(self.role);
+        // The default device is recorded anyway, so nothing stands in for the other.
+        let other = match (&followed, self.role) {
+            (Err(OpenError::NoOutputDevice), _) | (_, Role::Communications) => None,
+            _ => stand_in(failures, PATIENCE).and_then(other_output),
+        };
+        match other {
+            Some(other) => {
+                let _ = events.send(LoopbackEvent::StandsIn { stream });
+                let (mut opened, name) = WasapiStream::open(&other, stream, events)?;
+                opened.stands_in = Some(BackgroundOpen::new());
+                Ok((opened, name))
+            }
+            None => WasapiStream::open(&followed?, stream, events),
+        }
     }
 
-    fn has_device(&mut self) -> bool {
-        followed_id(self.role).is_ok()
+    fn followed(&mut self) -> Option<String> {
+        followed_id(self.role).ok().map(|id| id.to_string())
     }
 
     fn is_current(&mut self, stream: &mut WasapiStream) -> bool {
         let Ok(id) = followed_id(self.role) else {
             return false;
         };
+        let host = crate::capture::cached_default_host();
+        if let Some(attempts) = &mut stream.stands_in {
+            // This thread also watches the stand-in, so it does not wait for the answer.
+            let (role, stream_id) = (self.role, stream.id);
+            let retry = stream.opened.elapsed() >= STAND_IN_LEAST;
+            let retry = retry.then_some(RETURN_RETRY);
+            let answer = attempts.poll(Instant::now(), retry, |_| {
+                move || {
+                    works(role, stream_id).map_err(|error| {
+                        CaptureError::Io(std::io::Error::other(format!("{error:?}")))
+                    })
+                }
+            });
+            return !matches!(answer, Some(Ok(())))
+                && host.device_by_id(&stream.route.id).is_some();
+        }
         if id != stream.route.id {
             return false;
         }
@@ -123,7 +201,7 @@ impl LoopbackSource for WasapiSource {
         // A stream with packets works. A quiet one can be idle, or it can be left
         // over from before a change of the device format.
         stream.active.swap(false, Ordering::Relaxed)
-            || crate::capture::cached_default_host()
+            || host
                 .device_by_id(&id)
                 .and_then(|device| device.default_output_config().ok())
                 .is_some_and(|config| config == stream.route.config)
@@ -164,10 +242,13 @@ impl WasapiStream {
         stream.play().map_err(failed)?;
         tracing::info!(device = %name, ?config, "WASAPI loopback stream opened");
         let stream = Self {
+            id,
             _stream: stream,
             route,
             active,
+            opened: Instant::now(),
             format_checked: Instant::now(),
+            stands_in: None,
         };
         Ok((stream, name))
     }

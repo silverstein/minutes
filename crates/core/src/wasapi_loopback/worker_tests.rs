@@ -15,6 +15,10 @@ enum Answer {
     NoDevice,
     Error,
     Hang,
+    /// Opens after this time.
+    Slow(&'static str, Duration),
+    /// Another device than the one to follow.
+    StandIn(&'static str),
     /// RPC_E_CHANGED_MODE on the thread that got this answer first, always.
     BadThread(&'static str),
 }
@@ -47,17 +51,27 @@ impl LoopbackSource for FakeSource {
     fn open(
         &mut self,
         stream: StreamId,
+        _failures: u32,
         events: Sender<LoopbackEvent>,
     ) -> Result<(FakeStream, String), OpenError> {
         let index = (stream.generation as usize - 1).min(self.answers.len() - 1);
         let here = std::thread::current().id();
         self.attempts.fetch_add(1, Ordering::Relaxed);
-        match self.answers[index].clone() {
+        let answer = self.answers[index].clone();
+        match answer {
+            Answer::Slow(_, time) => std::thread::sleep(time),
+            Answer::StandIn(_) => events.send(LoopbackEvent::StandsIn { stream }).unwrap(),
+            _ => {}
+        }
+        match answer {
             Answer::BadThread(_) if *self.bad_thread.get_or_init(|| here) == here => {
                 let reason = "Cannot change thread mode after it is set.";
                 Err(OpenError::Failed(reason.into()))
             }
-            Answer::Device(name) | Answer::BadThread(name) => {
+            Answer::Device(name)
+            | Answer::BadThread(name)
+            | Answer::Slow(name, _)
+            | Answer::StandIn(name) => {
                 self.opened.send((stream, events)).unwrap();
                 let closed = self.closed.clone();
                 Ok((FakeStream { stream, closed }, name.into()))
@@ -70,8 +84,9 @@ impl LoopbackSource for FakeSource {
         }
     }
 
-    fn has_device(&mut self) -> bool {
-        self.appeared.load(Ordering::Relaxed)
+    fn followed(&mut self) -> Option<String> {
+        let appeared = self.appeared.load(Ordering::Relaxed);
+        appeared.then(|| "New device".into())
     }
 
     fn is_current(&mut self, _stream: &mut FakeStream) -> bool {
@@ -222,6 +237,42 @@ fn an_open_call_that_hangs_does_not_stop_the_next_one() {
 }
 
 #[test]
+fn a_slow_device_takes_over_from_the_one_that_stands_in() {
+    let answers = vec![
+        Answer::Device("Speakers"),
+        Answer::Slow("Headphones", Duration::from_millis(3_500)),
+        Answer::StandIn("Monitor"),
+    ];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
+    for device in ["Monitor", "Headphones"] {
+        wait_until(device, || capture.device().as_deref() == Some(device));
+    }
+    assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(1)));
+    assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(3)));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(fixture.closed.is_empty(), "the slow one stays open");
+    assert_eq!(capture.device().as_deref(), Some("Headphones"));
+}
+
+#[test]
+fn a_slow_device_that_nobody_wants_any_more_is_closed() {
+    let answers = vec![
+        Answer::Device("Speakers"),
+        Answer::Slow("Headphones", Duration::from_millis(3_000)),
+        Answer::Device("Speakers"),
+    ];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let _capture = fixture.capture.unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
+    for generation in [1, 2] {
+        let closed = fixture.closed.recv_timeout(PATIENCE);
+        assert_eq!(closed, Ok(default(generation)));
+    }
+}
+
+#[test]
 fn stopping_does_not_wait_for_an_open_call_that_hangs() {
     let answers = vec![Answer::Device("Speakers"), Answer::Hang];
     let fixture = start(answers, MissingDevice::Refuse);
@@ -310,4 +361,47 @@ fn a_device_that_is_not_there_is_not_opened_again_and_again() {
         capture.device().as_deref() == Some("Speakers + Headset")
     });
     assert!(appeared.elapsed() < Duration::from_secs(1));
+}
+
+struct Follows(&'static str);
+
+impl LoopbackSource for Follows {
+    type Stream = ();
+
+    fn open(
+        &mut self,
+        _: StreamId,
+        _: u32,
+        _: Sender<LoopbackEvent>,
+    ) -> Result<((), String), OpenError> {
+        Err(OpenError::NoOutputDevice)
+    }
+
+    fn followed(&mut self) -> Option<String> {
+        Some(self.0.into())
+    }
+
+    fn is_current(&mut self, _: &mut ()) -> bool {
+        true
+    }
+}
+
+/// All threads hang in a dead device, and then the user takes another one.
+#[test]
+fn another_device_does_not_wait_for_the_threads_that_hang() {
+    let mut role = RoleOpener::new();
+    let mut now = Instant::now();
+    let mut hanging = Vec::new();
+    while let Some(permit) = role.limit.permit(now) {
+        hanging.push(permit);
+    }
+    for (followed, allowed) in [("Old", false), ("Old", false), ("New", true)] {
+        now += DEVICE_QUESTION;
+        for _ in 0..200 {
+            role.look_for_a_new_device(now, || Follows(followed));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let permit = role.limit.permit(now);
+        assert_eq!(permit.is_some(), allowed, "{followed}");
+    }
 }

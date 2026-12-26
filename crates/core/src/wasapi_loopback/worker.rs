@@ -10,6 +10,7 @@
 use super::engine::{LoopbackEngine, LoopbackEvent, Notice};
 use super::lane::{Role, StreamId};
 use super::recovery::{OpenError, Phase};
+use crate::background_open::BackgroundOpen;
 use crate::system_audio_backend::AudioSink;
 use crate::thread_limit::ThreadLimit;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -28,21 +29,28 @@ const ROUTE_CHECK: Duration = Duration::from_millis(250);
 /// How often an opener looks for a device while there is none.
 const DEVICE_CHECK: Duration = Duration::from_millis(500);
 
+const DEVICE_QUESTION: Duration = Duration::from_secs(1);
+
 /// Opens one loopback stream. The tests use a source with no audio hardware.
 pub(crate) trait LoopbackSource: Send + 'static {
     /// Dropping it ends the capture.
     type Stream;
 
     /// Open the output to follow, and send its audio and errors to `events`.
-    /// Returns the stream and the name of the device.
+    /// Returns the stream and the name of the device. `failures` counts the attempts
+    /// that failed just before this one.
     fn open(
         &mut self,
         stream: StreamId,
+        failures: u32,
         events: Sender<LoopbackEvent>,
     ) -> Result<(Self::Stream, String), OpenError>;
 
-    /// Whether there is an output to follow now.
-    fn has_device(&mut self) -> bool;
+    /// A name for the output to follow, which is another one after a change. `None`
+    /// while there is no such output.
+    fn followed(&mut self) -> Option<String> {
+        None
+    }
 
     /// Whether `stream` still captures the output to follow.
     fn is_current(&mut self, stream: &mut Self::Stream) -> bool;
@@ -95,6 +103,7 @@ impl LoopbackCapture {
             source,
             default: RoleOpener::new(),
             communications: RoleOpener::new(),
+            starting: true,
             shared: Arc::clone(&shared),
         };
         let pump = spawn("minutes-loopback-pump", move || {
@@ -160,6 +169,7 @@ struct Pump<F> {
     /// Apart, so that one dead device does not stop the other role.
     default: RoleOpener,
     communications: RoleOpener,
+    starting: bool,
     shared: Arc<Shared>,
 }
 
@@ -170,6 +180,7 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
         started: &Sender<Result<(), OpenError>>,
         report: &dyn Fn(&Notice),
     ) {
+        self.starting = missing == MissingDevice::Refuse;
         let mut starting = true;
         while !self.shared.stop.load(Ordering::Acquire) {
             self.step();
@@ -178,6 +189,7 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
                     continue;
                 };
                 starting = false;
+                self.starting = false;
                 let refused = outcome.is_err();
                 if started.send(outcome).is_err() || refused {
                     return;
@@ -202,6 +214,12 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
         for stream in self.engine.tick(now) {
             self.open(stream);
         }
+        self.default
+            .look_for_a_new_device(now, || (self.source)(Role::Default));
+        self.communications
+            .look_for_a_new_device(now, || (self.source)(Role::Communications));
+        self.default.settle(&mut self.engine);
+        self.communications.settle(&mut self.engine);
         let openers = [&self.default.current, &self.communications.current];
         for opener in openers.into_iter().flatten() {
             if opener.thread.is_finished() && self.engine.is_running(opener.stream) {
@@ -215,7 +233,8 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
         *self.shared.origin() = Some(self.engine.origin());
     }
 
-    /// Replaces the opener of this role. The old one closes its stream then.
+    /// Replaces the opener of this role. The old one closes its stream then, except when
+    /// it is late and can still win.
     fn open(&mut self, stream: StreamId) {
         let role = match stream.role {
             Role::Default => &mut self.default,
@@ -224,12 +243,20 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
         let opener = match role.limit.permit(Instant::now()) {
             None => Err(OpenError::Failed("the audio driver does not answer".into())),
             Some(permit) => {
+                // A start that is refused must say why, so no other device stands in.
+                let failures = self.engine.failures(stream.role);
+                let failures = if self.starting { 0 } else { failures };
                 let source = (self.source)(stream.role);
-                Opener::start(source, stream, self.new_events.clone(), permit)
+                Opener::start(source, stream, failures, self.new_events.clone(), permit)
             }
         };
         match opener {
-            Ok(opener) => role.current = Some(opener),
+            Ok(opener) => {
+                let old = role.current.replace(opener);
+                if let Some(late) = old.filter(|old| self.engine.is_late(old.stream)) {
+                    role.late = Some(late);
+                }
+            }
             Err(error) => {
                 let event = LoopbackEvent::OpenFailed { stream, error };
                 self.engine.handle(event, Instant::now());
@@ -255,14 +282,53 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
 /// What the pump keeps for one role.
 struct RoleOpener {
     current: Option<Opener>,
+    /// Still opens the wanted device, while `current` has another one.
+    late: Option<Opener>,
     limit: ThreadLimit,
+    asking: BackgroundOpen<Option<String>>,
+    followed: Option<String>,
 }
 
 impl RoleOpener {
     fn new() -> Self {
         Self {
             current: None,
+            late: None,
             limit: ThreadLimit::new(),
+            asking: BackgroundOpen::new(),
+            followed: None,
+        }
+    }
+
+    /// The late opener takes over when its device is open, and it ends when that device
+    /// is not wanted any more.
+    fn settle(&mut self, engine: &mut LoopbackEngine) {
+        let ended = self.late.take_if(|late| !engine.is_late(late.stream));
+        if let Some(late) = ended.filter(|late| engine.is_running(late.stream)) {
+            self.current = Some(late);
+        }
+    }
+
+    /// While all threads hang in a dead device, attempts are rare. Another device must
+    /// not wait for that.
+    fn look_for_a_new_device<S: LoopbackSource>(
+        &mut self,
+        now: Instant,
+        source: impl FnOnce() -> S,
+    ) {
+        if !self.limit.is_full() {
+            self.followed = None;
+            return;
+        }
+        let answer = self.asking.poll(now, Some(DEVICE_QUESTION), |_| {
+            let mut source = source();
+            move || Ok(source.followed())
+        });
+        if let Some(Ok(Some(followed))) = answer {
+            let before = self.followed.replace(followed);
+            if before.is_some_and(|before| self.followed != Some(before)) {
+                self.limit.forgive();
+            }
         }
     }
 }
@@ -278,6 +344,7 @@ impl Opener {
     fn start<S: LoopbackSource>(
         mut source: S,
         stream: StreamId,
+        failures: u32,
         events: Sender<LoopbackEvent>,
         permit: Arc<()>,
     ) -> Result<Self, OpenError> {
@@ -285,7 +352,7 @@ impl Opener {
         let thread = spawn("minutes-loopback-open", move || {
             let _permit = permit;
             // cpal panics when a driver does not answer as it should.
-            let open = AssertUnwindSafe(|| source.open(stream, events.clone()));
+            let open = AssertUnwindSafe(|| source.open(stream, failures, events.clone()));
             let opened = catch_unwind(open).unwrap_or_else(|_| {
                 let reason = "the audio driver failed unexpectedly";
                 Err(OpenError::Failed(reason.into()))
@@ -298,13 +365,13 @@ impl Opener {
                 Err(error) => {
                     let without_device = error == OpenError::NoOutputDevice;
                     if !without_device {
-                        tracing::debug!(?stream, ?error, "no loopback stream");
+                        tracing::debug!(?stream, failures, ?error, "no loopback stream");
                     }
                     let _ = events.send(LoopbackEvent::OpenFailed { stream, error });
                     while without_device
                         && closing.recv_timeout(DEVICE_CHECK) == Err(RecvTimeoutError::Timeout)
                     {
-                        if source.has_device() {
+                        if source.followed().is_some() {
                             let _ = events.send(LoopbackEvent::DeviceAppeared { stream });
                             return;
                         }

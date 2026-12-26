@@ -33,6 +33,8 @@ pub(crate) struct Lane {
     pub device: Option<String>,
     pub last_failure: String,
     last_running: Instant,
+    /// The stream that records another device than the wanted one.
+    pub stand_in: Option<u64>,
     /// Windows said that audio is missing before the next packet.
     overrun: bool,
 }
@@ -47,6 +49,7 @@ impl Lane {
             device: None,
             last_failure: "the output device did not respond".into(),
             last_running: now,
+            stand_in: None,
             overrun: false,
         }
     }
@@ -68,8 +71,15 @@ impl Lane {
 
     /// Returns false for a stream that is no longer wanted.
     pub(crate) fn opened(&mut self, generation: u64, device: String, now: Instant) -> bool {
+        let replaces = matches!(self.recovery.phase(), Phase::Running { .. });
         let wanted = self.recovery.opened(generation, now);
         if wanted {
+            if replaces {
+                self.timeline.realign();
+            }
+            if self.stand_in != Some(generation) {
+                self.recovery.forget_late();
+            }
             self.device = Some(device);
         }
         wanted

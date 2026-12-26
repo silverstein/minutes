@@ -23,7 +23,7 @@
           "enumName": "CaptureError",
           "variant": "DeviceNotFound",
           "cfg": "target_os = \"windows\"",
-          "message": "audio device not found — is VB-CABLE installed? See https://vb-audio.com/Cable/",
+          "message": "audio device not found — check that a microphone and speakers or headphones are enabled in Windows Settings > System > Sound",
           "sourceFile": "crates/core/src/error.rs",
           "hidden": false,
           "anchorId": "error-captureerror-devicenotfound-target-os-windows",

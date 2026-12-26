@@ -10,6 +10,7 @@ For desktop meetings, choose **Meeting audio** before recording: **Microphone on
 | External USB mic (Blue Yeti, Rode, etc.) | Your mic name | Plug in, select in System Settings > Sound > Input |
 | Zoom / Teams / Meet call (desktop app, macOS 15+) | Microphone + system audio | Grant Screen Recording + Microphone permission; call detection is optional |
 | Zoom / Meet / Teams call (CLI, macOS 14.4+) | Core Audio Process Tap + microphone | Configure both backend and call source (see below) |
+| Zoom / Meet / Teams call (Windows) | Default output device + microphone | None. Use `minutes record --call` or `call = "auto"` |
 | Computer call with loopback devices | Separate microphone + BlackHole 2ch | Install BlackHole + Multi-Output Device (see below) |
 | iPhone voice memo | N/A (file-based) | Configure folder watcher |
 
@@ -35,6 +36,8 @@ call = "auto"
 ```
 
 Then run `minutes record --call`. Process Tap uses system-audio access rather than the desktop helper's Screen Recording route. See [Core Audio Process Tap](core-audio-process-tap.md) for platform and permission details. The desktop Meeting choice does not change CLI defaults.
+
+**Windows: no virtual cable.** `minutes record --call` records your microphone and what Windows plays, as two separate stems. It works with speakers, wired headphones and Bluetooth, and it follows a change of the output device. The system stem holds everything that the computer plays, so silence notifications if needed. With some audio drivers, for example of built-in speakers, the volume and mute of the output also change the recording. Do not mute the output during a call there. A named device in `[recording.sources] call`, such as a virtual cable, still takes priority.
 
 **Loopback fallback:** BlackHole is an alternative for older macOS or an explicit loopback setup. To retain both sides, configure separate voice and call sources rather than selecting BlackHole as your only input.
 

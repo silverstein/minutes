@@ -505,15 +505,40 @@ class CdpClient {
   }
 }
 
-async function waitForFile(filePath, attempts = 120) {
-  for (let i = 0; i < attempts; i += 1) {
+async function waitForDebugPort(browser, portFile, stderrChunks, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  let exitInfo = null;
+  browser.once("exit", (code, signal) => {
+    exitInfo = `code=${code} signal=${signal}`;
+  });
+
+  while (Date.now() < deadline) {
+    // 1. Check stderr for `DevTools listening on ws://127.0.0.1:<port>/...`
+    const stderrText = stderrChunks.join("");
+    const match = stderrText.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//);
+    if (match) return match[1];
+
+    // 2. Check Chrome's DevToolsActivePort file.
     try {
-      return await readFile(filePath, "utf8");
+      const text = await readFile(portFile, "utf8");
+      const [port] = text.trim().split("\n");
+      if (port && /^\d+$/.test(port)) return port;
     } catch {
-      await new Promise((r) => setTimeout(r, 50));
+      // not written yet
     }
+
+    if (exitInfo) {
+      throw new Error(
+        `Headless Chrome exited before opening DevTools (${exitInfo}): ${stderrText.trim().slice(-600)}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`Timed out waiting for ${filePath}`);
+
+  const stderrTail = stderrChunks.join("").trim().slice(-600);
+  throw new Error(
+    `Timed out waiting ${timeoutMs}ms for DevTools port (${portFile})${stderrTail ? `; chrome stderr: ${stderrTail}` : ""}`,
+  );
 }
 
 const CAPTURE_SNAPSHOT_EXPRESSION = `
@@ -680,21 +705,38 @@ export async function runHeadlessAudit({
     "--headless=new",
     "--disable-gpu",
     "--hide-scrollbars",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
     "--allow-file-access-from-files",
     "--remote-debugging-port=0",
+    "--remote-allow-origins=*",
     `--user-data-dir=${profile}`,
     "--window-size=1200,800",
-    ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+    ...(process.platform === "linux"
+      ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+      : []),
     "about:blank",
   ];
 
-  const browser = spawn(resolvedChrome, chromeArgs, { stdio: "ignore" });
+  const stderrChunks = [];
+  const browser = spawn(resolvedChrome, chromeArgs, {
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  browser.stderr?.on("data", (chunk) => {
+    if (stderrChunks.length < 64) stderrChunks.push(chunk.toString("utf8"));
+  });
 
   const consoleErrors = [];
   const pageErrors = [];
 
   try {
-    const [port] = (await waitForFile(join(profile, "DevToolsActivePort"))).split("\n");
+    const port = await waitForDebugPort(
+      browser,
+      join(profile, "DevToolsActivePort"),
+      stderrChunks,
+    );
     const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
     const page = targets.find((t) => t.type === "page");
     if (!page) throw new Error("Headless Chrome did not expose a debuggable page target");

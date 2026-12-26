@@ -152,6 +152,10 @@ dirs = { workspace = true }
 insta = { version = "1", features = ["json"] }
 
 [[example]]
+name = "record_call_stems"
+required-features = ["streaming"]
+
+[[example]]
 name = "dogfood_vad_engines"
 required-features = ["streaming", "whisper"]
 

@@ -1109,6 +1109,9 @@ jobs:
       - name: Test headless Tauri UI layout auditor
         run: node --test scripts/audit_tauri_ui.test.mjs
 
+      - name: Audit Tauri UI layout in headless Chrome (stress mode)
+        run: node scripts/audit_tauri_ui.mjs --stress
+
       - name: Test stored update offer restoration
         run: node scripts/test_update_offer.mjs
 

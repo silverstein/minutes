@@ -14,11 +14,43 @@
  *   node scripts/audit_tauri_ui.mjs [--json] [--chrome /path/to/chrome]
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+
+/**
+ * Resolve a headless Chromium/Chrome binary across macOS and Linux CI runners.
+ */
+export function resolveChromeBinary(explicitPath) {
+  const candidates = [
+    explicitPath,
+    process.env.MINUTES_AUDIT_CHROME,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+
+  for (const cmd of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    try {
+      const found = execFileSync("which", [cmd], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (found) return found;
+    } catch {
+      // keep searching
+    }
+  }
+  throw new Error(
+    "No Chrome/Chromium binary found (set MINUTES_AUDIT_CHROME or pass --chrome /path/to/chrome)",
+  );
+}
 
 const DEFAULT_VIEWPORTS = [
   { name: "desktop-standard", width: 1200, height: 800 },
@@ -564,7 +596,8 @@ const CAPTURE_SNAPSHOT_EXPRESSION = `
         if (
           cur.getAttribute('role') === 'dialog' ||
           cur.classList?.contains('modal') ||
-          cur.classList?.contains('about-overlay')
+          cur.classList?.contains('about-overlay') ||
+          cur.classList?.contains('readiness-overlay')
         ) {
           return cur.id || 'modal';
         }
@@ -634,29 +667,28 @@ const CAPTURE_SNAPSHOT_EXPRESSION = `
 `;
 
 export async function runHeadlessAudit({
-  chromePath = process.env.MINUTES_AUDIT_CHROME ??
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  chromePath,
   htmlPath = resolve("tauri/src/index.html"),
   viewports = DEFAULT_VIEWPORTS,
   includeStress = false,
 } = {}) {
+  const resolvedChrome = resolveChromeBinary(chromePath);
   const profile = await mkdtemp(join(tmpdir(), "minutes-ui-audit-"));
   const frontendUrl = pathToFileURL(htmlPath).href;
 
-  const browser = spawn(
-    chromePath,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--hide-scrollbars",
-      "--allow-file-access-from-files",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      "--window-size=1200,800",
-      "about:blank",
-    ],
-    { stdio: "ignore" },
-  );
+  const chromeArgs = [
+    "--headless=new",
+    "--disable-gpu",
+    "--hide-scrollbars",
+    "--allow-file-access-from-files",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "--window-size=1200,800",
+    ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+    "about:blank",
+  ];
+
+  const browser = spawn(resolvedChrome, chromeArgs, { stdio: "ignore" });
 
   const consoleErrors = [];
   const pageErrors = [];
@@ -747,7 +779,7 @@ export async function runHeadlessAudit({
       });
 
       // On the primary desktop viewport, also exercise opening the Settings
-      // overlay and audit its rendered controls.
+      // overlay and the Live Doc overlay and audit their rendered controls.
       if (sc.openSettings) {
         consoleErrors.length = 0;
         pageErrors.length = 0;
@@ -776,6 +808,39 @@ export async function runHeadlessAudit({
           invokesCount: settingsSnap.invokesCount,
           reducedMotionRuleCount: settingsSnap.reducedMotionRuleCount,
           ...settingsAudit,
+        });
+
+        // Close Settings, then open Live Doc overlay and audit its controls.
+        consoleErrors.length = 0;
+        pageErrors.length = 0;
+        await cdp.send("Runtime.evaluate", {
+          expression: `(() => {
+            document.getElementById('settings-overlay')?.classList.remove('active');
+            document.getElementById('btn-live-doc-open')?.click();
+          })()`,
+          returnByValue: true,
+        });
+        await new Promise((r) => setTimeout(r, 350));
+        const liveDocRes = await cdp.send("Runtime.evaluate", {
+          expression: CAPTURE_SNAPSHOT_EXPRESSION,
+          returnByValue: true,
+        });
+        if (liveDocRes.exceptionDetails) {
+          throw new Error(
+            `Live Doc snapshot failed: ${liveDocRes.exceptionDetails.text}`,
+          );
+        }
+        const liveDocSnap = {
+          ...liveDocRes.result.value,
+          consoleErrors: [...consoleErrors],
+          pageErrors: [...pageErrors],
+        };
+        const liveDocAudit = auditFrameGeometry(liveDocSnap);
+        reports.push({
+          name: "desktop-live-doc-overlay",
+          invokesCount: liveDocSnap.invokesCount,
+          reducedMotionRuleCount: liveDocSnap.reducedMotionRuleCount,
+          ...liveDocAudit,
         });
       }
     }

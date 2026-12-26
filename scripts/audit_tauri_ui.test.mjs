@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   auditFrameGeometry,
   createFakeShellScript,
+  resolveChromeBinary,
   STRESS_FIXTURES,
 } from "./audit_tauri_ui.mjs";
 
@@ -209,4 +210,8 @@ test("createFakeShellScript produces syntactically valid JS for default and stre
   assert.doesNotThrow(() => new Function(stressSrc));
   assert.ok(stressSrc.includes("高橋美咲"));
   assert.ok(stressSrc.includes("عمر الفاروق"));
+});
+
+test("resolveChromeBinary accepts an existing explicit binary path", () => {
+  assert.equal(resolveChromeBinary(process.execPath), process.execPath);
 });

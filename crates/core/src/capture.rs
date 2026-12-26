@@ -1692,26 +1692,48 @@ impl PendingSourceSlots {
 struct DualSourceSlots {
     slot_base: u64,
     next_slot: Option<u64>,
+    flushed_any: bool,
     voice: PendingSourceSlots,
     system: PendingSourceSlots,
 }
 
 #[cfg(feature = "streaming")]
 impl DualSourceSlots {
+    fn accept_slot(&mut self, slot: u64) -> bool {
+        match self.next_slot {
+            None => {
+                self.next_slot = Some(slot);
+                true
+            }
+            Some(next) if slot < next && self.flushed_any => {
+                // Already emitted `slot`: dropping prevents an unreachable
+                // orphan entry from accumulating in `PendingSourceSlots`.
+                false
+            }
+            Some(next) if slot < next => {
+                self.next_slot = Some(slot);
+                true
+            }
+            Some(_) => true,
+        }
+    }
+
     fn queue_voice(&mut self, mut chunk: AudioChunk, mic_muted: bool) {
         // Muting preserves the slot and frame count of voice audio.
         if mic_muted {
             chunk.samples.fill(0.0);
         }
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
-        self.next_slot.get_or_insert(slot);
-        self.voice.insert(slot, chunk.samples);
+        if self.accept_slot(slot) {
+            self.voice.insert(slot, chunk.samples);
+        }
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
-        self.next_slot.get_or_insert(slot);
-        self.system.insert(slot, chunk.samples);
+        if self.accept_slot(slot) {
+            self.system.insert(slot, chunk.samples);
+        }
     }
 
     fn drain(
@@ -1758,13 +1780,12 @@ impl DualSourceSlots {
         Some(self.voice.last?.min(self.system.last?).saturating_sub(1))
     }
 
-    fn flush_through(
+    fn flush_slots_with<E>(
         &mut self,
         last_slot: Option<u64>,
-        writers: &mut DualCaptureWriters,
-        live_tx: &Option<crate::live_audio_coverage::LiveAudioSender>,
         slot_stats: &mut DualSlotStats,
-    ) -> Result<(), CaptureError> {
+        mut on_slot: impl FnMut(u64, Option<Vec<f32>>, Option<Vec<f32>>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let (Some(mut slot), Some(last_slot)) = (self.next_slot, last_slot) else {
             return Ok(());
         };
@@ -1773,11 +1794,24 @@ impl DualSourceSlots {
             let system = self.system.samples.remove(&slot);
             // A slot with neither source pads both stems.
             slot_stats.record(voice.is_some(), system.is_some());
-            writers.write_slot(&padded_slot(voice), &padded_slot(system), live_tx)?;
+            on_slot(slot, voice, system)?;
+            self.flushed_any = true;
             slot += 1;
         }
         self.next_slot = Some(slot);
         Ok(())
+    }
+
+    fn flush_through(
+        &mut self,
+        last_slot: Option<u64>,
+        writers: &mut DualCaptureWriters,
+        live_tx: &Option<crate::live_audio_coverage::LiveAudioSender>,
+        slot_stats: &mut DualSlotStats,
+    ) -> Result<(), CaptureError> {
+        self.flush_slots_with(last_slot, slot_stats, |_slot, voice, system| {
+            writers.write_slot(&padded_slot(voice), &padded_slot(system), live_tx)
+        })
     }
 }
 
@@ -4965,6 +4999,349 @@ mod tests {
     #[test]
     fn dual_source_restart_twice_does_not_pad_the_middle_of_either_stem() {
         assert_dual_source_restart_preserves_stems(&[400, 50, 25]);
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn dual_source_slots_preserves_slot_zero_when_slot_one_arrives_first_and_never_leaks_orphans() {
+        use crate::streaming::SourceRole;
+
+        let make = |index, source, val: f32| AudioChunk {
+            samples: vec![val; 4],
+            index,
+            rms: val.abs(),
+            timestamp: Instant::now(),
+            source,
+        };
+        let mut slots = DualSourceSlots::default();
+        let mut stats = DualSlotStats::default();
+        let mut emitted = Vec::new();
+
+        // Voice delivers index 1 before system delivers index 0 (e.g. startup skew).
+        slots.queue_voice(make(1, SourceRole::Voice, 0.5), false);
+        slots.queue_system(make(0, SourceRole::Call, 0.25));
+        slots.queue_system(make(1, SourceRole::Call, 0.25));
+
+        // Flush up to safe_slot() (= 0), then arrive a stale duplicate/out-of-order
+        // chunk for already-emitted slot 0: it must be dropped instead of leaking.
+        slots
+            .flush_slots_with::<()>(slots.safe_slot(), &mut stats, |slot, v, s| {
+                emitted.push((slot, v.is_some(), s.is_some()));
+                Ok(())
+            })
+            .unwrap();
+        slots.queue_voice(make(0, SourceRole::Voice, 0.9), false);
+
+        // Final flush must emit slot 1 and leave BOTH pending maps completely empty.
+        slots
+            .flush_slots_with::<()>(slots.last_slot(), &mut stats, |slot, v, s| {
+                emitted.push((slot, v.is_some(), s.is_some()));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(emitted, vec![(0, false, true), (1, true, true)]);
+        assert!(
+            slots.voice.samples.is_empty() && slots.system.samples.is_empty(),
+            "final flush left orphaned entries in pending maps"
+        );
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn dual_source_slots_reconnect_and_ordering_is_exhaustively_proved() {
+        use crate::streaming::SourceRole;
+        use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+        use std::collections::BTreeSet;
+
+        fn chunk(index: u64, source: SourceRole, val: f32) -> AudioChunk {
+            AudioChunk {
+                samples: vec![val],
+                index,
+                rms: val.abs(),
+                timestamp: Instant::now(),
+                source,
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        struct CaptureSlotsState {
+            generation: u8,
+            slot_base: u64,
+            next_slot: Option<u64>,
+            flushed_any: bool,
+            voice_last: Option<u64>,
+            system_last: Option<u64>,
+            voice_pending: Vec<u64>,
+            system_pending: Vec<u64>,
+            voice_gen_next: u64,
+            system_gen_next: u64,
+            emitted_count: u64,
+            double_silence_slots: u64,
+            skipped_a_chunk: bool,
+            violation: Option<(&'static str, String)>,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum SlotAction {
+            VoiceChunk { muted: bool },
+            VoiceSkipOneThenChunk,
+            SystemChunk,
+            FlushSafe,
+            RestartGeneration { stale_system_in_retired_queue: bool },
+            FinalFlush,
+        }
+
+        struct DualSourceModel {
+            max_generations: u8,
+            max_chunks_per_gen: u64,
+        }
+
+        impl DualSourceModel {
+            fn hydrate(state: &CaptureSlotsState) -> DualSourceSlots {
+                let mut voice = PendingSourceSlots {
+                    last: state.voice_last,
+                    samples: BTreeMap::new(),
+                };
+                for &slot in &state.voice_pending {
+                    voice.samples.insert(slot, vec![0.25]);
+                }
+                let mut system = PendingSourceSlots {
+                    last: state.system_last,
+                    samples: BTreeMap::new(),
+                };
+                for &slot in &state.system_pending {
+                    system.samples.insert(slot, vec![0.25]);
+                }
+                DualSourceSlots {
+                    slot_base: state.slot_base,
+                    next_slot: state.next_slot,
+                    flushed_any: state.flushed_any,
+                    voice,
+                    system,
+                }
+            }
+        }
+
+        impl Model for DualSourceModel {
+            type State = CaptureSlotsState;
+            type Action = SlotAction;
+
+            fn init(&self) -> Vec<Self::State> {
+                vec![CaptureSlotsState {
+                    generation: 0,
+                    slot_base: 0,
+                    next_slot: None,
+                    flushed_any: false,
+                    voice_last: None,
+                    system_last: None,
+                    voice_pending: Vec::new(),
+                    system_pending: Vec::new(),
+                    voice_gen_next: 0,
+                    system_gen_next: 0,
+                    emitted_count: 0,
+                    double_silence_slots: 0,
+                    skipped_a_chunk: false,
+                    violation: None,
+                }]
+            }
+
+            fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+                if state.violation.is_some() {
+                    return;
+                }
+                if state.voice_gen_next < self.max_chunks_per_gen {
+                    out.push(SlotAction::VoiceChunk { muted: false });
+                    out.push(SlotAction::VoiceChunk { muted: true });
+                    if state.voice_gen_next == 0 && !state.flushed_any {
+                        out.push(SlotAction::VoiceSkipOneThenChunk);
+                    }
+                }
+                if state.system_gen_next < self.max_chunks_per_gen {
+                    out.push(SlotAction::SystemChunk);
+                }
+                out.push(SlotAction::FlushSafe);
+                if state.generation < self.max_generations
+                    && (state.voice_gen_next > 0 || state.system_gen_next > 0)
+                {
+                    out.push(SlotAction::RestartGeneration {
+                        stale_system_in_retired_queue: false,
+                    });
+                    out.push(SlotAction::RestartGeneration {
+                        stale_system_in_retired_queue: true,
+                    });
+                }
+                if !state.voice_pending.is_empty() || !state.system_pending.is_empty() {
+                    out.push(SlotAction::FinalFlush);
+                }
+            }
+
+            fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+                let mut slots = Self::hydrate(state);
+                let mut stats = DualSlotStats::default();
+                let mut emitted_count = state.emitted_count;
+                let mut double_silence_slots = state.double_silence_slots;
+                let mut skipped_a_chunk = state.skipped_a_chunk;
+                let mut generation = state.generation;
+                let mut voice_gen_next = state.voice_gen_next;
+                let mut system_gen_next = state.system_gen_next;
+                let mut violation = None;
+
+                match *action {
+                    SlotAction::VoiceChunk { muted } => {
+                        let idx = voice_gen_next;
+                        voice_gen_next += 1;
+                        slots.queue_voice(chunk(idx, SourceRole::Voice, 0.5), muted);
+                        if muted {
+                            let expected_slot = slots.slot_base + idx;
+                            if let Some(buf) = slots.voice.samples.get(&expected_slot) {
+                                if buf.iter().any(|&s| s != 0.0) {
+                                    violation = Some((
+                                        "muted_voice_zeroed",
+                                        "muted voice chunk retained non-zero samples".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    SlotAction::VoiceSkipOneThenChunk => {
+                        // Deliver index 1 before index 0 to test early-slot lowering.
+                        skipped_a_chunk = true;
+                        voice_gen_next = 2;
+                        slots.queue_voice(chunk(1, SourceRole::Voice, 0.5), false);
+                    }
+                    SlotAction::SystemChunk => {
+                        let idx = system_gen_next;
+                        system_gen_next += 1;
+                        slots.queue_system(chunk(idx, SourceRole::Call, 0.25));
+                    }
+                    SlotAction::FlushSafe => {
+                        let mut prev_slot = state.next_slot.map(|n| n.saturating_sub(1));
+                        slots
+                            .flush_slots_with::<()>(slots.safe_slot(), &mut stats, |slot, v, s| {
+                                if let Some(prev) = prev_slot {
+                                    if state.flushed_any && slot != prev + 1 {
+                                        violation = Some((
+                                            "contiguous_slots",
+                                            format!("non-contiguous slot {slot} after {prev}"),
+                                        ));
+                                    }
+                                }
+                                prev_slot = Some(slot);
+                                emitted_count += 1;
+                                if v.is_none() && s.is_none() {
+                                    double_silence_slots += 1;
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    SlotAction::RestartGeneration {
+                        stale_system_in_retired_queue,
+                    } => {
+                        let (_vtx, vrx) = crossbeam_channel::bounded::<AudioChunk>(4);
+                        let (stx, srx) = crossbeam_channel::bounded::<AudioChunk>(4);
+                        if stale_system_in_retired_queue {
+                            // Simulate a chunk from the retiring stream still sitting in
+                            // its channel during teardown (#1374 / #1376).
+                            let _ = stx.try_send(chunk(system_gen_next, SourceRole::Call, 0.25));
+                        }
+                        let (_new_stx, _new_srx) = slots.begin_next_generation(vrx, srx, || false);
+                        generation += 1;
+                        voice_gen_next = 0;
+                        system_gen_next = 0;
+                    }
+                    SlotAction::FinalFlush => {
+                        slots
+                            .flush_slots_with::<()>(slots.last_slot(), &mut stats, |_slot, v, s| {
+                                emitted_count += 1;
+                                if v.is_none() && s.is_none() {
+                                    double_silence_slots += 1;
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                        if !slots.voice.samples.is_empty() || !slots.system.samples.is_empty() {
+                            violation = Some((
+                                "no_orphaned_slots_after_final_flush",
+                                format!(
+                                    "orphaned slots remained: voice={:?}, system={:?}",
+                                    slots.voice.samples.keys().collect::<Vec<_>>(),
+                                    slots.system.samples.keys().collect::<Vec<_>>()
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                // Every pending key must be >= next_slot whenever next_slot is set.
+                if violation.is_none() {
+                    if let Some(next_slot) = slots.next_slot {
+                        let orphans: BTreeSet<u64> = slots
+                            .voice
+                            .samples
+                            .keys()
+                            .chain(slots.system.samples.keys())
+                            .copied()
+                            .filter(|&k| k < next_slot)
+                            .collect();
+                        if !orphans.is_empty() {
+                            violation = Some((
+                                "no_unreachable_pending_slots",
+                                format!(
+                                    "pending slots {orphans:?} fell behind next_slot {next_slot}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                Some(CaptureSlotsState {
+                    generation,
+                    slot_base: slots.slot_base,
+                    next_slot: slots.next_slot,
+                    flushed_any: slots.flushed_any,
+                    voice_last: slots.voice.last,
+                    system_last: slots.system.last,
+                    voice_pending: slots.voice.samples.keys().copied().collect(),
+                    system_pending: slots.system.samples.keys().copied().collect(),
+                    voice_gen_next,
+                    system_gen_next,
+                    emitted_count,
+                    double_silence_slots,
+                    skipped_a_chunk,
+                    violation,
+                })
+            }
+
+            fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+                if let Some((inv, detail)) = &state.violation {
+                    broken.push(InvariantFailure::new(inv, detail.clone()));
+                    return;
+                }
+                if !state.skipped_a_chunk && state.double_silence_slots > 0 {
+                    broken.push(InvariantFailure::new(
+                        "no_double_silence_slot_from_restart",
+                        format!(
+                            "emitted {} double-silence slot(s) across contiguous restart",
+                            state.double_silence_slots
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let verdict = explore_bfs(
+            &DualSourceModel {
+                max_generations: 1,
+                max_chunks_per_gen: 2,
+            },
+            ExploreConfig {
+                max_states: 15_000,
+                max_depth: 14,
+            },
+        );
+        verdict.assert_proved("dual_source_slots_reconnect_and_ordering");
     }
 
     #[cfg(feature = "streaming")]

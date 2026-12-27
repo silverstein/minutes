@@ -70,6 +70,7 @@ impl CaptureCheckpoint {
         if !config.recording.transcript_checkpoints
             || crate::sensitive::is_active()
             || crate::transcribe::sherpa_uses_native_vad(config)
+            || crate::transcribe::effective_batch_engine(config) == "openai-compatible"
         {
             return None;
         }

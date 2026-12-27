@@ -4923,9 +4923,16 @@ fn arm_desktop_call_capture_route(
         return false;
     }
 
+    let backend = configured_capture_backend(config);
+    // Windows can always record the default output, so a loopback route is always
+    // found there. PocketStation needs the name of an application instead.
+    if cfg!(target_os = "windows") && backend == Ok(CaptureBackendKind::PocketStation) {
+        return false;
+    }
+
     // A Process Tap captures the default output. Supplying a detected loopback
     // here would make capture reject the route before recording starts.
-    let call = if configured_capture_backend(config) == Ok(CaptureBackendKind::CoreAudioTap) {
+    let call = if backend == Ok(CaptureBackendKind::CoreAudioTap) {
         "auto".to_owned()
     } else {
         let Some(loopback_device) = detect_loopback_device().map(|value| value.trim().to_owned())
@@ -20387,6 +20394,19 @@ mod tests {
             assert_eq!(sources.voice.as_deref(), Some("MacBook Pro Microphone"));
             assert_eq!(sources.call.as_deref(), Some("auto"));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn desktop_call_capture_route_gives_pocketstation_no_loopback() {
+        let mut config = Config::default();
+        config.recording.capture_backend = "pocketstation".into();
+        let armed =
+            arm_desktop_call_capture_route(&mut config, Some(RecordingIntent::Call), || {
+                Some("wasapi-loopback".into())
+            });
+        assert!(!armed);
+        assert!(config.recording.sources.is_none());
     }
 
     #[test]

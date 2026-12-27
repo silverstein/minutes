@@ -2208,7 +2208,11 @@ fn main() -> Result<()> {
                 );
             } else if call && source.len() < 2 {
                 // --call with auto-detect: resolve loopback device
-                if let Some(loopback) = minutes_core::capture::detect_loopback_device() {
+                if call_uses_wasapi_loopback(&config) {
+                    eprintln!(
+                        "[minutes] Capturing what Windows plays, on its default output device. No extra driver is needed."
+                    );
+                } else if let Some(loopback) = minutes_core::capture::detect_loopback_device() {
                     eprintln!(
                         "[minutes] Detected system audio device: {}\n\
                          Starting CLI dual-source call capture.\n\
@@ -2218,10 +2222,15 @@ fn main() -> Result<()> {
                         desktop_call_capture_workaround()
                     );
                 } else {
+                    let advice = if cfg!(target_os = "windows") {
+                        "To capture call audio, connect speakers or headphones. No extra driver is needed."
+                    } else {
+                        "To capture call audio, install a loopback driver:\n\
+                         macOS: brew install blackhole-2ch"
+                    };
                     eprintln!(
                         "[minutes] No system audio device detected.\n\
-                         To capture call audio, install a loopback driver:\n\
-                           macOS: brew install blackhole-2ch\n\
+                         {advice}\n\
                          {}\n\
                          Without a loopback route, the CLI can only record a single input device.",
                         desktop_call_capture_workaround()
@@ -3555,6 +3564,41 @@ fn call_uses_core_audio_tap(config: &Config) -> bool {
     )
 }
 
+/// Whether call capture records what Windows plays, with no loopback device.
+fn call_uses_wasapi_loopback(config: &Config) -> bool {
+    let Some(call) = configured_call_source(config) else {
+        return false;
+    };
+    matches!(
+        minutes_core::system_audio_backend::capture_backend_for_source(config, &call),
+        Ok(minutes_core::system_audio_backend::CaptureBackendKind::WasapiLoopback)
+    )
+}
+
+fn configured_call_source(config: &Config) -> Option<String> {
+    let call = config.recording.sources.as_ref()?.call.as_deref()?.trim();
+    (!call.is_empty()).then(|| call.to_string())
+}
+
+/// The call source for `--call` when no command-line source names one.
+///
+/// Windows can always record the default output, so detection always succeeds
+/// there. It must not replace a source that the config names, or give a loopback
+/// route to PocketStation, which needs the name of an application.
+fn detect_call_source(config: &Config) -> Option<String> {
+    if cfg!(target_os = "windows") {
+        if let Some(configured) = configured_call_source(config) {
+            return Some(configured);
+        }
+        if minutes_core::system_audio_backend::configured_capture_backend(config)
+            == Ok(minutes_core::system_audio_backend::CaptureBackendKind::PocketStation)
+        {
+            return None;
+        }
+    }
+    minutes_core::capture::detect_loopback_device()
+}
+
 fn resolve_recording_device_overrides(
     config: &mut Config,
     source: &[String],
@@ -3585,7 +3629,7 @@ fn resolve_recording_device_overrides(
         let call_source = if call_uses_core_audio_tap(config) {
             Some(minutes_core::system_audio_backend::CORE_AUDIO_TAP_CAPTURE_BACKEND.to_string())
         } else {
-            minutes_core::capture::detect_loopback_device()
+            detect_call_source(config)
         };
         if let Some(call_source) = call_source {
             config.recording.sources = Some(minutes_core::config::SourcesConfig {
@@ -8907,7 +8951,9 @@ fn cmd_devices() -> Result<()> {
     #[cfg(target_os = "macos")]
     eprintln!("\nTip: Install BlackHole for system audio capture: brew install blackhole-2ch");
     #[cfg(target_os = "windows")]
-    eprintln!("\nTip: Install VB-CABLE for system audio capture: https://vb-audio.com/Cable/");
+    eprintln!(
+        "\nTip: Call capture needs no extra driver. `minutes record --call` records your microphone and what Windows plays."
+    );
     #[cfg(target_os = "linux")]
     eprintln!(
         "\nTip: System audio capture works automatically when PipeWire or PulseAudio is running. \
@@ -8955,6 +9001,9 @@ fn cmd_sources() -> Result<()> {
         }
     } else {
         eprintln!("\nSystem Audio:");
+        #[cfg(target_os = "windows")]
+        eprintln!("    What Windows plays (`minutes record --call`, no driver needed)");
+        #[cfg(not(target_os = "windows"))]
         eprintln!("    (none detected)");
         #[cfg(target_os = "macos")]
         eprintln!("    Install a loopback driver: brew install blackhole-2ch");
@@ -11479,6 +11528,28 @@ mod tests {
         let sources = config.recording.sources.expect("call sources set");
         assert_eq!(sources.call.as_deref(), Some("core-audio-tap"));
         assert!(config.recording.device.is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_call_capture_keeps_the_call_source_from_the_config() {
+        let mut config = Config::default();
+        config.recording.sources = Some(minutes_core::config::SourcesConfig {
+            voice: None,
+            call: Some("CABLE Output".into()),
+        });
+        resolve_recording_device_overrides(&mut config, &[], None, true).unwrap();
+        let sources = config.recording.sources.expect("call sources set");
+        assert_eq!(sources.call.as_deref(), Some("CABLE Output"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_call_capture_does_not_give_pocketstation_a_loopback_route() {
+        let mut config = Config::default();
+        config.recording.capture_backend = "pocketstation".into();
+        resolve_recording_device_overrides(&mut config, &[], None, true).unwrap();
+        assert!(config.recording.sources.is_none());
     }
 
     #[test]

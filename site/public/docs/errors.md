@@ -31,7 +31,7 @@ Reference URL: https://useminutes.app/docs/errors#error-captureerror-devicenotfo
 
 Exact message:
 
-> audio device not found — is VB-CABLE installed? See https://vb-audio.com/Cable/
+> audio device not found — check that a microphone and speakers or headphones are enabled in Windows Settings > System > Sound
 
 Platform condition: `target_os = "windows"`
 

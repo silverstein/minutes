@@ -99,6 +99,8 @@ pub fn health_item_for_system_audio_probe(
             "Probe on '{route_label}' found {:?}: {} frame(s), max RMS {:.4}, avg RMS {:.4}.",
             kind, observed.frames_captured, observed.max_rms, observed.avg_rms
         )
+    } else if observed.max_rms == 0.0 {
+        format!("Probe on '{route_label}' opened the route, but nothing was playing.")
     } else {
         format!(
             "Probe on '{route_label}' captured signal: {} frame(s), max RMS {:.4}, avg RMS {:.4}.",

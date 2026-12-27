@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-22",
-  "visibleCount": 73,
+  "generatedAt": "2026-12-27",
+  "visibleCount": 74,
   "hiddenCount": 17,
   "groups": [
     {
@@ -110,7 +110,7 @@
     },
     {
       "enumName": "TranscribeError",
-      "count": 11,
+      "count": 12,
       "entries": [
         {
           "id": "transcribeerror-modelnotfound",
@@ -188,6 +188,17 @@
           "hidden": false,
           "anchorId": "error-transcribeerror-transcriptionfailed",
           "docsUrl": "https://useminutes.app/docs/errors#error-transcribeerror-transcriptionfailed"
+        },
+        {
+          "id": "transcribeerror-cancelled",
+          "enumName": "TranscribeError",
+          "variant": "Cancelled",
+          "cfg": null,
+          "message": "transcription cancelled: {0}",
+          "sourceFile": "crates/core/src/error.rs",
+          "hidden": false,
+          "anchorId": "error-transcribeerror-cancelled",
+          "docsUrl": "https://useminutes.app/docs/errors#error-transcribeerror-cancelled"
         },
         {
           "id": "transcribeerror-compresseddecoderunavailable",

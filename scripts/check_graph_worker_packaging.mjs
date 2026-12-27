@@ -7,10 +7,10 @@ import { existsSync, readFileSync } from "node:fs";
 // These whole-file hashes prevent dead/comment-only duplicate code from
 // satisfying the structural checks below.
 const EXPECTED_SOURCE_SHA256 = {
-  release: "0135298ae444f5f8cce1c5e3e7ef6bac4e0ee7b556fedca31539669c1b4471e6",
+  release: "e3a693e986bf3ed211610aa2a20dc7d7bf103b33dc5fbc6641d038247a218c47",
   acceptance: "16340f6b0a1aa4002e3c9f449c40b7212f4122f94a57c4174a58f756f671a217",
-  build: "e2ddf66202732e75f907b0f7a9bef308cd060de24b96df814cbca50e4cea32ff",
-  dev: "9333ca97723d63c26433da91a8d799bbd7222757ed410ffad3a53efc3b171e83",
+  build: "1828a6144ecfda9cff7fe0a0c1141100e0a3a4064fb6f50bc4c738e258613fc5",
+  dev: "2e5e67e312cb6dd7bbaf721dfbeace44cf5bf2ebce86bc580c936abc445a65c8",
   packageXpc: "450e1cf9d62dc938be45af5f84206fb9d7199f4f865d4f8af37c05f20863573a",
   tauri: "f127e92a1a2a635326d13dd766b3e6cc841655bce30ea2d01d67d9f12c15502c",
   entitlements: "7971da95784f3bdeb3ea257b5c1a31317731b513b16c47e2c4e588fc0ac40bae",
@@ -19,7 +19,7 @@ const EXPECTED_SOURCE_SHA256 = {
   authority: "2275155b7dd21b47bb0e3a2d79b90ca550d9f27e9997f072cf30e13dde707cf4",
   helperPlist: "543617b03e757520a201bd0a7751cc6aadb48cf0d6b4a44bfc9ef4323a69850f",
   helperEntry: "0efe701412d909021d6ae784eac941e7d9b9d1a0f2ee0f3144bcb15fc2b2ba18",
-  cliCargo: "ef6d695505fd3073be0f25b127bbc323c6db1f2c9d265e74aac379dbe4b3159b",
+  cliCargo: "8a189a6c71fe42cc4297d3edc2f0da5c1847e9a97cb891bacb84131958072506",
 };
 
 const sources = {

@@ -322,9 +322,7 @@ pub fn model_status(config: &Config) -> HealthItem {
     }
     let requested = config.transcription.engine.as_str();
     if requested.eq_ignore_ascii_case("transcribe") {
-        let whisper_fallback_ready =
-            crate::transcribe::resolve_model_path_by_name(&config.transcription.model, config)
-                .is_ok();
+        let whisper_fallback_ready = crate::transcribe::whisper_model_installed(config);
         let fallback_note = if whisper_fallback_ready {
             format!(
                 "Whisper fallback '{}' is installed.",

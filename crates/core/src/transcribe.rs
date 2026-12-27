@@ -4538,6 +4538,27 @@ pub fn resolve_model_path_for_dictation(config: &Config) -> Result<PathBuf, Tran
     )))
 }
 
+/// Whether the configured Whisper fallback model file exists on disk.
+/// Always compiled (including `--no-default-features` builds without `whisper`).
+pub fn whisper_model_installed(config: &Config) -> bool {
+    #[cfg(feature = "whisper")]
+    {
+        resolve_model_path_by_name(&config.transcription.model, config).is_ok()
+    }
+    #[cfg(not(feature = "whisper"))]
+    {
+        let model_name = &config.transcription.model;
+        let model_dir = &config.transcription.model_path;
+        let candidates = [
+            model_dir.join(format!("ggml-{}.bin", model_name)),
+            model_dir.join(format!("whisper-{}.bin", model_name)),
+            model_dir.join(format!("{}.bin", model_name)),
+            std::path::PathBuf::from(model_name),
+        ];
+        candidates.into_iter().any(|p| p.is_file())
+    }
+}
+
 /// Resolve a whisper model file path by explicit model name.
 /// Falls back to the dictation model if the given name doesn't resolve.
 #[cfg(feature = "whisper")]

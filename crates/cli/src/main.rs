@@ -10020,9 +10020,7 @@ fn cmd_setup_transcribe(config: &Config) -> Result<()> {
         );
     }
 
-    if minutes_core::transcribe::resolve_model_path_by_name(&config.transcription.model, config)
-        .is_err()
-    {
+    if !minutes_core::transcribe::whisper_model_installed(config) {
         eprintln!(
             "Note: Whisper fallback model '{}' is not installed yet. Run `minutes setup` so \
              Whisper fallback is ready if transcribe.cpp cannot decode a clip.",

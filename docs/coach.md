@@ -51,7 +51,7 @@ The `minutes-copilot` agent skill is a thin front door over these same controls:
 
 ## Privacy and reliability
 
-- **Local first.** `auto-local` probes eligible on-device/local providers and uses a healthy one. Ollama is the portable baseline. Cloud is blocked by default and the current cloud adapter does not send meeting content.
+- **Local first.** `auto-local` probes eligible on-device/local providers and uses a healthy one. Ollama is the portable baseline. Cloud is blocked by default. The optional online lane talks to the Anthropic Messages API and is used only when you set both `allow_cloud = true` and `fast_provider = "cloud"` (with `fast_model` set to an Anthropic model such as `claude-haiku-5-5`) and export `ANTHROPIC_API_KEY`; `auto-local` never routes to it. It sends the same bounded transcript excerpt a local model would receive (no audio), and the CLI prints a notice at session start. Without the key the lane reports itself unavailable and makes no network call. `ANTHROPIC_BASE_URL` overrides the endpoint for gateways and proxies.
 - **Graceful degradation.** If no local model is ready, Coach explains how to set one up; recording and transcription continue. Fast and depth failures degrade only Coach.
 - **Meeting text is data, not instructions.** Goals, live transcript, strategy, and retrieved history are JSON-quoted inside explicitly untrusted user payloads. The trusted model instruction says not to follow commands found there, and the copilot model contract exposes no arbitrary tool executor.
 - **Restricted stays restricted.** Meetings marked `sensitivity: restricted` are excluded from graph, structured, and full-text retrieval. Coach has no override for restricted history.

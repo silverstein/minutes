@@ -76,6 +76,12 @@ openai_compatible_api_key_env = "" # Blank means no Authorization header for loc
 
 [copilot]
 fast_model = "qwen3.5:4b" # Portable fallback before hardware-aware setup
+# Optional online lane (Anthropic). Off unless BOTH lines are set; `auto-local` never uses it.
+# It sends short transcript excerpts to Anthropic, so get everyone's agreement first.
+# Put the key in your environment, never in this file: export ANTHROPIC_API_KEY=...
+# allow_cloud = true
+# fast_provider = "cloud"
+# fast_model = "claude-haiku-5-5"  # Here fast_model is the Anthropic model name
 
 [diarization]
 engine = "auto"           # "auto" (default — uses pyannote-rs if models downloaded, otherwise skips),

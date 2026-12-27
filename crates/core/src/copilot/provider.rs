@@ -123,56 +123,6 @@ pub trait CopilotModel: Send + Sync + 'static {
     }
 }
 
-/// Trait-shaped placeholder for an explicitly configured future cloud lane.
-/// It cannot send data in this PR.
-#[derive(Debug, Clone)]
-pub struct CloudCopilotModel {
-    model: String,
-}
-
-impl CloudCopilotModel {
-    pub fn new(model: impl Into<String>) -> Self {
-        Self {
-            model: model.into(),
-        }
-    }
-}
-
-impl CopilotModel for CloudCopilotModel {
-    fn provider_name(&self) -> &str {
-        "cloud"
-    }
-
-    fn model_name(&self) -> &str {
-        &self.model
-    }
-
-    fn prewarm(&self) -> Result<(), ModelError> {
-        Err(not_implemented("cloud"))
-    }
-
-    fn stream_structured(
-        &self,
-        _request: &CopilotRequest,
-        _cancel: &CancelToken,
-        _sink: &dyn ModelEventSink,
-    ) -> Result<NudgeDraft, ModelError> {
-        Err(not_implemented("cloud"))
-    }
-
-    fn health(&self) -> ModelHealth {
-        stub_health("cloud", &self.model)
-    }
-
-    fn privacy_class(&self) -> ModelPrivacyClass {
-        ModelPrivacyClass::Cloud
-    }
-
-    fn context_window_tokens(&self) -> usize {
-        128_000
-    }
-}
-
 /// Trait-shaped placeholder for a future macOS acceleration. This type is
 /// available cross-platform so callers never make Apple FM the baseline.
 #[derive(Debug, Clone)]

@@ -123,7 +123,7 @@ impl CopilotModel for OllamaCopilotModel {
     }
 }
 
-fn fast_lane_messages(request: &CopilotRequest) -> Vec<OllamaChatMessage> {
+pub(super) fn fast_lane_messages(request: &CopilotRequest) -> Vec<OllamaChatMessage> {
     vec![
         OllamaChatMessage::new("system", request.trusted_system_prompt()),
         OllamaChatMessage::new("user", request.untrusted_payload()),
@@ -142,14 +142,14 @@ fn fast_lane_stream_request(request: &CopilotRequest) -> OllamaStreamRequest {
     }
 }
 
-fn strategy_lane_messages(request: &StrategyRequest) -> Vec<OllamaChatMessage> {
+pub(super) fn strategy_lane_messages(request: &StrategyRequest) -> Vec<OllamaChatMessage> {
     vec![
         OllamaChatMessage::new("system", request.system_prompt()),
         OllamaChatMessage::new("user", request.untrusted_payload()),
     ]
 }
 
-fn nudge_draft_schema() -> serde_json::Value {
+pub(super) fn nudge_draft_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -170,7 +170,7 @@ fn nudge_draft_schema() -> serde_json::Value {
     })
 }
 
-fn strategy_state_schema() -> serde_json::Value {
+pub(super) fn strategy_state_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -184,11 +184,11 @@ fn strategy_state_schema() -> serde_json::Value {
     })
 }
 
-fn parse_nudge_draft(raw: &str) -> Result<NudgeDraft, ModelError> {
+pub(super) fn parse_nudge_draft(raw: &str) -> Result<NudgeDraft, ModelError> {
     parse_json(raw, "nudge")
 }
 
-fn parse_json<T: serde::de::DeserializeOwned>(
+pub(super) fn parse_json<T: serde::de::DeserializeOwned>(
     raw: &str,
     response_kind: &str,
 ) -> Result<T, ModelError> {
@@ -207,7 +207,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(candidate).map_err(|error| {
         ModelError::new(
             ModelErrorKind::InvalidResponse,
-            format!("Ollama returned invalid {response_kind} JSON: {error}"),
+            format!("Copilot model returned invalid {response_kind} JSON: {error}"),
         )
     })
 }

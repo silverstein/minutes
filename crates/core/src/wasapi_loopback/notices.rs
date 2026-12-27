@@ -1,11 +1,61 @@
 //! Tells the user about changes in system-audio capture.
 
 use super::engine::Notice;
+use crate::capture::log_lost_part;
+use chrono::{DateTime, Local};
+use std::cell::{Cell, RefCell};
 
-/// Say what happened in the terminal, in the trace, and in the log file. The
-/// desktop app has only the log file.
-pub(super) fn report(notice: &Notice) {
+/// Reports the notices of one capture, and the parts that have no call side.
+#[derive(Default)]
+pub(super) struct Reporter {
+    lost_since: Cell<Option<DateTime<Local>>>,
+    stand_in: RefCell<Option<String>>,
+}
+
+impl Reporter {
+    pub(super) fn report(&self, notice: &Notice) {
+        match notice {
+            Notice::Interrupted { .. } | Notice::NoOutputDevice | Notice::Lost { .. } => {
+                let since = self.lost_since.get().unwrap_or_else(Local::now);
+                self.lost_since.set(Some(since));
+            }
+            // The call may play on the default device, so its part is still lost.
+            Notice::StandIn { device } => {
+                self.stand_in.replace(Some(device.clone()));
+            }
+            Notice::Following { .. } => self.end_lost_part(),
+            // A part that goes on over the sleep is two parts.
+            Notice::Slept { length } => {
+                let now = Local::now();
+                if let Some(from) = self.lost_since.take() {
+                    let stand_in = self.stand_in.borrow();
+                    log_lost_part("call", from, now - *length, stand_in.as_deref());
+                    self.lost_since.set(Some(now));
+                }
+            }
+            _ => {}
+        }
+        say(notice);
+    }
+
+    fn end_lost_part(&self) {
+        let stand_in = self.stand_in.take();
+        if let Some(from) = self.lost_since.take() {
+            log_lost_part("call", from, Local::now(), stand_in.as_deref());
+        }
+    }
+}
+
+/// The recording can end while no output works.
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.end_lost_part();
+    }
+}
+
+fn say(notice: &Notice) {
     let (level, step, message) = match notice {
+        Notice::Slept { .. } => return,
         Notice::Interrupted { reason } => (
             "warn",
             "system_audio_interrupted",
@@ -15,6 +65,11 @@ pub(super) fn report(notice: &Notice) {
             "info",
             "system_audio_route_changed",
             format!("System audio capture now follows \"{device}\"."),
+        ),
+        Notice::StandIn { device } => (
+            "warn",
+            "system_audio_stand_in",
+            format!("The default output device cannot be recorded, so system audio capture records \"{device}\" for now. The call side can be missing. Minutes keeps trying."),
         ),
         Notice::AlsoFollowing { device } => (
             "info",
@@ -48,4 +103,34 @@ pub(super) fn report(notice: &Notice) {
         ),
     };
     crate::capture::report_call_capture(level, step, &message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_lost_part_does_not_go_on_over_the_sleep() {
+        let reporter = Reporter::default();
+        let length = Duration::from_secs(3_600);
+        reporter.report(&Notice::Slept { length });
+        assert_eq!(reporter.lost_since.get(), None);
+        reporter.report(&Notice::NoOutputDevice);
+        let long_ago = Local::now() - Duration::from_secs(3_610);
+        reporter.lost_since.set(Some(long_ago));
+        reporter.report(&Notice::Slept { length });
+        let since = reporter.lost_since.get().unwrap();
+        assert!((Local::now() - since).num_seconds() < 5);
+        reporter.lost_since.set(None);
+        let log = std::fs::read_to_string(crate::logging::log_path()).unwrap();
+        let mut entries = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+        let lost = entries.any(|entry| {
+            let seconds = entry["seconds"].as_f64().unwrap_or_default();
+            entry["step"] == "recording_part_lost" && (9.0..=11.0).contains(&seconds)
+        });
+        assert!(lost, "the ten seconds before the sleep are a part");
+    }
 }

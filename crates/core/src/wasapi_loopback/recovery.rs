@@ -28,6 +28,15 @@ const SLOWEST_RETRY: Duration = Duration::from_secs(1);
 /// Bluetooth output normally needs less than a second.
 const HANGS: Duration = Duration::from_secs(4);
 
+/// During a recording another output stands in after this time. A slow one takes over
+/// when it opens after all.
+const FIRST_HANGS: Duration = Duration::from_secs(2);
+
+/// After this many failures another output stands in for the wanted one. A Bluetooth
+/// headset needs a moment to settle, and another output may play nothing. The attempts
+/// take about two seconds, and so does one that hangs.
+pub(crate) const PATIENCE: u32 = 4;
+
 /// The opener that found no device waits for one, and says when it comes. This is only
 /// for an opener that hangs.
 const DEVICE_CHECK: Duration = Duration::from_secs(10);
@@ -58,6 +67,10 @@ pub(crate) enum Phase {
 
 pub(crate) struct Recovery {
     generation: u64,
+    /// The last number that a stream got.
+    newest: u64,
+    /// The first attempt to open the wanted device takes long, and it can still win.
+    late: Option<u64>,
     phase: Phase,
     trouble_since: Option<Instant>,
     failures: u32,
@@ -69,6 +82,8 @@ impl Recovery {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             generation: 0,
+            newest: 0,
+            late: None,
             phase: Phase::Waiting { until: now },
             trouble_since: Some(now),
             failures: 0,
@@ -81,14 +96,32 @@ impl Recovery {
         self.phase
     }
 
+    /// The attempts that failed since a stream last worked.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
+
     pub(crate) fn is_current(&self, generation: u64) -> bool {
         generation == self.generation
             && matches!(self.phase, Phase::Opening | Phase::Running { .. })
     }
 
+    /// Whether this attempt takes long, but is still wanted.
+    pub(crate) fn is_late(&self, generation: u64) -> bool {
+        self.late == Some(generation)
+    }
+
+    /// The wanted device is open, so no late attempt is needed.
+    pub(crate) fn forget_late(&mut self) {
+        self.late = None;
+    }
+
     /// Returns false for a stream that is no longer wanted.
     pub(crate) fn opened(&mut self, generation: u64, now: Instant) -> bool {
-        if !self.is_opening(generation) {
+        if self.is_late(generation) {
+            self.generation = generation;
+            self.late = None;
+        } else if !self.is_opening(generation) {
             return false;
         }
         self.phase = Phase::Running { since: now };
@@ -98,11 +131,13 @@ impl Recovery {
 
     /// Returns false for an attempt that is no longer wanted.
     pub(crate) fn open_failed(&mut self, generation: u64, error: &OpenError, now: Instant) -> bool {
+        self.late.take_if(|late| *late == generation);
         if !self.is_opening(generation) {
             return false;
         }
         if *error == OpenError::NoOutputDevice {
             self.forget_trouble();
+            self.late = None;
             self.phase = Phase::WithoutDevice {
                 until: now + DEVICE_CHECK,
             };
@@ -148,16 +183,29 @@ impl Recovery {
         }
         if self.is_out_of_time(now) {
             self.phase = Phase::Lost;
+            self.late = None;
             return Some(Step::GiveUp);
         }
+        let first = self.failures < PATIENCE;
+        // Nothing stands in while a recording starts, so a slow device gets more time.
+        let hangs = if first && self.budget != START_BUDGET {
+            FIRST_HANGS
+        } else {
+            HANGS
+        };
         if self.phase == Phase::Opening
-            && now.saturating_duration_since(self.opening_since) >= HANGS
+            && now.saturating_duration_since(self.opening_since) >= hangs
         {
+            if first {
+                self.late.get_or_insert(self.generation);
+            }
+            self.failures = self.failures.max(PATIENCE - 1);
             self.retry_later(now);
         }
         match self.phase {
             Phase::Waiting { until } | Phase::WithoutDevice { until } if now >= until => {
-                self.generation += 1;
+                self.newest += 1;
+                self.generation = self.newest;
                 self.phase = Phase::Opening;
                 self.opening_since = now;
                 // An open call that never returns must run out of time as well.

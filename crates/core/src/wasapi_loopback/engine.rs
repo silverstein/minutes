@@ -40,6 +40,10 @@ pub(crate) enum LoopbackEvent {
     Overrun {
         stream: StreamId,
     },
+    /// Comes before `Opened`: the stream records another device than the one to follow.
+    StandsIn {
+        stream: StreamId,
+    },
 }
 
 /// Something the user must be able to find out about the recording.
@@ -49,6 +53,11 @@ pub(crate) enum Notice {
         reason: String,
     },
     Following {
+        device: String,
+    },
+    /// The default device cannot be recorded, and this one is recorded in its place.
+    /// The call may still play on the default one, so it can be missing.
+    StandIn {
         device: String,
     },
     /// Call apps play on another device than the default, and it is recorded too.
@@ -61,6 +70,10 @@ pub(crate) enum Notice {
     },
     CommunicationsLost {
         reason: String,
+    },
+    /// The computer slept for so long until now. The recording does not have that time.
+    Slept {
+        length: Duration,
     },
     ChunksDropped {
         count: u64,
@@ -84,6 +97,8 @@ pub(crate) struct LoopbackEngine {
     without_device: bool,
     default_lost: bool,
     communications_lost: bool,
+    /// The origin at the last tick. It moves when the computer sleeps.
+    awake_origin: Instant,
     notices: Vec<Notice>,
 }
 
@@ -103,6 +118,7 @@ impl LoopbackEngine {
             without_device: false,
             default_lost: false,
             communications_lost: false,
+            awake_origin: now,
             notices: Vec::new(),
         }
     }
@@ -146,6 +162,9 @@ impl LoopbackEngine {
                     self.notices.push(Notice::Interrupted { reason });
                 }
             }
+            LoopbackEvent::StandsIn { stream } => {
+                self.lane(stream).stand_in = Some(stream.generation);
+            }
             LoopbackEvent::Overrun { stream } => {
                 self.lane(stream).overrun(stream.generation);
             }
@@ -165,6 +184,12 @@ impl LoopbackEngine {
             lane.timeline.advance(now, &mut lane.samples);
         }
         self.mix();
+
+        let length = self.origin().saturating_duration_since(self.awake_origin);
+        if !length.is_zero() {
+            self.awake_origin = self.origin();
+            self.notices.push(Notice::Slept { length });
+        }
 
         let mut opens = Vec::new();
         match self.default.poll(now) {
@@ -218,6 +243,19 @@ impl LoopbackEngine {
         self.default.timeline.origin()
     }
 
+    /// The attempts to open this role that failed since a stream last worked.
+    pub(crate) fn failures(&self, role: Role) -> u32 {
+        match role {
+            Role::Default => self.default.recovery.failures(),
+            Role::Communications => self.communications.recovery.failures(),
+        }
+    }
+
+    /// Whether `stream` takes long to open, and can still take over from a stand-in.
+    pub(crate) fn is_late(&mut self, stream: StreamId) -> bool {
+        self.lane(stream).recovery.is_late(stream.generation)
+    }
+
     /// Whether `stream` is open and in use.
     pub(crate) fn is_running(&mut self, stream: StreamId) -> bool {
         let recovery = &self.lane(stream).recovery;
@@ -261,6 +299,11 @@ impl LoopbackEngine {
     fn follow_opened(&mut self, stream: StreamId) {
         let device = self.lane_device(stream.role);
         match stream.role {
+            Role::Default if self.default.stand_in == Some(stream.generation) => {
+                self.without_device = false;
+                self.interrupted = true;
+                self.notices.push(Notice::StandIn { device });
+            }
             Role::Default => {
                 self.without_device = false;
                 self.default_lost = false;

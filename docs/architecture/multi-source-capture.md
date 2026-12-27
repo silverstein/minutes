@@ -295,12 +295,12 @@ system/call audio (`wasapi-loopback`, `crates/core/src/wasapi_loopback/`). It
 follows a change of the device, and it adds the default communications device while
 that is another one.
 
-An output device can go away and come back at any time. Only the call side is opened
-again then, and the microphone goes on (`wasapi_loopback/recovery.rs`). When the
-microphone fails or changes, or when the computer slept, both sides start again
-together, as with the other backends. If that fails for about 10 s, the recording ends
-with a message and keeps the audio until then. Devices are always opened by their own
-id, never as the virtual default device of cpal, which fails after a device went away.
+A device can go away and come back at any time. Each side is opened again on its own,
+and the other one goes on (`microphone_recovery.rs`, `wasapi_loopback/recovery.rs`).
+Devices are always opened by their own id, never as the virtual default device of
+cpal, which fails after a device went away. For each part that one side lost, the log
+file has an entry `recording_part_lost` with `side`, `from` and `to`. With `stand_in`,
+another output was recorded in that time, so the call can be missing from it.
 
 The call side is placed by the capture time of its packets, with these limits:
 

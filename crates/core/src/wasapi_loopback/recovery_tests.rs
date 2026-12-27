@@ -194,3 +194,67 @@ fn a_lost_role_can_start_over_with_a_fresh_budget() {
     );
     assert!(recovery.opened(3, after(lost, 10_002)));
 }
+
+/// Calls `poll` until `end`, and returns the generations to open, with their times.
+fn opens_until(recovery: &mut Recovery, start: Instant, end: u64) -> Vec<(u64, u64)> {
+    let opens =
+        (0..=end)
+            .step_by(20)
+            .filter_map(|millis| match recovery.poll(after(start, millis)) {
+                Some(Step::Open(generation)) => Some((generation, millis)),
+                Some(Step::GiveUp) => panic!("gave up at {millis} ms"),
+                None => None,
+            });
+    opens.collect()
+}
+
+/// Nothing may stand in for the output when a recording starts.
+#[test]
+fn a_slow_output_can_start_a_recording() {
+    let start = Instant::now();
+    let mut recovery = Recovery::new(start);
+    assert_eq!(opens_until(&mut recovery, start, 3_800), [(1, 0)]);
+    assert!(recovery.opened(1, after(start, 3_800)));
+}
+
+#[test]
+fn a_slow_output_takes_over_from_the_one_that_stands_in() {
+    let (mut recovery, start) = running();
+    recovery.stream_failed(1, start);
+    let opens = opens_until(&mut recovery, start, 2_500);
+    let [(2, 0), (3, _)] = opens[..] else {
+        panic!("{opens:?}");
+    };
+    assert!(recovery.opened(3, after(start, 2_600)));
+    assert!(recovery.is_late(2) && !recovery.is_current(2));
+    assert!(recovery.opened(2, after(start, 3_800)));
+    assert!(recovery.is_current(2) && !recovery.is_current(3));
+    assert!(!recovery.stream_failed(3, after(start, 3_900)), "stale");
+    assert_eq!(recovery.poll(after(start, 59_000)), None);
+    assert!(recovery.stream_failed(2, after(start, 60_000)));
+    let next = recovery.poll(after(start, 60_000));
+    assert_eq!(next, Some(Step::Open(4)), "no number is used again");
+}
+
+#[test]
+fn a_slow_output_that_fails_in_the_end_changes_nothing() {
+    let (mut recovery, start) = running();
+    recovery.stream_failed(1, start);
+    opens_until(&mut recovery, start, 2_500);
+    assert!(recovery.opened(3, after(start, 2_600)));
+    assert!(!recovery.open_failed(2, &failed(), after(start, 3_000)));
+    assert!(!recovery.opened(2, after(start, 3_100)));
+    assert!(recovery.is_current(3));
+}
+
+#[test]
+fn an_output_stands_in_soon_for_one_that_hangs() {
+    let (mut recovery, start) = running();
+    recovery.stream_failed(1, start);
+    let stands_in = (0..60_000).step_by(20).find(|millis| {
+        let step = recovery.poll(after(start, *millis));
+        matches!(step, Some(Step::Open(_))) && recovery.failures() >= PATIENCE
+    });
+    let waited = stands_in.expect("no stand-in");
+    assert!(waited <= 3_000, "{waited} ms");
+}

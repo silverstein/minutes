@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(feature = "streaming")]
+use crate::microphone_recovery::{
+    stand_in, MicrophoneRecovery, MicrophoneSource, NO_FIRST_AUDIO, PATIENCE,
+};
+#[cfg(feature = "streaming")]
 use crate::streaming::{AudioChunk, AudioStream};
 #[cfg(feature = "streaming")]
 use crossbeam_channel::{Receiver, Sender};
@@ -1039,13 +1043,7 @@ fn retire_capture_resource<T: Send + 'static>(resource: T) {
         Arc::clone(&INPUT_SHUTDOWNS),
         std::time::Duration::from_secs(2),
     ) {
-        // On Windows this can also be a microphone that is replaced while the recording
-        // goes on.
-        let message = if cfg!(target_os = "windows") {
-            "An audio device is still shutting down. Another recording in this process must wait for the device to finish."
-        } else {
-            "Audio capture has stopped, but the input device is still shutting down. Another recording in this process must wait for the device to finish."
-        };
+        let message = "Audio capture has stopped, but the input device is still shutting down. Another recording in this process must wait for the device to finish.";
         eprintln!("[minutes] {message}");
         tracing::warn!("{message}");
         crate::logging::append_log(&serde_json::json!({
@@ -1756,6 +1754,14 @@ struct DualSourceSlots {
     flushed_any: bool,
     voice: PendingSourceSlots,
     system: PendingSourceSlots,
+    /// No microphone works now, so the call side is written without waiting for it.
+    voice_missing: bool,
+    /// The call side had sound while no microphone worked.
+    call_goes_on: bool,
+    /// The clock time of the first slot, for a call side that is placed by time.
+    clock_origin: Option<Instant>,
+    /// Slots that passed before the microphone sent its first sample.
+    voice_delay: u64,
 }
 
 #[cfg(feature = "streaming")]
@@ -1784,13 +1790,24 @@ impl DualSourceSlots {
         if mic_muted {
             chunk.samples.fill(0.0);
         }
-        let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
+        if chunk.index == 0 {
+            if let Some(origin) = self.clock_origin.take() {
+                self.voice_delay = self.join_slot(slots_before(origin, chunk.timestamp));
+            }
+        }
+        // A new microphone also has some audio from before it was taken. Its slots are
+        // written already, so they are not accepted.
+        let slot = dual_source_slot_for_chunk(self.slot_base, &chunk) + self.voice_delay;
         if self.accept_slot(slot) {
             self.voice.insert(slot, chunk.samples);
         }
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
+        // Less than this is zero in the file.
+        let sounds = |sample: &f32| sample.abs() >= 1.0 / 32_768.0;
+        self.call_goes_on |=
+            cfg!(target_os = "windows") && self.voice_missing && chunk.samples.iter().any(sounds);
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
         if self.accept_slot(slot) {
             self.system.insert(slot, chunk.samples);
@@ -1827,6 +1844,8 @@ impl DualSourceSlots {
         if let Some(last) = self.last_slot() {
             self.slot_base = last.saturating_add(1);
         }
+        self.voice_delay = 0;
+        self.clock_origin = None;
         // The new producer starts its chunk index at zero. It gets its own
         // channel, just as the replacement microphone stream does.
         crossbeam_channel::bounded(DUAL_SYSTEM_QUEUE_CAPACITY)
@@ -1836,7 +1855,48 @@ impl DualSourceSlots {
         self.voice.last.max(self.system.last)
     }
 
+    /// Where a microphone joins the call side. The origin already leaves out the time
+    /// that the computer slept. If that is ever wrong, a place near the end is better
+    /// than hours of silence.
+    fn join_slot(&self, by_clock: u64) -> u64 {
+        const AWAKE: u64 = 90;
+        match self.system.last {
+            Some(last) if last.saturating_sub(self.slot_base).abs_diff(by_clock) >= AWAKE => {
+                last.saturating_sub(self.slot_base)
+            }
+            _ => by_clock,
+        }
+    }
+
+    /// Puts the last audio of a microphone that is replaced or lost in its place. The
+    /// next one, if there is one already, joins the call side that began at `origin`.
+    fn change_microphone(
+        &mut self,
+        retired: Option<&AudioStream>,
+        origin: Option<Instant>,
+        is_mic_muted: impl Fn() -> bool,
+    ) {
+        if let Some(retired) = retired {
+            retired.stop();
+            self.end_microphone(retired, is_mic_muted);
+        }
+        self.voice_missing = origin.is_none();
+        self.clock_origin = origin;
+    }
+
+    /// Takes all the audio that a microphone still has. After a stall it holds some, until
+    /// the place of that audio is known.
+    fn end_microphone(&mut self, microphone: &AudioStream, is_mic_muted: impl Fn() -> bool) {
+        microphone.finish();
+        let no_more = crossbeam_channel::never();
+        self.drain(&microphone.receiver, &no_more, is_mic_muted);
+    }
+
     fn safe_slot(&self) -> Option<u64> {
+        if self.voice_missing {
+            // The first audio of a new microphone is a little older than the call side.
+            return self.system.last?.checked_sub(3);
+        }
         // Let both sources reach a slot before padding missing audio.
         Some(self.voice.last?.min(self.system.last?).saturating_sub(1))
     }
@@ -1876,10 +1936,13 @@ impl DualSourceSlots {
     }
 }
 
-/// How long a microphone has for its first audio. A Bluetooth headset needs about a
-/// second, and some need several.
+/// How long the call side waits for the microphone. A Bluetooth headset needs about a
+/// second.
 #[cfg(feature = "streaming")]
-const FIRST_AUDIO_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const MICROPHONE_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(feature = "streaming")]
+use crate::microphone_clock::CHUNK_AGE;
 
 /// Waits until `first_sample` has a time. `None` if none came within `limit`, or if
 /// `give_up` says so.
@@ -1914,6 +1977,16 @@ pub(crate) fn listed_device(device: &cpal::Device) -> Option<cpal::Device> {
     cached_default_host().device_by_id(&device.id().ok()?)
 }
 
+/// Whole slots between the start of the recording and a microphone that was late.
+#[cfg(feature = "streaming")]
+fn slots_before(origin: Instant, first_chunk: Instant) -> u64 {
+    let late = first_chunk
+        .checked_sub(CHUNK_AGE)
+        .unwrap_or(first_chunk)
+        .saturating_duration_since(origin);
+    (late.as_millis() as u64 + 50) / 100
+}
+
 /// Whether the recording must stop. Ctrl+C sets the flag, and `minutes stop` leaves a
 /// file.
 #[cfg(feature = "streaming")]
@@ -1925,154 +1998,165 @@ fn stop_requested(stop_flag: &AtomicBool) -> bool {
     stop_flag.load(Ordering::Relaxed)
 }
 
-/// Opens the microphone of a recording whose call side is placed by the clock, so the
-/// microphone must keep to the clock as well. Also returns the time of its first sample,
-/// which must come within `limit`.
-#[cfg(feature = "streaming")]
-fn start_microphone_on_clock(
-    voice_override: Option<&str>,
-    limit: std::time::Duration,
-    stop_flag: &AtomicBool,
-) -> Result<(AudioStream, Instant), CaptureError> {
-    let device = select_input_device(cached_default_host(), voice_override)?;
-    let device = listed_device(&device).ok_or(CaptureError::DeviceNotFound)?;
-    let voice = AudioStream::start_on_clock(&device)?;
-    let give_up = || stop_requested(stop_flag) || voice.has_error();
-    if let Some(origin) = first_sample_time(|| voice.first_sample(), limit, give_up) {
-        return Ok((voice, origin));
-    }
-    let message = format!("the microphone \"{}\" sent no audio", voice.device_name);
-    retire_capture_resource(voice);
-    if stop_flag.load(Ordering::Relaxed) {
-        return Err(CaptureError::EmptyRecording);
-    }
-    Err(CaptureError::Io(std::io::Error::other(message)))
-}
-
-/// Starts both sides of a call that is recorded through WASAPI loopback. An error also
-/// names the side that failed.
+/// Starts both sides of a call that is recorded through WASAPI loopback, the microphone
+/// first. The call side is placed by the clock, so the microphone must keep to the clock
+/// as well.
 #[cfg(feature = "streaming")]
 fn start_on_clock(
     plan: &DualCapturePlan,
     system_backend: &mut dyn crate::system_audio_backend::SystemAudioBackend,
     system_tx: Sender<AudioChunk>,
-    first_audio_limit: std::time::Duration,
     stop_flag: &AtomicBool,
-) -> Result<(AudioStream, crate::system_audio_backend::StreamHandle), (&'static str, CaptureError)>
-{
-    let voice_override = plan.voice_override.as_deref();
-    let (voice, origin) = start_microphone_on_clock(voice_override, first_audio_limit, stop_flag)
-        .map_err(|error| ("the microphone", error))?;
+) -> Result<(AudioStream, crate::system_audio_backend::StreamHandle), CaptureError> {
+    let device = select_input_device(cached_default_host(), plan.voice_override.as_deref())?;
+    let device = listed_device(&device).ok_or(CaptureError::DeviceNotFound)?;
+    let voice = AudioStream::start_on_clock(&device, None)?;
+    let give_up = || stop_requested(stop_flag) || voice.has_error();
+    first_sample_time(|| voice.first_sample(), MICROPHONE_START_LIMIT, give_up);
+    // A microphone that starts after this moment joins the call side.
+    let now = Instant::now();
+    voice.join(now);
+    if voice.first_sample().is_none() && !stop_flag.load(Ordering::Relaxed) {
+        report_call_capture(
+            "warn",
+            "microphone_late",
+            "The microphone is slow to start. The call side is recorded already, and the microphone joins at the right time.",
+        );
+    }
     // The voice stem begins with the first sample that the microphone delivers, so the
     // call side begins at that same moment.
+    let origin = voice.first_sample().unwrap_or(now);
     match system_backend.start_at(system_tx, origin) {
         Ok(system) => Ok((voice, system)),
         Err(error) => {
             retire_capture_resource(voice);
-            Err(("the capture of the call side", error))
+            Err(error)
         }
     }
 }
 
-/// How long both sides may fail to start again before the recording ends. When a headset
-/// goes off, Windows can need a moment to offer another microphone.
+/// The microphones of a call recording that is placed by the clock.
 #[cfg(feature = "streaming")]
-const RESTART_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long the first of these attempts waits for audio. A microphone that sends nothing
-/// must leave time for another attempt.
-#[cfg(feature = "streaming")]
-const RESTART_AUDIO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Starts both sides again. `None` ends the recording.
-#[cfg(feature = "streaming")]
-fn restart_on_clock(
-    plan: &DualCapturePlan,
-    system_backend: &mut dyn crate::system_audio_backend::SystemAudioBackend,
-    system_tx: &Sender<AudioChunk>,
-    stop_flag: &AtomicBool,
-) -> Option<(AudioStream, crate::system_audio_backend::StreamHandle)> {
-    let stopped = || stop_requested(stop_flag);
-    let restarted = try_until(RESTART_LIMIT, RESTART_AUDIO_LIMIT, stopped, |wait| {
-        start_on_clock(plan, system_backend, system_tx.clone(), wait, stop_flag)
-    });
-    match restarted {
-        Ok(streams) => Some(streams),
-        Err(_) if stop_flag.load(Ordering::Relaxed) => None,
-        Err((side, error)) => {
-            report_call_capture(
-                "error",
-                "call_capture_stopped",
-                &format!("The recording stops, because {side} cannot be started again: {error}. The audio until now is kept."),
-            );
-            None
-        }
-    }
+struct CallMicrophones {
+    /// The name that the user chose, or `None` for the Windows default.
+    wanted: Option<String>,
+    stop: Arc<AtomicBool>,
 }
 
-/// Repeats `attempt` until it works, and returns its last error after `limit`. The
-/// attempt gets the time that it may wait: `first`, and all that is left after one that
-/// used its time up. Some headsets need more than `first` each time that they open.
 #[cfg(feature = "streaming")]
-fn try_until<T, E: std::fmt::Debug>(
-    limit: std::time::Duration,
-    first: std::time::Duration,
-    give_up: impl Fn() -> bool,
-    mut attempt: impl FnMut(std::time::Duration) -> Result<T, E>,
-) -> Result<T, E> {
-    const PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
-    let started = Instant::now();
-    let left = || limit.saturating_sub(started.elapsed());
-    let mut longest = first;
-    loop {
-        let (begun, wait) = (Instant::now(), longest.min(left()));
-        match attempt(wait) {
-            Err(error) if left() > PAUSE && !give_up() => {
-                tracing::debug!(?error, "the devices are not ready");
-                if begun.elapsed() >= wait {
-                    longest = limit;
-                }
-                std::thread::sleep(PAUSE);
+impl CallMicrophones {
+    fn wanted_device(&self) -> Option<cpal::Device> {
+        use cpal::traits::HostTrait;
+        match &self.wanted {
+            Some(name) => {
+                let bare = strip_device_format_suffix(name);
+                microphones()
+                    .find_map(|(device, found)| (found == *name || found == bare).then_some(device))
             }
-            result => return result,
+            None => listed_device(&cached_default_host().default_input_device()?),
         }
     }
-}
 
-/// Notices what the streams of a call recording do not report. Both sides then start
-/// again, because the time between them is not known any more.
-#[cfg(feature = "streaming")]
-#[derive(Default)]
-struct SharedClock {
-    /// The time of the first sample of the call side. It moves when the computer slept.
-    origin: Option<Instant>,
-    /// The packets of the microphone, and when their number last changed.
-    heard: Option<(u64, Instant)>,
-    checked: Option<Instant>,
-}
-
-#[cfg(feature = "streaming")]
-impl SharedClock {
-    /// A microphone always sends packets, also while nobody speaks.
-    const NO_AUDIO: std::time::Duration = std::time::Duration::from_secs(2);
-
-    /// Call this many times per second. `origin` is `None` for a call side that is not
-    /// placed by the clock, and then nothing is wrong.
-    fn is_broken(&mut self, origin: Option<Instant>, packets: u64, now: Instant) -> bool {
-        let Some(origin) = origin else {
-            return false;
-        };
-        let slept = self
-            .origin
-            .replace(origin)
-            .is_some_and(|last| last != origin);
-        // Nothing arrives while the computer sleeps, and that is no fault.
-        let since_check = self.checked.replace(now).map(|last| now - last);
-        let paused = since_check.is_some_and(|time| time >= Self::NO_AUDIO);
-        let heard = self.heard.filter(|(count, _)| *count == packets && !paused);
-        let (_, heard_at) = *self.heard.insert(heard.unwrap_or((packets, now)));
-        slept || now.saturating_duration_since(heard_at) >= Self::NO_AUDIO
+    /// Any other microphone, with the Windows default first.
+    fn other_device(&self, index: usize) -> Option<cpal::Device> {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let wanted = self.wanted_device().and_then(|device| device.id().ok());
+        let default = cached_default_host().default_input_device();
+        let default = default.and_then(|device| device.id().ok());
+        let mut others: Vec<_> = microphones()
+            .filter(|(_, name)| can_stand_in(name))
+            .filter_map(|(device, _)| Some((device.id().ok()?, device)))
+            .filter(|(id, _)| Some(id) != wanted.as_ref())
+            .collect();
+        others.sort_by_key(|(id, _)| Some(id) != default.as_ref());
+        let index = index.checked_rem(others.len())?;
+        Some(others.swap_remove(index).1)
     }
+}
+
+/// Whether an input can be a person's microphone. A virtual cable is an input as well.
+#[cfg(feature = "streaming")]
+fn can_stand_in(name: &str) -> bool {
+    categorize_device(name, true, false, false) == DeviceCategory::Microphone
+}
+
+/// The description of a device. cpal panics when a driver does not answer as it
+/// should, and one bad device must not hide the others.
+#[cfg(feature = "streaming")]
+pub(crate) fn describe(device: &cpal::Device) -> Option<cpal::DeviceDescription> {
+    use cpal::traits::DeviceTrait;
+    let ask = std::panic::AssertUnwindSafe(|| device.description().ok());
+    std::panic::catch_unwind(ask).ok()?
+}
+
+/// The microphones that work now, with their names. None of them is opened.
+#[cfg(feature = "streaming")]
+fn microphones() -> impl Iterator<Item = (cpal::Device, String)> {
+    use cpal::traits::HostTrait;
+    let devices = cached_default_host().devices().into_iter().flatten();
+    devices.filter_map(|device| {
+        let description = describe(&device)?;
+        let is_input = description.direction() == cpal::DeviceDirection::Input;
+        is_input.then(|| (device, description.name().to_string()))
+    })
+}
+
+#[cfg(feature = "streaming")]
+impl MicrophoneSource for CallMicrophones {
+    type Microphone = AudioStream;
+
+    fn preferred(&self) -> Option<cpal::DeviceId> {
+        use cpal::traits::DeviceTrait;
+        self.wanted_device()?.id().ok()
+    }
+
+    fn open(&self, attempt: u32, origin: Instant) -> Result<AudioStream, CaptureError> {
+        let other = stand_in(attempt, PATIENCE).and_then(|index| self.other_device(index));
+        let device = other
+            .or_else(|| self.wanted_device())
+            .ok_or(CaptureError::DeviceNotFound)?;
+        let stream = AudioStream::start_on_clock(&device, Some(origin))?;
+        let give_up = || self.stop.load(Ordering::Relaxed) || stream.has_error();
+        // A slow headset gets much time, because the next attempt does not wait for it.
+        first_sample_time(|| stream.first_sample(), NO_FIRST_AUDIO, give_up).ok_or_else(|| {
+            let message = format!("the microphone \"{}\" sent no audio", stream.device_name);
+            CaptureError::Io(std::io::Error::other(message))
+        })?;
+        Ok(stream)
+    }
+}
+
+/// Opens the microphone again when it fails, while the call side goes on. `origin` is
+/// the time of the first sample of the call side.
+///
+/// Some drivers of Windows apply the volume before loopback, so a call can be too faint
+/// for the safety guard. While no microphone works, each sound of the call counts there.
+/// A tap of macOS records before the volume, so there a faint sound is only noise.
+#[cfg(feature = "streaming")]
+fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
+    microphone: &mut MicrophoneRecovery<S>,
+    voice_stream: &mut Option<AudioStream>,
+    slots: &mut DualSourceSlots,
+    safety_guard: &mut RecordingSafetyGuard,
+    origin: Instant,
+) {
+    if let Some(retired) = microphone.poll(voice_stream, origin, Instant::now()) {
+        let origin = voice_stream.as_ref().map(|_| origin);
+        slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
+        retired
+            .iter()
+            .flat_map(AudioStream::take_lost)
+            .for_each(|lost| microphone.log_silence(lost));
+        microphone.close(retired);
+    }
+    let call_goes_on = std::mem::take(&mut slots.call_goes_on);
+    if microphone.has_come_back() || call_goes_on {
+        safety_guard.extend();
+    }
+    voice_stream
+        .iter()
+        .flat_map(AudioStream::take_lost)
+        .for_each(|lost| microphone.log_silence(lost));
 }
 
 /// Say it in the terminal and in the log file. The desktop app has only the log file.
@@ -2084,6 +2168,42 @@ pub(crate) fn report_call_capture(level: &str, step: &str, message: &str) {
         "ts": chrono::Local::now().to_rfc3339(),
         "level": level,
         "step": step,
+        "message": message,
+    }))
+    .ok();
+}
+
+/// Writes down that one side of a recording is missing between two times. An app can
+/// read these entries from the log file, and compare them with its start time.
+///
+/// `stand_in` names a device that was recorded for a part of that time, although the
+/// call may have played on another one. Then the side is not always silent.
+#[cfg(feature = "streaming")]
+pub(crate) fn log_lost_part(
+    side: &str,
+    from: chrono::DateTime<chrono::Local>,
+    to: chrono::DateTime<chrono::Local>,
+    stand_in: Option<&str>,
+) {
+    let seconds = (to - from).num_milliseconds() as f64 / 1000.0;
+    if seconds < 0.1 {
+        return; // less than one chunk
+    }
+    let message = match stand_in {
+        None => format!("The {side} side of the recording is silent for {seconds:.1} seconds."),
+        Some(device) => format!(
+            "The {side} side of the recording may be missing for {seconds:.1} seconds. \"{device}\" was recorded in place of the default device."
+        ),
+    };
+    crate::logging::append_log(&serde_json::json!({
+        "ts": chrono::Local::now().to_rfc3339(),
+        "level": "warn",
+        "step": "recording_part_lost",
+        "side": side,
+        "from": from.to_rfc3339(),
+        "to": to.to_rfc3339(),
+        "seconds": seconds,
+        "stand_in": stand_in,
         "message": message,
     }))
     .ok();
@@ -2156,16 +2276,16 @@ fn record_to_wav_dual_source(
         plan.call_override.clone(),
     )?;
     let mut system_stream = if on_clock {
-        let backend = system_backend.as_mut();
         let (voice, system) =
-            start_on_clock(&plan, backend, system_tx, FIRST_AUDIO_LIMIT, &stop_flag)
-                .map_err(|(_, error)| error)?;
+            start_on_clock(&plan, system_backend.as_mut(), system_tx, &stop_flag)?;
         voice_stream = Some(voice);
         Some(system)
     } else {
         Some(system_backend.start(system_tx)?)
     };
-    let mut shared_clock = SharedClock::default();
+    // The time of the first sample of the call side, if it is placed by the clock.
+    let origin = system_stream.as_ref().and_then(|stream| stream.origin());
+    let mut system_origin = origin.unwrap_or_else(Instant::now);
     let system_device_name = system_stream
         .as_ref()
         .and_then(|stream| stream.route().device_name)
@@ -2205,7 +2325,15 @@ fn record_to_wav_dual_source(
         safety_guard = safety_guard.with_intent(intent);
     }
 
-    let mut slots = DualSourceSlots::default();
+    let mut slots = DualSourceSlots {
+        clock_origin: origin,
+        ..Default::default()
+    };
+    let call_microphones = CallMicrophones {
+        wanted: plan.voice_override.clone(),
+        stop: Arc::clone(&stop_flag),
+    };
+    let mut microphone = MicrophoneRecovery::new(call_microphones, Instant::now());
     // Mixer stats for diagnosing dual-source issues
     let mut slot_stats = DualSlotStats::default();
     let mut peak_level: u32 = 0;
@@ -2287,18 +2415,54 @@ fn record_to_wav_dual_source(
             }
         }
 
-        if voice_stream
+        if on_clock {
+            // One side can fail while the other works. The side that works does not
+            // notice, and the other one is opened again.
+            let origin = system_stream.as_ref().and_then(|stream| stream.origin());
+            system_origin = origin.unwrap_or(system_origin);
+            keep_microphone(
+                &mut microphone,
+                &mut voice_stream,
+                &mut slots,
+                &mut safety_guard,
+                system_origin,
+            );
+            if system_stream
+                .as_ref()
+                .is_some_and(|stream| stream.has_error())
+            {
+                // The capture thread died. Both sides number their chunks from zero, so
+                // they start together.
+                let retired = voice_stream.take();
+                slots.change_microphone(retired.as_ref(), None, crate::streaming::is_mic_muted);
+                microphone.close(retired);
+                drop(system_stream.take());
+                let (system_tx, new_system_rx) = slots.begin_next_generation(
+                    crossbeam_channel::never(),
+                    system_rx,
+                    crate::streaming::is_mic_muted,
+                );
+                system_rx = new_system_rx;
+                system_origin = Instant::now();
+                match system_backend.start_at(system_tx, system_origin) {
+                    Ok(stream) => system_stream = Some(stream),
+                    Err(error) => {
+                        report_call_capture(
+                            "error",
+                            "call_capture_stopped",
+                            &format!("The recording stops, because the capture of the call side cannot be started again: {error}. The audio until now is kept."),
+                        );
+                        break;
+                    }
+                }
+            }
+        } else if voice_stream
             .as_ref()
             .is_some_and(crate::streaming::AudioStream::has_error)
             || system_stream
                 .as_ref()
                 .is_some_and(|stream| stream.has_error())
             || device_monitor.check_changes().is_some()
-            || shared_clock.is_broken(
-                system_stream.as_ref().and_then(|stream| stream.origin()),
-                voice_stream.as_ref().map_or(0, AudioStream::packets),
-                Instant::now(),
-            )
         {
             tracing::warn!("dual-source stream issue detected — attempting restart");
             let retired_voice_rx = voice_stream
@@ -2306,13 +2470,6 @@ fn record_to_wav_dual_source(
                 .expect("voice stream should stay active")
                 .receiver
                 .clone();
-            if on_clock {
-                // The driver of a microphone that failed can hang when it is closed.
-                if let Some(voice) = voice_stream.take() {
-                    voice.finish();
-                    retire_capture_resource(voice);
-                }
-            }
             drop(voice_stream.take());
             drop(system_stream.take());
             let (system_tx, new_system_rx) = slots.begin_next_generation(
@@ -2321,22 +2478,10 @@ fn record_to_wav_dual_source(
                 crate::streaming::is_mic_muted,
             );
 
-            let restarted = if on_clock {
-                let backend = system_backend.as_mut();
-                let Some((voice, system)) =
-                    restart_on_clock(&plan, backend, &system_tx, &stop_flag)
-                else {
-                    break;
-                };
-                shared_clock = SharedClock::default();
-                (Ok(voice), Ok(system))
-            } else {
-                (
-                    AudioStream::start(plan.voice_override.as_deref()),
-                    system_backend.start(system_tx),
-                )
-            };
-            match restarted {
+            match (
+                AudioStream::start(plan.voice_override.as_deref()),
+                system_backend.start(system_tx),
+            ) {
                 (Ok(new_voice), Ok(new_system)) => {
                     let new_system_name = new_system
                         .route()
@@ -2371,9 +2516,7 @@ fn record_to_wav_dual_source(
 
         let voice_rx = voice_stream
             .as_ref()
-            .expect("voice stream should stay active")
-            .receiver
-            .clone();
+            .map_or_else(crossbeam_channel::never, |stream| stream.receiver.clone());
 
         // Drain all available chunks from both channels before flushing.
         // The old code used select! to grab ONE chunk per iteration, which
@@ -2406,10 +2549,10 @@ fn record_to_wav_dual_source(
     }
 
     if let Some(voice) = voice_stream.as_ref().filter(|_| on_clock) {
-        // Audio after a stall waits until its place is known. This is the last read.
-        voice.finish();
-        let no_more = crossbeam_channel::never();
-        slots.drain(&voice.receiver, &no_more, crate::streaming::is_mic_muted);
+        // This is the last read.
+        slots.end_microphone(voice, crate::streaming::is_mic_muted);
+        let lost = voice.take_lost();
+        lost.for_each(|lost| microphone.log_silence(lost));
     }
 
     // Final flush: write any remaining slots (pad with silence for missing sources)
@@ -5416,104 +5559,14 @@ mod tests {
         let limit = Duration::from_secs(5);
         assert_eq!(first_sample_time(first, limit, || false), Some(expected));
 
-        // A microphone that never delivers is an error, and a recording that stops does
-        // not wait for it at all.
+        // A microphone that never delivers must not hold up the other side, and a
+        // recording that stops does not wait for it at all.
         let limit = Duration::from_millis(100);
         assert_eq!(first_sample_time(|| None, limit, || false), None);
         let stopping = Instant::now();
         let limit = Duration::from_secs(60);
         assert_eq!(first_sample_time(|| None, limit, || true), None);
         assert!(stopping.elapsed() < Duration::from_secs(1));
-    }
-
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn a_restart_waits_for_a_device_for_some_time_and_then_fails() {
-        use std::time::Duration;
-
-        let mut attempts = 0;
-        let mut third_works = |_| {
-            attempts += 1;
-            (attempts == 3)
-                .then_some(())
-                .ok_or(CaptureError::DeviceNotFound)
-        };
-        let (limit, each) = (Duration::from_secs(5), Duration::from_secs(1));
-        assert!(try_until(limit, each, || false, &mut third_works).is_ok());
-
-        let mut never = |_| Err::<(), _>(CaptureError::DeviceNotFound);
-        let started = Instant::now();
-        let limit = Duration::from_millis(300);
-        assert!(try_until(limit, each, || false, &mut never).is_err());
-        let limit = Duration::from_secs(60);
-        assert!(try_until(limit, each, || true, &mut never).is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    /// Such a microphone uses all the time that an attempt has.
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn a_microphone_that_sends_nothing_leaves_time_for_another_attempt() {
-        use std::time::Duration;
-
-        let started = Instant::now();
-        let limit = Duration::from_millis(900);
-        let mut ends = Vec::new();
-        let silent = |wait| {
-            ends.push(started.elapsed() + wait);
-            std::thread::sleep(wait);
-            Err::<(), _>(CaptureError::DeviceNotFound)
-        };
-        assert!(try_until(limit, Duration::from_millis(270), || false, silent).is_err());
-        assert!(ends.len() >= 2, "{ends:?}");
-        // This clock began a moment before that of `try_until`.
-        let latest = limit + Duration::from_millis(100);
-        assert!(ends.iter().all(|end| *end < latest), "{ends:?}");
-        assert!(RESTART_LIMIT >= RESTART_AUDIO_LIMIT * 3);
-    }
-
-    /// Such a headset passes the start of a recording, so a restart must not end it.
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn a_microphone_that_is_slow_after_each_open_survives_a_restart() {
-        use std::time::Duration;
-
-        let needs = Duration::from_secs(6);
-        let mut waits = Vec::new();
-        let slow = |wait| {
-            waits.push(wait);
-            if wait >= needs {
-                return Ok(());
-            }
-            std::thread::sleep(wait);
-            Err(CaptureError::DeviceNotFound)
-        };
-        assert!(try_until(RESTART_LIMIT, RESTART_AUDIO_LIMIT, || false, slow).is_ok());
-        assert_eq!(waits.len(), 2, "{waits:?}");
-    }
-
-    /// A device that is not there yet takes no time, and the one that comes next can
-    /// still be silent once.
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn a_microphone_that_is_silent_once_gets_a_second_attempt() {
-        use std::time::Duration;
-
-        let mut attempts = 0;
-        let silent_once = |wait| {
-            attempts += 1;
-            match attempts {
-                1 => Err(CaptureError::DeviceNotFound),
-                2 => {
-                    std::thread::sleep(wait);
-                    Err(CaptureError::DeviceNotFound)
-                }
-                _ => Ok(()),
-            }
-        };
-        let (limit, first) = (Duration::from_millis(1500), Duration::from_millis(300));
-        assert!(try_until(limit, first, || false, silent_once).is_ok());
-        assert_eq!(attempts, 3);
     }
 
     /// `minutes stop` is another process, and a microphone can send nothing for seconds.
@@ -5537,43 +5590,34 @@ mod tests {
                 "the screen capture reads the flag"
             );
             crate::pid::check_and_clear_sentinel();
-
-            let failing = |_| Err::<(), _>(CaptureError::DeviceNotFound);
-            let stopped = || stop_requested(&stop_flag);
-            assert!(try_until(limit, limit, stopped, failing).is_err());
             assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
 
     #[cfg(feature = "streaming")]
+    fn test_chunk(index: u64, level: f32, timestamp: Instant) -> AudioChunk {
+        AudioChunk {
+            samples: vec![level; DUAL_SOURCE_SLOT_SAMPLES],
+            rms: level,
+            timestamp,
+            index,
+            source: crate::streaming::SourceRole::Default,
+        }
+    }
+
+    /// The call side does not count the time that the computer slept.
+    #[cfg(feature = "streaming")]
     #[test]
-    fn both_sides_start_again_after_a_sleep_and_for_a_microphone_that_goes_silent() {
-        use std::time::Duration;
-
-        let start = Instant::now();
-        let at = |millis| start + Duration::from_millis(millis);
-        let hour = Duration::from_secs(3_600);
-        let healthy = || {
-            let mut clock = SharedClock::default();
-            for step in 0..100 {
-                assert!(!clock.is_broken(Some(start), step, at(step * 50)));
-            }
-            clock
-        };
-
-        let mut clock = healthy();
-        assert!(!clock.is_broken(Some(start), 99, at(6_900)));
-        assert!(clock.is_broken(Some(start), 99, at(6_950)), "no packets");
-
-        // The first check after a sleep can come before the first packet.
-        let mut clock = healthy();
-        assert!(!clock.is_broken(Some(start), 99, at(5_000) + hour));
-        assert!(clock.is_broken(Some(start + hour), 99, at(5_050) + hour));
-
-        // The other backends report their errors, and they count samples.
-        let mut clock = SharedClock::default();
-        assert!(!clock.is_broken(None, 0, start));
-        assert!(!clock.is_broken(None, 0, start + hour));
+    fn a_microphone_that_joins_after_sleep_is_not_placed_hours_later() {
+        let origin = Instant::now();
+        let mut slots = DualSourceSlots::default();
+        for index in 0..50 {
+            slots.queue_system(test_chunk(index, 0.2, origin));
+        }
+        slots.change_microphone(None, Some(origin), || false);
+        let woke = origin + std::time::Duration::from_secs(3_600);
+        slots.queue_voice(test_chunk(0, 0.1, woke), false);
+        assert_eq!(slots.last_slot(), Some(49));
     }
 
     /// See `listed_device`. CI has no microphone.
@@ -5581,8 +5625,38 @@ mod tests {
     #[test]
     fn the_microphone_of_a_call_is_never_the_virtual_default_device() {
         use cpal::traits::HostTrait;
-        if let Some(virtual_default) = cached_default_host().default_input_device() {
-            assert!(listed_device(&virtual_default).unwrap() != virtual_default);
+        let Some(virtual_default) = cached_default_host().default_input_device() else {
+            return;
+        };
+        let microphones = CallMicrophones {
+            wanted: None,
+            stop: Arc::default(),
+        };
+        assert!(microphones.wanted_device().unwrap() != virtual_default);
+        assert!(microphones.preferred().is_some());
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_microphone_that_starts_late_joins_at_the_right_time() {
+        use std::time::Duration;
+
+        let origin = Instant::now();
+        // A normal start has only a few milliseconds of error, and no shift.
+        for (late_ms, slot) in [(5_000, 50), (15, 0)] {
+            let mut slots = DualSourceSlots {
+                clock_origin: Some(origin),
+                ..Default::default()
+            };
+            for index in 0..80 {
+                slots.queue_system(test_chunk(index, 0.2, origin));
+            }
+            for index in 0..30 {
+                let captured = Duration::from_millis(late_ms + index * 100);
+                slots.queue_voice(test_chunk(index, 0.1, origin + captured + CHUNK_AGE), false);
+            }
+            let places: Vec<u64> = slots.voice.samples.keys().copied().collect();
+            assert_eq!(places, (slot..slot + 30).collect::<Vec<_>>());
         }
     }
 
@@ -5721,6 +5795,7 @@ mod tests {
                     flushed_any: state.flushed_any,
                     voice,
                     system,
+                    ..DualSourceSlots::default()
                 }
             }
         }

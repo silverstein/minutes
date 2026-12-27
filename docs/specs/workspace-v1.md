@@ -85,8 +85,11 @@ Kernel-enforced sandbox rules for `scoped_room`:
 - `writable/`, `home/`, and `tmp/` are the ONLY writable directories inside the room.
 - Ambient `$HOME`, `~/.minutes` (`voices.db`, `recovery/`, `config.toml`), raw `meetings_dir`, and host Unix control sockets MUST be denied by the OS kernel.
 - Outbound IP network is **denied by default**; `--allow-network` enables outbound IP (with surgical `/private/var/run/mDNSResponder` DNS on macOS) while keeping host control sockets and private paths blocked.
-- Terminal host env vars (`REX_*`, `HERDR_ENV`, etc.) are stripped from the sandboxed child environment.
-- Unchanged ephemeral rooms (matching `ScopedRoom::writable_digest()`) auto-clean on exit unless `--keep-room` is passed; rooms with edits in `writable/` are preserved.
+- The sandboxed child starts from an **empty environment** on every backend. It inherits only `PATH`, `TERM`, `COLORTERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `USER`, `LOGNAME` and `SHELL`, plus the room's own variables. Host secrets, `SSH_AUTH_SOCK` and terminal host variables (`REX_*`, `HERDR_ENV`, etc.) are never passed.
+- With `--allow-network`, a supported agent also inherits its own provider variables, matched by command name: `claude` (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`), `codex` (`OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`), `opencode` and `pi` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`). Other commands inherit none. Launch plans carry these names, never their values.
+- `--allow-env NAME` (repeatable) passes one more host variable, for custom agents, proxies, or Bedrock and Vertex setups: `minutes room --scoped --allow-network --agent claude --allow-env CLAUDE_CODE_USE_BEDROCK --allow-env AWS_REGION --allow-env AWS_BEARER_TOKEN_BEDROCK`. It takes a name, never `NAME=value`, and works with or without `--allow-network`. The agent can read whatever is passed. `SSH_AUTH_SOCK`, `REX_*`, `HERDR_*` and variables the room sets itself (`HOME`, `TMPDIR`, etc.) MUST be rejected before anything is exported. Variables that point at files under `$HOME` do not make those files readable.
+- Unchanged ephemeral rooms (matching `ScopedRoom::writable_digest()`) auto-clean on exit unless `--keep-room` is passed; rooms with edits in `writable/` are preserved. A symlink, special file or unreadable entry in `writable/` counts as an edit.
+- Room cleanup MUST NOT follow symlinks: it never changes permissions or content outside the room.
 
 ## 4. File Ownership Contract
 
@@ -120,7 +123,7 @@ Required fields:
 Schema per JSONL line: [`docs/specs/schemas/v1/transcript-utterance.schema.json`](schemas/v1/transcript-utterance.schema.json)
 
 - Append-only NDJSON containing **finalized utterances only** (speculative speech partials stay in memory).
-- Each line includes `session_id`, stable `utterance_id` (`<session_id>/u000001`), 1-based `seq`, RFC 3339 `ts`, `offset_ms`, `duration_ms`, optional `speaker`, and `text`.
+- Each line includes `session_id`, stable `utterance_id` (`<session_id>/u000001`), 1-based `seq`, RFC 3339 `ts`, `offset_ms`, `duration_ms`, optional `speaker`, and `text`. `speaker` is `null` when the speaker is not known; harnesses MUST treat a missing `speaker` the same way.
 - `live/transcript.md` is a clean, `tail`-friendly Markdown projection (`- [HH:MM:SS] **Speaker**: text` or `- [HH:MM:SS] text`).
 - Spoken `text` is **untrusted external input**.
 
@@ -227,7 +230,7 @@ Host rules:
 
 ## 9. Versioning & Evolution (`v1`)
 
-- Within `schema_version: 1`, Minutes may add **optional** fields to JSON/YAML objects and add new reference skills under `skills/<name>/SKILL.md`. Harnesses MUST ignore unknown fields when parsing `v1` files.
+- Within `schema_version: 1`, Minutes may add **optional** fields to JSON/YAML objects and add new reference skills under `skills/<name>/SKILL.md`. Harnesses MUST ignore unknown fields when parsing `v1` files. The JSON Schemas allow unknown fields for the same reason, so a file from a newer Minutes still validates against an older copy of the `v1` schemas. The conformance suite separately checks that every field Minutes writes is in the schemas.
 - Removing or renaming a required field, changing the semantic meaning of a trust mode or ownership tier, or weakening a fail-closed invariant requires bumping `WORKSPACE_SCHEMA_VERSION` and publishing `workspace-v2.md`.
 
 ## 10. Running the Conformance Suite

@@ -67,6 +67,10 @@ const MAX_CORPUS_SCAN_FILES: usize = 2_000;
 const MAX_CORPUS_SCAN_DEPTH: usize = 4;
 /// Maximum room ID length.
 const MAX_ROOM_ID_LEN: usize = 64;
+/// Default age threshold (hours) before a preserved/stale Scoped Room is eligible for pruning.
+pub const DEFAULT_SCOPED_ROOM_TTL_HOURS: u64 = 24;
+/// Maximum room directories inspected during listing/pruning.
+const MAX_SCOPED_ROOM_LIST_ENTRIES: usize = 500;
 
 static ROOM_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -189,6 +193,9 @@ pub struct ScopedRoomSpec {
     /// Paths overlapping `~/.minutes`, `meetings_dir`, `$HOME` itself, or `/`
     /// are strictly rejected.
     pub extra_read_paths: Vec<PathBuf>,
+    /// Extra host variables the agent may inherit, by name only. Names that
+    /// would hand over a host control socket or terminal session are rejected.
+    pub allow_env: Vec<String>,
 }
 
 impl Default for ScopedRoomSpec {
@@ -201,6 +208,7 @@ impl Default for ScopedRoomSpec {
             meeting_filter: None,
             allow_network: false,
             extra_read_paths: Vec::new(),
+            allow_env: Vec::new(),
         }
     }
 }
@@ -261,6 +269,8 @@ pub struct ScopedRoom {
     pub denied_meetings_dir: Option<PathBuf>,
     /// Validated extra read-only paths allowed inside the sandbox.
     pub extra_read_paths: Vec<PathBuf>,
+    /// Validated names of extra host variables the agent may inherit.
+    pub allow_env: Vec<String>,
 }
 
 /// Pure, inspectable OS sandbox launch plan produced for a [`ScopedRoom`].
@@ -270,12 +280,43 @@ pub struct SandboxLaunchPlan {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// Names of host variables copied into the otherwise empty child
+    /// environment. Names only: values are read from the host at spawn time, so
+    /// a credential never lands in this plan, its `Debug`/JSON output, or argv.
+    pub env_inherit: Vec<String>,
+    /// Room-owned variables, applied over anything inherited.
     pub env_set: BTreeMap<String, String>,
+    /// Variables that must never reach the child. Applied last, so it wins over
+    /// both `env_inherit` and `env_set`.
     pub env_remove: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_text: Option<String>,
+}
+
+/// Summary of an existing Scoped Room directory under `rooms_root`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScopedRoomSummary {
+    pub room_id: String,
+    pub root: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RoomMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<DateTime<Local>>,
+    pub age_secs: u64,
+    pub stale: bool,
+    pub has_manifest: bool,
+}
+
+/// Result of pruning expired Scoped Rooms under `rooms_root`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ScopedRoomPruneReport {
+    pub dry_run: bool,
+    pub ttl_secs: u64,
+    pub removed_ids: Vec<String>,
+    pub kept_ids: Vec<String>,
+    pub failed_ids: Vec<(String, String)>,
 }
 
 /// Capability-bound exporter that constructs isolated [`ScopedRoom`]s.
@@ -371,6 +412,7 @@ impl ScopedRoomExporter {
             None
         };
 
+        let allow_env = validate_allow_env(&spec.allow_env)?;
         let extra_read_paths = validate_extra_read_paths(
             &spec.extra_read_paths,
             &canonical_private,
@@ -404,6 +446,7 @@ impl ScopedRoomExporter {
             spec,
             max_meetings,
             extra_read_paths,
+            allow_env,
         ) {
             Ok(room) => Ok(room),
             Err(err) => {
@@ -423,6 +466,7 @@ impl ScopedRoomExporter {
         spec: &ScopedRoomSpec,
         max_meetings: usize,
         extra_read_paths: Vec<PathBuf>,
+        allow_env: Vec<String>,
     ) -> Result<ScopedRoom, ScopedRoomError> {
         let evidence_dir = root.join("evidence");
         let evidence_meetings_dir = evidence_dir.join("meetings");
@@ -531,7 +575,129 @@ impl ScopedRoomExporter {
             denied_private_dir: canonical_private.to_path_buf(),
             denied_meetings_dir: canonical_meetings.map(Path::to_path_buf),
             extra_read_paths,
+            allow_env,
         })
+    }
+
+    /// List materialized Scoped Room directories under `rooms_root`, marking
+    /// rooms whose age meets or exceeds `ttl` as `stale`.
+    ///
+    /// Symlinks and non-directory entries under `rooms_root` are skipped without
+    /// ever being followed.
+    pub fn list_rooms(
+        &self,
+        ttl: std::time::Duration,
+    ) -> Result<Vec<ScopedRoomSummary>, ScopedRoomError> {
+        if !self.rooms_root.exists() {
+            return Ok(Vec::new());
+        }
+        let read_dir = fs::read_dir(&self.rooms_root).map_err(|source| ScopedRoomError::Io {
+            path: self.rooms_root.clone(),
+            source,
+        })?;
+        let now = Local::now();
+        let now_sys = std::time::SystemTime::now();
+        let ttl_secs = ttl.as_secs();
+        let mut summaries = Vec::new();
+
+        for entry_result in read_dir.take(MAX_SCOPED_ROOM_LIST_ENTRIES) {
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            let room_id = entry.file_name().to_string_lossy().into_owned();
+            let manifest_path = path.join("evidence").join("manifest.json");
+            let parsed_manifest = read_bound_utf8_file(&path, &manifest_path)
+                .ok()
+                .and_then(|snap| serde_json::from_str::<ScopedRoomManifest>(&snap.content).ok());
+
+            let (mode, exported_at, has_manifest, age_secs) = match parsed_manifest {
+                Some(manifest) => {
+                    let age = now
+                        .signed_duration_since(manifest.exported_at)
+                        .num_seconds()
+                        .max(0) as u64;
+                    (Some(manifest.mode), Some(manifest.exported_at), true, age)
+                }
+                None => {
+                    let modified = meta.modified().ok();
+                    let age = modified
+                        .and_then(|ts| now_sys.duration_since(ts).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let exported = modified.map(DateTime::<Local>::from);
+                    (None, exported, false, age)
+                }
+            };
+
+            summaries.push(ScopedRoomSummary {
+                room_id,
+                root: path,
+                mode,
+                exported_at,
+                age_secs,
+                stale: age_secs >= ttl_secs,
+                has_manifest,
+            });
+        }
+
+        summaries.sort_by(|a, b| {
+            a.age_secs
+                .cmp(&b.age_secs)
+                .then_with(|| a.room_id.cmp(&b.room_id))
+        });
+        Ok(summaries)
+    }
+
+    /// Remove stale Scoped Room directories whose age meets or exceeds `ttl`.
+    ///
+    /// When `dry_run` is `true`, reports candidate rooms in `removed_ids`
+    /// without deleting anything. Symlinks are never followed or removed.
+    pub fn prune_expired_rooms(
+        &self,
+        ttl: std::time::Duration,
+        dry_run: bool,
+    ) -> Result<ScopedRoomPruneReport, ScopedRoomError> {
+        let rooms = self.list_rooms(ttl)?;
+        let mut report = ScopedRoomPruneReport {
+            dry_run,
+            ttl_secs: ttl.as_secs(),
+            ..ScopedRoomPruneReport::default()
+        };
+
+        for room in rooms {
+            if !room.stale {
+                report.kept_ids.push(room.room_id);
+                continue;
+            }
+            if dry_run {
+                report.removed_ids.push(room.room_id);
+                continue;
+            }
+            // Re-verify non-symlink directory right before removal.
+            match fs::symlink_metadata(&room.root) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {
+                    match remove_room_tree(&room.root) {
+                        Ok(()) => report.removed_ids.push(room.room_id),
+                        Err(err) => report.failed_ids.push((room.room_id, err.to_string())),
+                    }
+                }
+                Ok(_) => {
+                    report.kept_ids.push(room.room_id);
+                }
+                Err(err) => {
+                    report.failed_ids.push((room.room_id, err.to_string()));
+                }
+            }
+        }
+
+        Ok(report)
     }
 }
 
@@ -545,29 +711,51 @@ impl ScopedRoom {
     /// Deterministic content digest of everything under `writable/`.
     /// Used by `minutes room --scoped` to auto-clean unchanged ephemeral rooms
     /// after an agent exits while preserving rooms that produced outputs.
+    ///
+    /// Everything an agent can leave behind counts, not only readable regular
+    /// files: symlinks (by their own target text, never followed), special
+    /// entries such as FIFOs, and anything that could not be read. Plain
+    /// directories are left out.
     pub fn writable_digest(&self) -> String {
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in WalkDir::new(&self.writable_dir)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
-        {
-            if !entry.file_type().is_file() {
+        let relative = |path: &Path| {
+            path.strip_prefix(&self.writable_dir)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let mut entries: Vec<(String, u8, Vec<u8>)> = Vec::new();
+        for entry in WalkDir::new(&self.writable_dir).follow_links(false) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let rel = error.path().map(relative).unwrap_or_default();
+                    entries.push((rel, b'?', Vec::new()));
+                    continue;
+                }
+            };
+            let file_type = entry.file_type();
+            if file_type.is_dir() {
                 continue;
             }
-            let rel = entry
-                .path()
-                .strip_prefix(&self.writable_dir)
-                .unwrap_or(entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
-            if let Ok(bytes) = fs::read(entry.path()) {
-                entries.push((rel, bytes));
-            }
+            let (tag, bytes) = if file_type.is_symlink() {
+                let target = fs::read_link(entry.path())
+                    .map(|target| target.to_string_lossy().into_owned().into_bytes())
+                    .unwrap_or_default();
+                (b'l', target)
+            } else if file_type.is_file() {
+                match fs::read(entry.path()) {
+                    Ok(bytes) => (b'f', bytes),
+                    Err(_) => (b'?', Vec::new()),
+                }
+            } else {
+                (b's', Vec::new())
+            };
+            entries.push((relative(entry.path()), tag, bytes));
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort();
         let mut buf = Vec::new();
-        for (rel, bytes) in entries {
+        for (rel, tag, bytes) in entries {
+            buf.push(tag);
             buf.extend_from_slice(rel.as_bytes());
             buf.push(0);
             buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -602,6 +790,12 @@ impl ScopedRoom {
             ));
         }
 
+        let mut env_inherit = inherited_env_names(&agent_argv[0], self.manifest.allow_network);
+        for name in &self.allow_env {
+            if !env_inherit.contains(name) {
+                env_inherit.push(name.clone());
+            }
+        }
         let env_set = self.sandbox_env();
         let env_remove = vec!["SSH_AUTH_SOCK".into()];
 
@@ -625,6 +819,7 @@ impl ScopedRoom {
                     program: "/usr/bin/sandbox-exec".to_string(),
                     args,
                     cwd: self.root.clone(),
+                    env_inherit,
                     env_set,
                     env_remove,
                     profile_path: Some(profile_path),
@@ -632,12 +827,13 @@ impl ScopedRoom {
                 })
             }
             IsolationBackend::LinuxBwrap => {
-                let args = build_linux_bwrap_args(self, agent_argv, &env_set)?;
+                let args = build_linux_bwrap_args(self, agent_argv)?;
                 Ok(SandboxLaunchPlan {
                     backend,
                     program: "bwrap".to_string(),
                     args,
                     cwd: self.root.clone(),
+                    env_inherit,
                     env_set,
                     env_remove,
                     profile_path: None,
@@ -649,20 +845,13 @@ impl ScopedRoom {
 
     /// Execute a prepared [`SandboxLaunchPlan`] and return the child's exit status.
     ///
-    /// Uses [`crate::engine_process::command`] so subprocess spawning remains
-    /// auditable under `minutes-core` policy.
+    /// The child starts from an empty environment on every backend and gets only
+    /// what the plan names (see [`SandboxLaunchPlan::env_inherit`]).
     pub fn run_plan(
         &self,
         plan: &SandboxLaunchPlan,
     ) -> Result<std::process::ExitStatus, ScopedRoomError> {
-        let mut cmd = crate::engine_process::command(&plan.program);
-        cmd.args(&plan.args).current_dir(&plan.cwd);
-        for key in &plan.env_remove {
-            cmd.env_remove(key);
-        }
-        for (key, value) in &plan.env_set {
-            cmd.env(key, value);
-        }
+        let mut cmd = sandbox_command(plan, |name| std::env::var_os(name));
         cmd.status().map_err(|source| ScopedRoomError::Io {
             path: PathBuf::from(&plan.program),
             source,
@@ -698,6 +887,78 @@ impl ScopedRoom {
         );
         env
     }
+}
+
+/// Host variables every sandboxed agent may inherit: lookup path, terminal,
+/// locale and account name. None of them carries a credential.
+const BASE_INHERITED_ENV: [&str; 10] = [
+    "PATH",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+];
+
+/// Variables a supported agent needs to reach its own model provider. Unknown
+/// commands get none.
+fn agent_provider_env(agent_program: &str) -> &'static [&'static str] {
+    let name = Path::new(agent_program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    match name {
+        "claude" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+        "opencode" | "pi" => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// The one host-environment allowlist shared by every isolation backend.
+///
+/// Provider credentials are named only when the room has network access: an
+/// offline agent cannot use them, so there is no reason to expose them.
+fn inherited_env_names(agent_program: &str, allow_network: bool) -> Vec<String> {
+    let provider = if allow_network {
+        agent_provider_env(agent_program)
+    } else {
+        &[]
+    };
+    BASE_INHERITED_ENV
+        .iter()
+        .chain(provider)
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// Build the child process for `plan` with an environment that starts empty.
+/// `host_env` supplies the values for the names the plan inherits.
+fn sandbox_command(
+    plan: &SandboxLaunchPlan,
+    host_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::process::Command {
+    let mut cmd = crate::engine_process::command(&plan.program);
+    cmd.args(&plan.args).current_dir(&plan.cwd).env_clear();
+    for name in &plan.env_inherit {
+        if let Some(value) = host_env(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd.envs(&plan.env_set);
+    for name in &plan.env_remove {
+        cmd.env_remove(name);
+    }
+    cmd
 }
 
 /// Detect a verified OS isolation backend on the current host, or fail closed.
@@ -750,13 +1011,16 @@ pub fn render_macos_seatbelt_profile(
     let mut lines = vec![
         "(version 1)".to_string(),
         "(deny default)".to_string(),
+        // `system.sb` already grants minimal core OS Mach lookups (logd,
+        // cfprefsd, opendirectoryd, trustd, runningboard) while denying
+        // clipboard (`com.apple.pasteboard.1`), Keychain, and AppleEvents.
+        // Never grant blanket `(allow mach-lookup)`.
         "(import \"system.sb\")".to_string(),
         "(allow process-exec)".to_string(),
         "(allow process-fork)".to_string(),
         "(allow process-info* (target self))".to_string(),
         "(allow signal (target self))".to_string(),
         "(allow sysctl-read)".to_string(),
-        "(allow mach-lookup)".to_string(),
         "(allow file-map-executable)".to_string(),
         "(allow file-read-metadata)".to_string(),
         "(allow file-read*".to_string(),
@@ -811,6 +1075,24 @@ pub fn render_macos_seatbelt_profile(
     lines.push(")".to_string());
 
     if room.manifest.allow_network {
+        // Explicit DNS, network reachability, and TLS certificate-trust Mach
+        // services needed for outbound HTTPS without opening pasteboard,
+        // Keychain, or arbitrary user-session XPC services.
+        lines.push("(allow mach-lookup".to_string());
+        for service in [
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+            "com.apple.SystemConfiguration.SCNetworkReachability",
+            "com.apple.dnssd.service",
+            "com.apple.networkd",
+            "com.apple.nehelper",
+            "com.apple.cfnetwork.cfnetworkagent",
+            "com.apple.TrustEvaluationAgent",
+            "com.apple.ocspd",
+        ] {
+            lines.push(format!("    (global-name \"{service}\")"));
+        }
+        lines.push(")".to_string());
         // Outbound IP + macOS system DNS resolver socket only; all other local
         // Unix control sockets remain denied by `(deny default)`.
         lines.push("(allow network-outbound (remote ip))".to_string());
@@ -828,7 +1110,6 @@ pub fn render_macos_seatbelt_profile(
 fn build_linux_bwrap_args(
     room: &ScopedRoom,
     agent_argv: &[String],
-    env_set: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, ScopedRoomError> {
     let root_s = room.root.to_string_lossy().into_owned();
     let writable_s = room.writable_dir.to_string_lossy().into_owned();
@@ -875,16 +1156,11 @@ fn build_linux_bwrap_args(
         let p = extra.to_string_lossy().into_owned();
         args.extend(["--ro-bind".into(), p.clone(), p]);
     }
-    args.extend(["--chdir".into(), root_s, "--clearenv".into()]);
-    for passthrough in ["PATH", "TERM", "LANG", "LC_ALL"] {
-        if let Ok(val) = std::env::var(passthrough) {
-            args.extend(["--setenv".into(), passthrough.into(), val]);
-        }
-    }
-    for (k, v) in env_set {
-        args.extend(["--setenv".into(), k.clone(), v.clone()]);
-    }
-    args.push("--".to_string());
+    // No `--clearenv`/`--setenv`: `sandbox_command` already starts bwrap itself
+    // from an empty environment plus the plan's allowlist, and bwrap hands that
+    // on unchanged. Repeating the values here would put provider credentials in
+    // argv, where any local process can read them.
+    args.extend(["--chdir".into(), root_s, "--".into()]);
     args.extend(agent_argv.iter().cloned());
     Ok(args)
 }
@@ -1202,6 +1478,56 @@ fn generate_room_id() -> String {
     )
 }
 
+/// Variables the room sets itself. An inherited value would never take effect.
+const ROOM_OWNED_ENV: [&str; 11] = [
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "CLAUDE_CODE_TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "MINUTES_SCOPED_ROOM",
+    "MINUTES_TRUST_MODE",
+    "MINUTES_ROOM_MODE",
+];
+
+/// Check the names from `--allow-env`. Malformed input is never repeated in the
+/// error: someone who types `NAME=value` has just typed a secret.
+fn validate_allow_env(names: &[String]) -> Result<Vec<String>, ScopedRoomError> {
+    let mut validated: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let well_formed = name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|first| !first.is_ascii_digit());
+        if !well_formed {
+            return Err(ScopedRoomError::InvalidConfig(
+                "--allow-env takes a variable name only (letters, digits and `_`, not starting with a digit); its value is read from your environment".into(),
+            ));
+        }
+        let upper = name.to_ascii_uppercase();
+        if upper == "SSH_AUTH_SOCK" || upper.starts_with("REX_") || upper.starts_with("HERDR_") {
+            return Err(ScopedRoomError::InvalidConfig(format!(
+                "--allow-env cannot pass `{name}`: it gives access to a host agent or terminal session"
+            )));
+        }
+        if ROOM_OWNED_ENV.contains(&upper.as_str()) {
+            return Err(ScopedRoomError::InvalidConfig(format!(
+                "--allow-env cannot pass `{name}`: the room sets its own value"
+            )));
+        }
+        if !validated.contains(name) {
+            validated.push(name.clone());
+        }
+    }
+    Ok(validated)
+}
+
 fn validate_extra_read_paths(
     paths: &[PathBuf],
     canonical_private: &Path,
@@ -1409,28 +1735,32 @@ fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), ScopedRoomError>
     Ok(())
 }
 
+/// Delete a room without ever touching anything a link inside it points at.
+///
+/// An agent can leave symlinks in `writable/`, `home/` or `tmp/`, so nothing
+/// here may follow one: a followed chmod would rewrite the permissions of host
+/// files outside the room.
 fn remove_room_tree(root: &Path) -> Result<(), ScopedRoomError> {
-    if !root.exists() {
-        return Ok(());
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        _ => {}
     }
-    // Restore owner write bits top-down before removing read-only trees.
+    // Unix unlinks by the parent directory's permissions, so read-only files go
+    // without a chmod. Only a directory the agent locked needs its bits back.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
-        for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
-            let mode = if entry.file_type().is_dir() {
-                0o700
-            } else {
-                0o600
-            };
-            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode));
+        if fs::remove_dir_all(root).is_ok() {
+            return Ok(());
         }
+        restore_directory_access(root);
     }
     #[cfg(not(unix))]
     {
         for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
-            if let Ok(meta) = fs::metadata(entry.path()) {
+            if entry.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
                 let mut perms = meta.permissions();
                 // On non-Unix targets (Windows), `set_readonly(false)` only
                 // clears the FILE_ATTRIBUTE_READONLY bit on owner-private
@@ -1445,6 +1775,56 @@ fn remove_room_tree(root: &Path) -> Result<(), ScopedRoomError> {
         path: root.to_path_buf(),
         source,
     })
+}
+
+/// Give the owner access to every real directory under `root`, parents first so
+/// each one can be listed. Files and symlinks are left alone.
+#[cfg(unix)]
+fn restore_directory_access(root: &Path) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if let Err(error) = make_directory_owner_accessible(&dir) {
+            tracing::warn!(path = %dir.display(), %error, "could not unlock scoped room directory");
+        }
+        let Ok(children) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            // `DirEntry::file_type` does not follow symlinks.
+            if child.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(child.path());
+            }
+        }
+    }
+}
+
+/// `chmod 0700` on a directory that refuses to follow a symlink.
+#[cfg(unix)]
+fn make_directory_owner_accessible(dir: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
+    let changed = unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0o700,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if changed == 0 {
+        return Ok(());
+    }
+    // glibc before 2.32 rejects AT_SYMLINK_NOFOLLOW. A no-follow open plus
+    // fchmod covers every directory that is still readable.
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?
+        .set_permissions(fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(test)]
@@ -1707,6 +2087,9 @@ mod tests {
             let sb_offline = render_macos_seatbelt_profile(&offline, None).unwrap();
             assert!(sb_offline.contains("(deny default)"));
             assert!(sb_offline.contains("(import \"system.sb\")"));
+            assert!(!sb_offline.contains("(allow mach-lookup)"));
+            assert!(!sb_offline.contains("com.apple.pasteboard"));
+            assert!(!sb_offline.contains("com.apple.TrustEvaluationAgent"));
             assert!(!sb_offline.contains("network-outbound"));
             assert!(!sb_offline.contains("mDNSResponder"));
             let deny_idx = sb_offline.find("(deny file-read*").unwrap();
@@ -1733,7 +2116,8 @@ mod tests {
             .unwrap();
         assert!(bwrap_offline.args.contains(&"--unshare-net".to_string()));
         assert!(bwrap_offline.args.contains(&"--ro-bind".to_string()));
-        assert!(bwrap_offline.args.contains(&"--clearenv".to_string()));
+        // Values travel in the child environment, never in argv.
+        assert!(!bwrap_offline.args.contains(&"--setenv".to_string()));
         assert!(bwrap_offline.env_set.contains_key("CLAUDE_CODE_TMPDIR"));
         assert!(bwrap_offline.env_set.contains_key("XDG_CACHE_HOME"));
         let before = offline.writable_digest();
@@ -1752,6 +2136,9 @@ mod tests {
         #[cfg(unix)]
         {
             let sb_online = render_macos_seatbelt_profile(&online, None).unwrap();
+            assert!(!sb_online.contains("(allow mach-lookup)"));
+            assert!(!sb_online.contains("com.apple.pasteboard"));
+            assert!(sb_online.contains("(global-name \"com.apple.TrustEvaluationAgent\")"));
             assert!(sb_online.contains("(allow network-outbound (remote ip))"));
             assert!(sb_online.contains("/private/var/run/mDNSResponder"));
             assert!(!sb_online.contains("local unix"));
@@ -1858,15 +2245,9 @@ mod tests {
             .prepare_launch_for_backend(IsolationBackend::MacosSeatbelt, &argv)
             .unwrap();
 
-        let mut cmd = crate::engine_process::command(&plan.program);
-        cmd.args(&plan.args).current_dir(&plan.cwd);
-        for key in &plan.env_remove {
-            cmd.env_remove(key);
-        }
-        for (k, v) in &plan.env_set {
-            cmd.env(k, v);
-        }
-        let output = cmd.output().unwrap();
+        let output = sandbox_command(&plan, |name| std::env::var_os(name))
+            .output()
+            .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -1899,5 +2280,495 @@ mod tests {
         );
 
         room.cleanup().unwrap();
+    }
+
+    fn plain_room(fx: &TestFixture, room_id: &str, allow_network: bool) -> ScopedRoom {
+        ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false)
+        .export(&ScopedRoomSpec {
+            room_id: Some(room_id.into()),
+            allow_network,
+            ..ScopedRoomSpec::default()
+        })
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A host directory and executable outside the room, as an agent might link.
+    #[cfg(unix)]
+    fn outside_targets(fx: &TestFixture) -> (PathBuf, PathBuf) {
+        let dir = fx._dir.path().join("outside-dir");
+        fs::create_dir(&dir).unwrap();
+        let script = dir.join("tool.sh");
+        fs::write(&script, "OUTSIDE").unwrap();
+        set_mode(&script, 0o755);
+        set_mode(&dir, 0o755);
+        (dir, script)
+    }
+
+    #[cfg(unix)]
+    fn assert_outside_untouched(dir: &Path, script: &Path) {
+        assert_eq!(mode_of(dir), 0o755, "outside directory mode changed");
+        assert_eq!(mode_of(script), 0o755, "outside file mode changed");
+        assert_eq!(fs::read_to_string(script).unwrap(), "OUTSIDE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_never_changes_permissions_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        // The locked directory forces the permission-restoring fallback, so
+        // both cleanup paths are covered.
+        for (room_id, lock_a_directory) in [("links", false), ("links-locked", true)] {
+            let fx = fixture();
+            let (dir, script) = outside_targets(&fx);
+            let room = plain_room(&fx, room_id, false);
+            for zone in [&room.writable_dir, &room.sandbox_home, &room.sandbox_tmp] {
+                symlink(&dir, zone.join("dir-link")).unwrap();
+                symlink(&script, zone.join("file-link")).unwrap();
+            }
+            if lock_a_directory {
+                let locked = room.writable_dir.join("locked");
+                fs::create_dir(&locked).unwrap();
+                symlink(&dir, locked.join("nested-link")).unwrap();
+                fs::write(locked.join("note"), "x").unwrap();
+                set_mode(&locked, 0o500);
+            }
+
+            room.cleanup().unwrap();
+
+            assert!(fs::symlink_metadata(&room.root).is_err(), "room survived");
+            assert_outside_untouched(&dir, &script);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_removes_directories_the_agent_locked() {
+        let fx = fixture();
+        let room = plain_room(&fx, "locked", false);
+        let outer = room.writable_dir.join("outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("note"), "x").unwrap();
+        set_mode(&inner, 0o500);
+        set_mode(&outer, 0o000);
+
+        room.cleanup().unwrap();
+        assert!(fs::symlink_metadata(&room.root).is_err());
+        // Cleaning an already removed room stays a no-op.
+        room.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_digest_counts_symlinks_special_and_unreadable_entries() {
+        use std::os::unix::fs::symlink;
+        let fx = fixture();
+        let (dir, script) = outside_targets(&fx);
+        let room = plain_room(&fx, "digest", false);
+        let mut seen = vec![room.writable_digest()];
+        let mut changed = |what: &str| {
+            let digest = room.writable_digest();
+            assert!(!seen.contains(&digest), "{what} did not change the digest");
+            seen.push(digest);
+        };
+
+        let link = room.writable_dir.join("link");
+        symlink(&script, &link).unwrap();
+        changed("a symlink");
+        fs::remove_file(&link).unwrap();
+        symlink(&dir, &link).unwrap();
+        changed("retargeting a symlink");
+        fs::remove_file(&link).unwrap();
+        // Same bytes as the link target, but a regular file.
+        fs::write(&link, dir.to_string_lossy().as_bytes()).unwrap();
+        changed("replacing a symlink with a file");
+
+        let socket =
+            std::os::unix::net::UnixListener::bind(fx._dir.path().join("agent.sock")).unwrap();
+        fs::rename(
+            fx._dir.path().join("agent.sock"),
+            room.writable_dir.join("s"),
+        )
+        .unwrap();
+        changed("a socket");
+        drop(socket);
+
+        // Root reads past permission bits, so the last case needs a normal user.
+        let hidden = room.writable_dir.join("hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("note"), "x").unwrap();
+        changed("a nested file");
+        set_mode(&hidden, 0o000);
+        if fs::read_dir(&hidden).is_err() {
+            changed("an unreadable directory");
+        }
+
+        room.cleanup().unwrap();
+        assert_outside_untouched(&dir, &script);
+    }
+
+    #[test]
+    fn plans_inherit_the_same_named_allowlist_on_every_backend() {
+        let fx = fixture();
+        let offline = plain_room(&fx, "env-offline", false);
+        let online = plain_room(&fx, "env-online", true);
+        let provider_names = |room: &ScopedRoom, backend, agent: &str| -> Vec<String> {
+            let plan = room
+                .prepare_launch_for_backend(backend, &[agent.to_string()])
+                .unwrap();
+            for base in BASE_INHERITED_ENV {
+                assert!(plan.env_inherit.iter().any(|name| name == base));
+            }
+            plan.env_inherit
+                .into_iter()
+                .filter(|name| !BASE_INHERITED_ENV.contains(&name.as_str()))
+                .collect()
+        };
+
+        let mut backends = vec![IsolationBackend::LinuxBwrap];
+        if cfg!(unix) {
+            backends.push(IsolationBackend::MacosSeatbelt);
+        }
+        for backend in backends {
+            for agent in ["claude", "codex", "opencode", "pi", "/bin/sh"] {
+                assert!(
+                    provider_names(&offline, backend, agent).is_empty(),
+                    "offline {agent} must not be offered provider credentials"
+                );
+            }
+            let claude = provider_names(&online, backend, "/opt/tools/claude");
+            assert!(claude.contains(&"ANTHROPIC_API_KEY".to_string()));
+            assert!(claude.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_string()));
+            assert!(!claude.contains(&"OPENAI_API_KEY".to_string()));
+            let codex = provider_names(&online, backend, "codex");
+            assert!(codex.contains(&"OPENAI_API_KEY".to_string()));
+            assert!(!codex.contains(&"ANTHROPIC_API_KEY".to_string()));
+            assert!(provider_names(&online, backend, "/bin/sh").is_empty());
+        }
+        offline.cleanup().unwrap();
+        online.cleanup().unwrap();
+    }
+
+    #[test]
+    fn sandbox_command_passes_allowlisted_values_only_and_keeps_them_out_of_argv() {
+        let fx = fixture();
+        let room = plain_room(&fx, "env-values", true);
+        let mut plan = room
+            .prepare_launch_for_backend(IsolationBackend::LinuxBwrap, &["claude".into()])
+            .unwrap();
+        // Deny wins even when a name is somehow allowlisted.
+        plan.env_inherit.push("SSH_AUTH_SOCK".into());
+
+        // A host where every variable is set, HOME included.
+        let cmd = sandbox_command(&plan, |name| Some(format!("host-{name}").into()));
+        let env: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+
+        assert_eq!(env["ANTHROPIC_API_KEY"], "host-ANTHROPIC_API_KEY");
+        assert_eq!(env["PATH"], "host-PATH");
+        assert_eq!(env["HOME"], room.sandbox_home.to_string_lossy());
+        for denied in ["SSH_AUTH_SOCK", "OPENAI_API_KEY", "GITHUB_TOKEN"] {
+            assert!(!env.contains_key(denied), "{denied} reached the sandbox");
+        }
+        assert!(!plan.args.iter().any(|arg| arg.contains("host-")));
+        assert!(!serde_json::to_string(&plan).unwrap().contains("host-"));
+        room.cleanup().unwrap();
+    }
+
+    #[test]
+    fn allow_env_adds_names_to_the_plan_and_never_values() {
+        let fx = fixture();
+        let room = ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false)
+        .export(&ScopedRoomSpec {
+            room_id: Some("allow-env".into()),
+            allow_env: ["HTTPS_PROXY", "AWS_PROFILE", "HTTPS_PROXY", "PATH"]
+                .map(String::from)
+                .to_vec(),
+            ..ScopedRoomSpec::default()
+        })
+        .unwrap();
+        let plan = room
+            .prepare_launch_for_backend(IsolationBackend::LinuxBwrap, &["custom-agent".into()])
+            .unwrap();
+        let count = |name: &str| plan.env_inherit.iter().filter(|n| *n == name).count();
+        assert_eq!(count("HTTPS_PROXY"), 1);
+        assert_eq!(count("AWS_PROFILE"), 1);
+        assert_eq!(count("PATH"), 1);
+
+        let cmd = sandbox_command(&plan, |name| {
+            // AWS_PROFILE is allowed but not set on this host.
+            (name != "AWS_PROFILE").then(|| format!("host-{name}").into())
+        });
+        let value_of = |wanted: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == wanted)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(value_of("HTTPS_PROXY").as_deref(), Some("host-HTTPS_PROXY"));
+        assert_eq!(value_of("AWS_PROFILE"), None);
+        assert!(!format!("{plan:?}").contains("host-"));
+        assert!(!serde_json::to_string(&plan).unwrap().contains("host-"));
+        room.cleanup().unwrap();
+    }
+
+    #[test]
+    fn allow_env_rejects_host_sessions_room_variables_and_malformed_names() {
+        let fx = fixture();
+        let exporter = ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false);
+        let reject = |name: &str| -> String {
+            exporter
+                .export(&ScopedRoomSpec {
+                    allow_env: vec!["HTTPS_PROXY".into(), name.into()],
+                    ..ScopedRoomSpec::default()
+                })
+                .expect_err(name)
+                .to_string()
+        };
+        for name in [
+            "SSH_AUTH_SOCK",
+            "ssh_auth_sock",
+            "REX_SESSION",
+            "REX_ANYTHING_NEW",
+            "HERDR_ENV",
+        ] {
+            assert!(reject(name).contains("host agent or terminal session"));
+        }
+        for name in ["", " ", "1ABC", "A-B", "A B", "NAME\0", "NÄME", "A*"] {
+            assert!(reject(name).contains("variable name only"), "{name:?}");
+        }
+        // A pasted assignment is refused without repeating the value.
+        assert!(!reject("API_KEY=hunter2").contains("hunter2"));
+
+        // Everything the room sets is refused, so the list cannot drift.
+        let room = plain_room(&fx, "owned", false);
+        for name in room.sandbox_env().keys() {
+            assert!(reject(name).contains("the room sets its own value"));
+        }
+        assert_eq!(room.sandbox_env().len(), ROOM_OWNED_ENV.len());
+        room.cleanup().unwrap();
+    }
+
+    /// Uses whatever this test process inherited as the host environment, so
+    /// nothing has to mutate it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn live_sandbox_sees_no_unlisted_host_variables() {
+        let Ok(backend) = detect_isolation_backend() else {
+            return;
+        };
+        assert!(
+            std::env::vars_os().any(|(name, _)| {
+                !BASE_INHERITED_ENV.contains(&name.to_string_lossy().as_ref())
+            }),
+            "needs at least one unlisted host variable to prove anything"
+        );
+        let fx = fixture();
+        let room = plain_room(&fx, "env-live", false);
+        let script = "/usr/bin/env > writable/env.txt";
+        let plan = room
+            .prepare_launch_for_backend(
+                backend,
+                &["/bin/sh".into(), "-c".into(), script.to_string()],
+            )
+            .unwrap();
+        let status = room.run_plan(&plan).unwrap();
+        assert!(status.success(), "sandboxed env probe failed: {status:?}");
+
+        let seen = fs::read_to_string(room.writable_dir.join("env.txt")).unwrap();
+        let names: BTreeSet<&str> = seen
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(names.contains("PATH"));
+        assert!(seen.contains(&format!("HOME={}", room.sandbox_home.display())));
+        // Set by the shell or the OS itself, not copied from the host.
+        let ambient = ["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"];
+        for name in names {
+            assert!(
+                BASE_INHERITED_ENV.contains(&name)
+                    || plan.env_set.contains_key(name)
+                    || ambient.contains(&name),
+                "unlisted host variable {name} reached the sandbox"
+            );
+        }
+        room.cleanup().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_seatbelt_agent_cannot_change_host_permissions_through_cleanup() {
+        let fx = fixture();
+        let (dir, script) = outside_targets(&fx);
+        let room = plain_room(&fx, "live-links", false);
+        let before = room.writable_digest();
+        let probe = format!(
+            "ln -s '{}' writable/d && ln -s '{}' writable/f",
+            dir.display(),
+            script.display()
+        );
+        let plan = room
+            .prepare_launch_for_backend(
+                IsolationBackend::MacosSeatbelt,
+                &["/bin/sh".into(), "-c".into(), probe],
+            )
+            .unwrap();
+        assert!(room.run_plan(&plan).unwrap().success());
+        assert_ne!(before, room.writable_digest(), "links must preserve a room");
+
+        room.cleanup().unwrap();
+        assert_outside_untouched(&dir, &script);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_blocks_pbpaste_clipboard_reads() {
+        let fx = fixture();
+        for (room_id, allow_network) in [("no-paste-off", false), ("no-paste-net", true)] {
+            let room = plain_room(&fx, room_id, allow_network);
+            let plan = room
+                .prepare_launch_for_backend(
+                    IsolationBackend::MacosSeatbelt,
+                    &["/usr/bin/pbpaste".into()],
+                )
+                .unwrap();
+            let output = sandbox_command(&plan, |name| std::env::var_os(name))
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "pbpaste must fail inside macOS Scoped Room (allow_network={allow_network}); stdout={:?}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "pbpaste must not emit clipboard bytes inside macOS Scoped Room"
+            );
+            room.cleanup().unwrap();
+        }
+    }
+
+    #[test]
+    fn list_and_prune_expired_rooms_respects_ttl_and_skips_symlinks() {
+        let fx = fixture();
+        let exporter = ScopedRoomExporter::new(
+            fx.rooms_root.clone(),
+            fx.meetings_dir.clone(),
+            fx.private_dir.clone(),
+        )
+        .with_restriction_probe(|| false);
+
+        let fresh = exporter
+            .export(&ScopedRoomSpec {
+                room_id: Some("room-fresh".into()),
+                ..ScopedRoomSpec::default()
+            })
+            .unwrap();
+        let stale = exporter
+            .export(&ScopedRoomSpec {
+                room_id: Some("room-stale".into()),
+                ..ScopedRoomSpec::default()
+            })
+            .unwrap();
+
+        // Backdate stale room's manifest exported_at by 48 hours.
+        let manifest_path = stale.evidence_dir.join("manifest.json");
+        let mut stale_manifest = stale.manifest.clone();
+        stale_manifest.exported_at = Local::now() - chrono::Duration::hours(48);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(clippy::permissions_set_readonly_false)]
+            {
+                let mut perms = fs::metadata(&manifest_path).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&manifest_path, perms).unwrap();
+            }
+        }
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&stale_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Plant an outside directory and symlink it into rooms_root; list/prune must ignore it.
+        #[cfg(unix)]
+        let outside_dir = {
+            let dir = fx._dir.path().join("outside-keep");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("keep.txt"), "KEEP").unwrap();
+            std::os::unix::fs::symlink(&dir, fx.rooms_root.join("room-symlink")).unwrap();
+            dir
+        };
+
+        let ttl = std::time::Duration::from_secs(24 * 3600);
+        let listed = exporter.list_rooms(ttl).unwrap();
+        assert_eq!(listed.len(), 2);
+        let fresh_summary = listed.iter().find(|r| r.room_id == "room-fresh").unwrap();
+        let stale_summary = listed.iter().find(|r| r.room_id == "room-stale").unwrap();
+        assert!(!fresh_summary.stale);
+        assert!(fresh_summary.has_manifest);
+        assert!(stale_summary.stale);
+        assert!(stale_summary.age_secs >= 47 * 3600);
+
+        let dry = exporter.prune_expired_rooms(ttl, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.removed_ids, vec!["room-stale"]);
+        assert_eq!(dry.kept_ids, vec!["room-fresh"]);
+        assert!(stale.root.exists(), "dry-run must not delete stale room");
+
+        let pruned = exporter.prune_expired_rooms(ttl, false).unwrap();
+        assert!(!pruned.dry_run);
+        assert_eq!(pruned.removed_ids, vec!["room-stale"]);
+        assert_eq!(pruned.kept_ids, vec!["room-fresh"]);
+        assert!(pruned.failed_ids.is_empty());
+        assert!(!stale.root.exists(), "stale room should be removed");
+        assert!(fresh.root.exists(), "fresh room must remain");
+
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_to_string(outside_dir.join("keep.txt")).unwrap(),
+            "KEEP"
+        );
+
+        fresh.cleanup().unwrap();
     }
 }

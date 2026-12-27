@@ -1215,6 +1215,9 @@ export function formatDoubtReason(reason: unknown): string {
 export function formatDoubtReportSummary(report: Record<string, unknown>): string {
   const spans = Array.isArray(report.spans) ? report.spans : [];
   const scanned = typeof report.total_segments_scanned === "number" ? report.total_segments_scanned : 0;
+  if (typeof report.not_analyzed === "string") {
+    return report.not_analyzed;
+  }
   if (spans.length === 0) {
     return `No high-stakes acoustic doubts found across ${scanned} segment(s).`;
   }

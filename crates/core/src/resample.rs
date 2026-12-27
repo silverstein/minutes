@@ -34,6 +34,14 @@ impl InputStreamDiagnostics {
         }
     }
 
+    pub(crate) fn record_xrun_for_budget_test(&self, fatal: &AtomicBool) {
+        self.handle_error(cpal::ErrorKind::Xrun.into(), fatal);
+    }
+
+    pub(crate) fn xrun_count(&self) -> u64 {
+        self.xruns.load(Ordering::Relaxed)
+    }
+
     pub fn report_pending(&self) {
         self.report_pending_with(|entry| {
             // The desktop has no tracing subscriber. Persist content-free
@@ -68,7 +76,7 @@ const RESAMPLE_PHASES: usize = 256;
 /// 95 multiply-adds; callback boundaries never reset filter history or phase.
 /// The causal filter delays non-native-rate audio by 47 input samples (under
 /// 1.1 ms at 44.1/48 kHz). Native 16 kHz input stays bit-exact and undelayed.
-struct BandLimitedResampler {
+pub(crate) struct BandLimitedResampler {
     ratio: f64,
     coefficients: Vec<f32>,
     history: [f32; RESAMPLE_TAPS],
@@ -78,7 +86,7 @@ struct BandLimitedResampler {
 }
 
 impl BandLimitedResampler {
-    fn new(input_rate: u32) -> Self {
+    pub(crate) fn new(input_rate: u32) -> Self {
         assert!(input_rate > 0, "resampler requires a nonzero input rate");
         let ratio = input_rate as f64 / 16_000.0;
         let mut coefficients = Vec::new();
@@ -149,7 +157,7 @@ impl BandLimitedResampler {
         self.input_index += 1;
     }
 
-    fn process(
+    pub(crate) fn process(
         &mut self,
         samples: impl Iterator<Item = f32>,
         batch: &mut [f32; 1024],
@@ -172,6 +180,30 @@ impl BandLimitedResampler {
         if count > 0 {
             on_samples(&batch[..count]);
         }
+    }
+}
+
+/// Pre-allocated audio callback stepper used by allocation-budget integration tests.
+pub(crate) struct ResamplerStepper {
+    resampler: BandLimitedResampler,
+    batch: [f32; 1024],
+}
+
+impl ResamplerStepper {
+    pub(crate) fn new(input_rate: u32) -> Self {
+        Self {
+            resampler: BandLimitedResampler::new(input_rate),
+            batch: [0.0; 1024],
+        }
+    }
+
+    pub(crate) fn process_mono_chunk(&mut self, input: &[f32]) -> usize {
+        let mut emitted = 0usize;
+        self.resampler
+            .process(input.iter().copied(), &mut self.batch, &mut |samples| {
+                emitted += samples.len();
+            });
+        emitted
     }
 }
 

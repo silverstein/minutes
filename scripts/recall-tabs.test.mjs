@@ -29,7 +29,12 @@ test('Herdr adapter remains at the desktop edge', () => {
       else if (item.name.endsWith('.rs')) {
         const text = readFileSync(next, 'utf8');
         const herdrLines = text.split('\n').filter(line => /herdr/i.test(line)).map(line => line.trim());
-        assert.deepEqual(herdrLines, next.endsWith('/dictation_context.rs') ? ['\"herdr\",', 'fn herdr_is_terminal_code() {', 'infer_target_text_mode(Some(\"Herdr\"), Some(\"dev.herdr.app\"), None),'] : [], next);
+        const allowedHerdrLines = next.endsWith('/dictation_context.rs')
+          ? ['"herdr",', 'fn herdr_is_terminal_code() {', 'infer_target_text_mode(Some("Herdr"), Some("dev.herdr.app"), None),']
+          : next.endsWith('/scoped_room.rs')
+            ? ['if upper == "SSH_AUTH_SOCK" || upper.starts_with("REX_") || upper.starts_with("HERDR_") {', '"HERDR_ENV",']
+            : [];
+        assert.deepEqual(herdrLines, allowedHerdrLines, next);
         assert.doesNotMatch(readFileSync(next, 'utf8'), /recall_herdr|herdr_terminal|handed_off_at|hc run|hc server status/i, next);
       }
     }

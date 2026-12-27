@@ -2726,6 +2726,11 @@ fn main() {
             {
                 let retention_config = startup_config.clone();
                 std::thread::spawn(move || {
+                    let moved =
+                        minutes_core::retention::retry_failed_audio_handoffs(&retention_config);
+                    if moved > 0 {
+                        eprintln!("[retention] moved audio for {moved} earlier recording(s)");
+                    }
                     let plan = minutes_core::retention::preview_audio_retention(
                         &retention_config,
                         chrono::Local::now(),

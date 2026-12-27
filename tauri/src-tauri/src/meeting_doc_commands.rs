@@ -37,8 +37,14 @@ const LIVE_DOC_GRANT_SCOPES: [&str; 4] = [
     "live_doc.decisions",
 ];
 
-const CURATED_LIVE_DOC_AGENTS: [(&str, &str); 3] =
-    [("claude", "Claude"), ("codex", "Codex"), ("eve", "Eve")];
+const CURATED_LIVE_DOC_AGENTS: [(&str, &str); 6] = [
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("gemini", "Gemini"),
+    ("opencode", "OpenCode"),
+    ("eve", "Eve"),
+];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1536,7 +1542,20 @@ mod tests {
         .unwrap();
 
         let initial = read_agent_grants(&allow_path).unwrap();
-        assert_eq!(initial.agents.len(), 4);
+        assert_eq!(initial.agents.len(), CURATED_LIVE_DOC_AGENTS.len() + 1);
+        for id in [
+            "claude",
+            "codex",
+            "antigravity",
+            "gemini",
+            "opencode",
+            "eve",
+        ] {
+            assert!(
+                initial.agents.iter().any(|a| a.id == id && !a.custom),
+                "expected curated agent {id} in grants list"
+            );
+        }
         assert!(
             !initial
                 .agents

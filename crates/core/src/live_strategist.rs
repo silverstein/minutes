@@ -71,12 +71,22 @@ pub fn read_transcript_lines_from_path(
     path: &Path,
     since_line: usize,
 ) -> std::io::Result<Vec<StrategistUtterance>> {
+    let events_path = crate::events::active_events_path();
+    read_transcript_lines_with_events(path, &events_path, since_line)
+}
+
+fn read_transcript_lines_with_events(
+    path: &Path,
+    events_path: &Path,
+    since_line: usize,
+) -> std::io::Result<Vec<StrategistUtterance>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut lines = Vec::new();
+    let mut earliest_ts: Option<chrono::DateTime<chrono::Local>> = None;
     for line_result in reader.lines() {
         let Ok(line_str) = line_result else {
             continue;
@@ -84,13 +94,38 @@ pub fn read_transcript_lines_from_path(
         if line_str.trim().is_empty() {
             continue;
         }
+        if earliest_ts.is_none() {
+            earliest_ts = parse_jsonl_line_ts(&line_str);
+        }
         if let Ok(item) = serde_json::from_str::<StrategistUtterance>(&line_str) {
             if item.line > since_line {
                 lines.push(item);
             }
         }
     }
+    if !lines.is_empty() {
+        let backfills = crate::events::load_live_speaker_backfills(events_path, path, earliest_ts);
+        if !backfills.is_empty() {
+            let mut by_key: HashMap<(usize, u64), String> = HashMap::with_capacity(backfills.len());
+            for bf in backfills {
+                by_key.insert((bf.line, bf.offset_ms), bf.speaker);
+            }
+            for item in lines.iter_mut() {
+                if let Some(speaker) = by_key.get(&(item.line, item.offset_ms)) {
+                    item.speaker = Some(speaker.clone());
+                }
+            }
+        }
+    }
     Ok(lines)
+}
+
+fn parse_jsonl_line_ts(line: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let raw = value.get("ts")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Local))
 }
 
 #[cfg(unix)]
@@ -164,11 +199,17 @@ pub struct IncrementalTranscriptCache {
     inode: u64,
     byte_offset: u64,
     modified_nanos: u128,
+    events_inode: u64,
+    events_len: u64,
+    events_modified_nanos: u128,
     generation: Option<u64>,
     first_non_empty_line: Option<String>,
+    first_line_ts: Option<chrono::DateTime<chrono::Local>>,
     total_lines: usize,
     max_line: usize,
     speaker_counts: HashMap<String, LiveSpeakerSummary>,
+    backfilled_speakers: HashMap<(usize, u64), String>,
+    counted_backfill_lines: HashMap<usize, String>,
     tail: std::collections::VecDeque<StrategistUtterance>,
     tail_capacity: usize,
 }
@@ -185,39 +226,88 @@ impl IncrementalTranscriptCache {
         self.inode = 0;
         self.byte_offset = 0;
         self.modified_nanos = 0;
+        self.events_inode = 0;
+        self.events_len = 0;
+        self.events_modified_nanos = 0;
         self.generation = None;
         self.first_non_empty_line = None;
+        self.first_line_ts = None;
         self.total_lines = 0;
         self.max_line = 0;
         self.speaker_counts.clear();
+        self.backfilled_speakers.clear();
+        self.counted_backfill_lines.clear();
         self.tail.clear();
     }
 
-    fn ingest_utterance(&mut self, item: StrategistUtterance) {
+    fn record_speaker_line(&mut self, line: usize, raw_speaker: &str) {
+        let trimmed = raw_speaker.trim();
+        if is_generic_speaker_label(trimmed) {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        self.speaker_counts
+            .entry(key)
+            .and_modify(|entry| {
+                entry.line_count += 1;
+                entry.last_line = entry.last_line.max(line);
+            })
+            .or_insert_with(|| LiveSpeakerSummary {
+                name: trimmed.to_string(),
+                line_count: 1,
+                last_line: line,
+            });
+    }
+
+    fn ingest_utterance(&mut self, mut item: StrategistUtterance) {
         self.total_lines += 1;
         self.max_line = self.max_line.max(item.line);
-        if let Some(raw) = item.speaker.as_deref() {
-            let trimmed = raw.trim();
-            if !is_generic_speaker_label(trimmed) {
-                let key = trimmed.to_ascii_lowercase();
-                self.speaker_counts
-                    .entry(key)
-                    .and_modify(|entry| {
-                        entry.line_count += 1;
-                        entry.last_line = entry.last_line.max(item.line);
-                    })
-                    .or_insert_with(|| LiveSpeakerSummary {
-                        name: trimmed.to_string(),
-                        line_count: 1,
-                        last_line: item.line,
-                    });
-            }
+        if let Some(backfilled) = self.backfilled_speakers.get(&(item.line, item.offset_ms)) {
+            item.speaker = Some(backfilled.clone());
+            self.counted_backfill_lines
+                .insert(item.line, backfilled.clone());
+        }
+        if let Some(raw) = item.speaker.clone() {
+            self.record_speaker_line(item.line, &raw);
         }
         let cap = self.tail_capacity.max(1);
         if self.tail.len() >= cap {
             self.tail.pop_front();
         }
         self.tail.push_back(item);
+    }
+
+    fn apply_events_backfills(&mut self, transcript_path: &Path, events_path: &Path) {
+        let backfills = crate::events::load_live_speaker_backfills(
+            events_path,
+            transcript_path,
+            self.first_line_ts,
+        );
+        for bf in backfills {
+            let speaker = bf.speaker;
+            self.backfilled_speakers
+                .insert((bf.line, bf.offset_ms), speaker.clone());
+            let mut prev_speaker_on_tail: Option<Option<String>> = None;
+            for item in self.tail.iter_mut() {
+                if item.line == bf.line && item.offset_ms == bf.offset_ms {
+                    prev_speaker_on_tail = Some(item.speaker.clone());
+                    item.speaker = Some(speaker.clone());
+                }
+            }
+            let already_counted = self
+                .counted_backfill_lines
+                .get(&bf.line)
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(&speaker));
+            if !already_counted {
+                let already_had_same = prev_speaker_on_tail
+                    .flatten()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(&speaker));
+                if !already_had_same {
+                    self.record_speaker_line(bf.line, &speaker);
+                }
+                self.counted_backfill_lines.insert(bf.line, speaker);
+            }
+        }
     }
 
     fn snapshot_tail(&self, limit: usize) -> LiveTranscriptSnapshot {
@@ -244,6 +334,16 @@ impl IncrementalTranscriptCache {
     /// Refresh from `path` (seeking past already-parsed bytes on append) and
     /// return the latest generation, counts, speaker summary, and up to `limit` tail lines.
     pub fn refresh(&mut self, path: &Path, limit: usize) -> LiveTranscriptSnapshot {
+        let events_path = crate::events::active_events_path();
+        self.refresh_with_events(path, &events_path, limit)
+    }
+
+    fn refresh_with_events(
+        &mut self,
+        path: &Path,
+        events_path: &Path,
+        limit: usize,
+    ) -> LiveTranscriptSnapshot {
         let Ok(meta) = std::fs::metadata(path) else {
             self.reset();
             return self.snapshot_tail(limit);
@@ -257,12 +357,27 @@ impl IncrementalTranscriptCache {
             return self.snapshot_tail(limit);
         }
 
-        // Fast idle path: unchanged file metadata -> zero disk reads / zero JSON parsing.
-        if self.generation.is_some()
+        let (ev_ino, ev_len, ev_mtime) = std::fs::metadata(events_path)
+            .map(|m| (file_inode(&m), m.len(), file_modified_nanos(&m)))
+            .unwrap_or((0, 0, 0));
+        let transcript_unchanged = self.generation.is_some()
             && self.inode == ino
             && self.byte_offset == len
-            && self.modified_nanos == mtime
-        {
+            && self.modified_nanos == mtime;
+        let events_unchanged = self.events_inode == ev_ino
+            && self.events_len == ev_len
+            && self.events_modified_nanos == ev_mtime;
+
+        // Fast idle path: unchanged transcript & events metadata -> zero disk reads / zero JSON parsing.
+        if transcript_unchanged && events_unchanged {
+            return self.snapshot_tail(limit);
+        }
+
+        if transcript_unchanged {
+            self.apply_events_backfills(path, events_path);
+            self.events_inode = ev_ino;
+            self.events_len = ev_len;
+            self.events_modified_nanos = ev_mtime;
             return self.snapshot_tail(limit);
         }
 
@@ -307,6 +422,7 @@ impl IncrementalTranscriptCache {
                     }
                     if self.first_non_empty_line.is_none() {
                         self.first_non_empty_line = Some(trimmed.to_string());
+                        self.first_line_ts = parse_jsonl_line_ts(trimmed);
                         let mut hasher = Sha256::new();
                         hasher.update(ino.to_le_bytes());
                         hasher.update(trimmed.as_bytes());
@@ -322,8 +438,12 @@ impl IncrementalTranscriptCache {
             }
         }
 
+        self.apply_events_backfills(path, events_path);
         self.inode = ino;
         self.modified_nanos = mtime;
+        self.events_inode = ev_ino;
+        self.events_len = ev_len;
+        self.events_modified_nanos = ev_mtime;
         self.snapshot_tail(limit)
     }
 }
@@ -3186,5 +3306,56 @@ mod tests {
             rollover_err,
             StrategistError::TranscriptRolledOver
         ));
+    }
+
+    #[test]
+    fn incremental_cache_applies_delayed_live_speaker_assigned_backfills() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript_path = dir.path().join("live-transcript.jsonl");
+        let events_path = dir.path().join("events.jsonl");
+        let now = chrono::Local::now().to_rfc3339();
+
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{{\"line\":1,\"ts\":\"{now}\",\"offset_ms\":1200,\"duration_ms\":2000,\"text\":\"Let's ship it\",\"speaker\":null}}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cache = IncrementalTranscriptCache::new(10);
+        let before = cache.refresh_with_events(&transcript_path, &events_path, 10);
+        assert_eq!(before.tail_lines.len(), 1);
+        assert!(before.tail_lines[0].speaker.is_none());
+
+        // Delayed append-only speaker backfill arrives in events.jsonl without
+        // mutating live-transcript.jsonl.
+        let envelope =
+            crate::events::EventEnvelope::new(crate::events::MinutesEvent::LiveSpeakerAssigned {
+                session_id: Some("sess-1".into()),
+                source: "recording-sidecar".into(),
+                transcript_path: transcript_path.display().to_string(),
+                line: 1,
+                speaker: "Sarah".into(),
+                offset_ms: 1200,
+                duration_ms: 2000,
+            });
+        std::fs::write(
+            &events_path,
+            format!("{}\n", serde_json::to_string(&envelope).unwrap()),
+        )
+        .unwrap();
+
+        let after = cache.refresh_with_events(&transcript_path, &events_path, 10);
+        assert_eq!(after.tail_lines[0].speaker.as_deref(), Some("Sarah"));
+        assert_eq!(after.active_speakers.len(), 1);
+        assert_eq!(after.active_speakers[0].name, "Sarah");
+        assert_eq!(after.active_speakers[0].line_count, 1);
+
+        // One-shot reader path also overlays the backfilled speaker.
+        let one_shot =
+            read_transcript_lines_with_events(&transcript_path, &events_path, 0).unwrap();
+        assert_eq!(one_shot.len(), 1);
+        assert_eq!(one_shot[0].speaker.as_deref(), Some("Sarah"));
     }
 }

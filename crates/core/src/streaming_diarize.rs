@@ -61,9 +61,8 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_OVERLAP_MS: u64 = 80;
 /// Maximum number of unassigned utterances held for delayed speaker backfill.
 const MAX_PENDING_BACKFILLS: usize = 64;
-/// How far past an utterance's end_ms the diarizer must advance before an
-/// unresolved utterance expires from the backfill queue.
-const BACKFILL_EXPIRY_LAG_MS: u64 = 15_000;
+/// Longest run of silence written in one frame to stand in for dropped audio.
+const SILENCE_FRAME_SAMPLES: usize = 16_000;
 
 /// One diarized speaker segment, in milliseconds from session start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +178,12 @@ pub fn resolve_sortformer_model(explicit: Option<&Path>, model_dir: &Path) -> Op
     None
 }
 
+/// Audio for the sidecar, and how many samples were dropped just before it.
+struct FeedChunk {
+    skipped_before: u64,
+    samples: Vec<f32>,
+}
+
 /// Lock-free, cloneable non-blocking audio feeder handle for a running
 /// [`StreamingDiarizeSidecar`].
 ///
@@ -188,20 +193,35 @@ pub fn resolve_sortformer_model(explicit: Option<&Path>, model_dir: &Path) -> Op
 /// channel closes and signals EOF to the sidecar.
 #[derive(Clone)]
 pub struct StreamingDiarizeFeeder {
-    tx: Sender<Vec<f32>>,
+    tx: Sender<FeedChunk>,
     dropped_chunks: Arc<AtomicU64>,
+    /// Dropped samples that no queued chunk accounts for yet.
+    skipped_samples: Arc<AtomicU64>,
     disconnected: Arc<AtomicBool>,
 }
 
 impl StreamingDiarizeFeeder {
     /// Best-effort non-blocking feed of 16 kHz mono f32 PCM.
+    ///
+    /// RFC 0004 failure-isolation invariant: this NEVER blocks the caller. If
+    /// the sidecar falls behind and the bounded queue fills, the chunk is
+    /// dropped, and the next one that fits says how much is missing. The sidecar
+    /// tells time by counting samples, so an unreported drop would move every
+    /// later segment onto someone else's words. If the sidecar has exited,
+    /// feeding becomes a no-op.
     pub fn feed_audio(&self, samples: &[f32]) {
         if samples.is_empty() || self.disconnected.load(Ordering::Relaxed) {
             return;
         }
-        match self.tx.try_send(samples.to_vec()) {
+        let skipped_before = self.skipped_samples.swap(0, Ordering::Relaxed);
+        match self.tx.try_send(FeedChunk {
+            skipped_before,
+            samples: samples.to_vec(),
+        }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                self.skipped_samples
+                    .fetch_add(skipped_before + samples.len() as u64, Ordering::Relaxed);
                 self.dropped_chunks.fetch_add(1, Ordering::Relaxed);
             }
             Err(TrySendError::Disconnected(_)) => {
@@ -216,18 +236,111 @@ impl StreamingDiarizeFeeder {
     }
 }
 
+/// What the diarizer knows at one moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiarSnapshot {
+    /// Segments so far.
+    pub segments: Vec<DiarSegment>,
+    /// Everything before this has been diarized. `u64::MAX` once the sidecar
+    /// has flushed the end of the stream.
+    pub covered_ms: u64,
+    /// `[start_ms, end_ms)` of audio the diarizer never heard.
+    pub gaps: Vec<(u64, u64)>,
+}
+
+/// Who said an utterance, as far as a [`DiarSnapshot`] can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attribution {
+    /// The diarizer has not reached the end of the utterance.
+    NotYet,
+    /// It has, and there is no clear answer.
+    Unclear,
+    Speaker(u32),
+}
+
+impl DiarSnapshot {
+    fn attribute(&self, start_ms: u64, end_ms: u64) -> Attribution {
+        // A partial view can name whoever spoke first, not whoever spoke most.
+        if self.covered_ms < end_ms {
+            return Attribution::NotYet;
+        }
+        let missed_some = self
+            .gaps
+            .iter()
+            .any(|&(from, to)| overlap_ms(start_ms, end_ms, from, to) > 0);
+        if missed_some {
+            return Attribution::Unclear;
+        }
+        match assign_speaker_for_interval(start_ms, end_ms, &self.segments) {
+            Some(speaker) => Attribution::Speaker(speaker),
+            None => Attribution::Unclear,
+        }
+    }
+}
+
+fn samples_to_ms(samples: u64) -> u64 {
+    samples / 16
+}
+
+/// Write queued audio to the sidecar, with silence in place of dropped audio.
+/// Returns the samples written, silence included.
+fn write_feed(
+    chunks: impl IntoIterator<Item = FeedChunk>,
+    out: &mut impl Write,
+    state: &Mutex<DiarSnapshot>,
+) -> u64 {
+    fn write_frame(out: &mut impl Write, samples: &[f32]) -> std::io::Result<()> {
+        let byte_len = u32::try_from(samples.len() * 4).map_err(std::io::Error::other)?;
+        let mut frame = Vec::with_capacity(4 + samples.len() * 4);
+        frame.extend_from_slice(&byte_len.to_le_bytes());
+        for s in samples {
+            frame.extend_from_slice(&s.to_le_bytes());
+        }
+        out.write_all(&frame)?;
+        out.flush()
+    }
+
+    let mut written = 0u64;
+    for chunk in chunks {
+        if chunk.skipped_before > 0 {
+            // Before the silence goes out, so no snapshot covers it unmarked.
+            add_gap(state, written, chunk.skipped_before);
+        }
+        let mut silence = chunk.skipped_before;
+        while silence > 0 {
+            let n = silence.min(SILENCE_FRAME_SAMPLES as u64);
+            if write_frame(out, &[0.0; SILENCE_FRAME_SAMPLES][..n as usize]).is_err() {
+                return written;
+            }
+            silence -= n;
+            written += n;
+        }
+        if write_frame(out, &chunk.samples).is_err() {
+            return written;
+        }
+        written += chunk.samples.len() as u64;
+    }
+    written
+}
+
+fn add_gap(state: &Mutex<DiarSnapshot>, start_sample: u64, samples: u64) {
+    if let Ok(mut state) = state.lock() {
+        let end = (start_sample + samples).div_ceil(16);
+        state.gaps.push((samples_to_ms(start_sample), end));
+    }
+}
+
 /// A running diarization sidecar process plus bounded non-blocking feeder and
 /// background reader threads. Drop kills and reaps the child; `finish` closes
 /// stdin, waits up to [`FINISH_TIMEOUT`] for flush, and returns all segments.
 pub struct StreamingDiarizeSidecar {
     child: Child,
-    feed_tx: Option<Sender<Vec<f32>>>,
-    feeder: Option<JoinHandle<()>>,
+    feed: Option<StreamingDiarizeFeeder>,
+    feeder: Option<JoinHandle<u64>>,
     reader: Option<JoinHandle<()>>,
-    segments: Arc<Mutex<Vec<DiarSegment>>>,
+    state: Arc<Mutex<DiarSnapshot>>,
     dropped_chunks: Arc<AtomicU64>,
-    disconnected: Arc<AtomicBool>,
-    max_emitted_end_ms: Arc<AtomicU64>,
+    skipped_samples: Arc<AtomicU64>,
     ready_latency_ms: Arc<AtomicU64>,
 }
 
@@ -259,36 +372,16 @@ impl StreamingDiarizeSidecar {
             .take()
             .ok_or_else(|| std::io::Error::other("sidecar stdout not piped"))?;
 
-        let (feed_tx, feed_rx) = bounded::<Vec<f32>>(FEED_QUEUE_CAPACITY);
+        let state = Arc::new(Mutex::new(DiarSnapshot::default()));
+        let (feed_tx, feed_rx) = bounded::<FeedChunk>(FEED_QUEUE_CAPACITY);
+        let feed_state = Arc::clone(&state);
+        // When this returns it drops `stdin`, which tells the sidecar to flush
+        // and exit.
         let feeder = std::thread::Builder::new()
             .name("live-diarize-feeder".into())
-            .spawn(move || {
-                while let Ok(samples) = feed_rx.recv() {
-                    if samples.is_empty() {
-                        continue;
-                    }
-                    let Ok(byte_len) = u32::try_from(samples.len().saturating_mul(4)) else {
-                        continue;
-                    };
-                    let mut frame = Vec::with_capacity(4 + byte_len as usize);
-                    frame.extend_from_slice(&byte_len.to_le_bytes());
-                    for s in samples {
-                        frame.extend_from_slice(&s.to_le_bytes());
-                    }
-                    if stdin.write_all(&frame).is_err() {
-                        break;
-                    }
-                    if stdin.flush().is_err() {
-                        break;
-                    }
-                }
-                // Dropping `stdin` closes the pipe -> signals sidecar to flush + exit.
-            })?;
+            .spawn(move || write_feed(feed_rx, &mut stdin, &feed_state))?;
 
-        let segments = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&segments);
-        let max_emitted_end_ms = Arc::new(AtomicU64::new(0));
-        let max_end_sink = Arc::clone(&max_emitted_end_ms);
+        let sink = Arc::clone(&state);
         let ready_latency_ms = Arc::new(AtomicU64::new(0));
         let latency_sink = Arc::clone(&ready_latency_ms);
 
@@ -298,6 +391,8 @@ impl StreamingDiarizeSidecar {
             .name("live-diarize-reader".into())
             .spawn(move || {
                 let buf = BufReader::new(stdout);
+                // An older sidecar only shows how far it got by its segments.
+                let mut reports_progress = false;
                 for line in buf.lines() {
                     let Ok(line) = line else { break };
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -305,6 +400,10 @@ impl StreamingDiarizeSidecar {
                     };
                     if let Some(ev) = v.get("event").and_then(serde_json::Value::as_str) {
                         if ev == "ready" {
+                            reports_progress = v
+                                .get("progress")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
                             if let Some(lat_s) =
                                 v.get("latency_s").and_then(serde_json::Value::as_f64)
                             {
@@ -314,6 +413,17 @@ impl StreamingDiarizeSidecar {
                                 }
                             }
                         }
+                        let covered = match ev {
+                            "progress" => v
+                                .get("processed_ms")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0),
+                            "flush_done" => u64::MAX,
+                            _ => 0,
+                        };
+                        if let Ok(mut state) = sink.lock() {
+                            state.covered_ms = state.covered_ms.max(covered);
+                        }
                         continue;
                     }
                     if let (Some(s), Some(e), Some(sp)) = (
@@ -321,27 +431,35 @@ impl StreamingDiarizeSidecar {
                         v.get("end_ms").and_then(serde_json::Value::as_u64),
                         v.get("speaker").and_then(serde_json::Value::as_u64),
                     ) {
-                        max_end_sink.fetch_max(e, Ordering::Relaxed);
-                        if let Ok(mut g) = sink.lock() {
-                            g.push(DiarSegment {
+                        if let Ok(mut state) = sink.lock() {
+                            state.segments.push(DiarSegment {
                                 start_ms: s,
                                 end_ms: e,
                                 speaker: sp as u32,
                             });
+                            if !reports_progress {
+                                state.covered_ms = state.covered_ms.max(e);
+                            }
                         }
                     }
                 }
             })?;
 
+        let dropped_chunks = Arc::new(AtomicU64::new(0));
+        let skipped_samples = Arc::new(AtomicU64::new(0));
         Ok(Self {
             child,
-            feed_tx: Some(feed_tx),
+            feed: Some(StreamingDiarizeFeeder {
+                tx: feed_tx,
+                dropped_chunks: Arc::clone(&dropped_chunks),
+                skipped_samples: Arc::clone(&skipped_samples),
+                disconnected: Arc::new(AtomicBool::new(false)),
+            }),
             feeder: Some(feeder),
             reader: Some(reader),
-            segments,
-            dropped_chunks: Arc::new(AtomicU64::new(0)),
-            disconnected: Arc::new(AtomicBool::new(false)),
-            max_emitted_end_ms,
+            state,
+            dropped_chunks,
+            skipped_samples,
             ready_latency_ms,
         })
     }
@@ -349,35 +467,14 @@ impl StreamingDiarizeSidecar {
     /// Return a lock-free, cloneable feeder handle so a capture/audio thread
     /// can push PCM chunks without locking the owner of the sidecar.
     pub fn feeder_handle(&self) -> Option<StreamingDiarizeFeeder> {
-        self.feed_tx.as_ref().map(|tx| StreamingDiarizeFeeder {
-            tx: tx.clone(),
-            dropped_chunks: Arc::clone(&self.dropped_chunks),
-            disconnected: Arc::clone(&self.disconnected),
-        })
+        self.feed.clone()
     }
 
-    /// Best-effort non-blocking feed of 16 kHz mono f32 PCM.
-    ///
-    /// RFC 0004 failure-isolation invariant: this NEVER blocks the caller. If
-    /// the sidecar falls behind and the bounded queue fills, the chunk is
-    /// dropped and counted; if the sidecar has exited, feeding becomes a no-op
-    /// so diarization failure never degrades recording or live transcription.
+    /// Feed audio from the thread that owns the sidecar. Never blocks: see
+    /// [`StreamingDiarizeFeeder::feed_audio`].
     pub fn feed_audio(&mut self, samples: &[f32]) {
-        if samples.is_empty() || self.disconnected.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(tx) = self.feed_tx.as_ref() else {
-            return;
-        };
-        match tx.try_send(samples.to_vec()) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                self.dropped_chunks.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.disconnected.store(true, Ordering::Relaxed);
-                self.feed_tx = None;
-            }
+        if let Some(feed) = &self.feed {
+            feed.feed_audio(samples);
         }
     }
 
@@ -392,26 +489,22 @@ impl StreamingDiarizeSidecar {
         self.ready_latency_ms.load(Ordering::Relaxed)
     }
 
-    /// Highest segment `end_ms` emitted by the sidecar so far.
-    pub fn max_emitted_end_ms(&self) -> u64 {
-        self.max_emitted_end_ms.load(Ordering::Relaxed)
-    }
-
-    /// Snapshot of segments collected so far (diarization lags real time by
-    /// roughly the model's latency, e.g. ~1.04 s for Sortformer v2.1-LL).
-    pub fn segments(&self) -> Vec<DiarSegment> {
-        self.segments.lock().map(|g| g.clone()).unwrap_or_default()
+    /// What the sidecar has reported so far (it lags real time by roughly the
+    /// model's latency, e.g. ~1.04 s for Sortformer v2.1-LL).
+    pub fn snapshot(&self) -> DiarSnapshot {
+        self.state.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Close stdin (signals the sidecar to flush + exit), wait up to
-    /// [`FINISH_TIMEOUT`], and return all segments including the flushed tail.
-    pub fn finish(self) -> Vec<DiarSegment> {
+    /// [`FINISH_TIMEOUT`], and return everything including the flushed tail. If
+    /// the sidecar did not get that far, `covered_ms` says where it stopped.
+    pub fn finish(self) -> DiarSnapshot {
         self.finish_with_timeout(FINISH_TIMEOUT)
     }
 
-    fn finish_with_timeout(mut self, timeout: Duration) -> Vec<DiarSegment> {
+    fn finish_with_timeout(mut self, timeout: Duration) -> DiarSnapshot {
         // Closing the channel lets the feeder drain queued chunks and drop ChildStdin.
-        self.feed_tx = None;
+        self.feed = None;
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         loop {
@@ -434,19 +527,25 @@ impl StreamingDiarizeSidecar {
         // blocks `minutes stop` past `timeout`.
         if !timed_out {
             if let Some(feeder) = self.feeder.take() {
-                let _ = feeder.join();
+                if let Ok(written) = feeder.join() {
+                    // Audio dropped at the very end, with no chunk after it.
+                    let skipped = self.skipped_samples.load(Ordering::Relaxed);
+                    if skipped > 0 {
+                        add_gap(&self.state, written, skipped);
+                    }
+                }
             }
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
         }
-        self.segments()
+        self.snapshot()
     }
 }
 
 impl Drop for StreamingDiarizeSidecar {
     fn drop(&mut self) {
-        self.feed_tx = None;
+        self.feed = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -523,6 +622,9 @@ struct PendingUtterance {
     end_ms: u64,
     offset_ms: u64,
     duration_ms: u64,
+    /// The line already has this voiceprint name, which is waiting to be bound
+    /// to a slot.
+    voiceprint: Option<String>,
 }
 
 /// Delayed speaker assignment resolved after the utterance line was written.
@@ -557,33 +659,52 @@ impl LiveSpeakerTracker {
 
     /// Record a high-confidence voiceprint name for the utterance covering
     /// `[start_ms, end_ms)`. If Sortformer has an unambiguous dominant slot on
-    /// that interval, bind the slot to `name`. If a different name later claims
-    /// the same slot, mark the slot conflicted and fall back to `SPEAKER_N`
-    /// ("a wrong rewrite is worse than none").
+    /// that interval, bind the slot to `name`, now or once it has covered the
+    /// utterance. If a different name later claims the same slot, mark the slot
+    /// conflicted and fall back to `SPEAKER_N` ("a wrong rewrite is worse than
+    /// none").
     pub fn bind_voiceprint_name(
         &mut self,
         start_ms: u64,
         end_ms: u64,
         name: &str,
-        segments: &[DiarSegment],
+        diarized: &DiarSnapshot,
     ) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        let name = name.trim();
+        if name.is_empty() {
             return;
         }
-        let Some(slot) = assign_speaker_for_interval(start_ms, end_ms, segments) else {
-            return;
+        match diarized.attribute(start_ms, end_ms) {
+            Attribution::Speaker(slot) => self.bind_slot(slot, name),
+            Attribution::Unclear => {}
+            Attribution::NotYet => self.queue(PendingUtterance {
+                line: 0,
+                start_ms,
+                end_ms,
+                offset_ms: 0,
+                duration_ms: 0,
+                voiceprint: Some(name.to_string()),
+            }),
+        }
+    }
+
+    fn bind_slot(&mut self, slot: u32, name: &str) {
+        let binding = match self.slot_names.get(&slot) {
+            None => SlotBinding::Named(name.to_string()),
+            Some(SlotBinding::Named(existing)) if existing == name => return,
+            Some(_) => SlotBinding::Conflicted,
         };
-        match self.slot_names.get(&slot) {
-            None => {
-                self.slot_names
-                    .insert(slot, SlotBinding::Named(trimmed.to_string()));
-            }
-            Some(SlotBinding::Named(existing)) if existing == trimmed => {}
-            Some(SlotBinding::Named(_)) | Some(SlotBinding::Conflicted) => {
-                self.slot_names.insert(slot, SlotBinding::Conflicted);
-            }
+        self.slot_names.insert(slot, binding);
+    }
+
+    fn queue(&mut self, utterance: PendingUtterance) {
+        if utterance.end_ms <= utterance.start_ms {
+            return;
         }
+        if self.pending.len() >= MAX_PENDING_BACKFILLS {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(utterance);
     }
 
     /// Resolve the display label for a Sortformer speaker slot: the bound
@@ -595,7 +716,7 @@ impl LiveSpeakerTracker {
         }
     }
 
-    /// Resolve speaker inline if segments already cover `[start_ms, end_ms)`.
+    /// Resolve speaker inline if the diarizer has covered `[start_ms, end_ms)`.
     /// Otherwise queue the utterance for delayed backfill and return `None`.
     pub fn resolve_or_queue(
         &mut self,
@@ -604,52 +725,42 @@ impl LiveSpeakerTracker {
         end_ms: u64,
         offset_ms: u64,
         duration_ms: u64,
-        segments: &[DiarSegment],
+        diarized: &DiarSnapshot,
     ) -> Option<String> {
-        if let Some(spk) = assign_speaker_for_interval(start_ms, end_ms, segments) {
-            return Some(self.label_for_slot(spk));
-        }
-        if end_ms > start_ms {
-            if self.pending.len() >= MAX_PENDING_BACKFILLS {
-                self.pending.pop_front();
+        match diarized.attribute(start_ms, end_ms) {
+            Attribution::Speaker(slot) => Some(self.label_for_slot(slot)),
+            Attribution::Unclear => None,
+            Attribution::NotYet => {
+                self.queue(PendingUtterance {
+                    line,
+                    start_ms,
+                    end_ms,
+                    offset_ms,
+                    duration_ms,
+                    voiceprint: None,
+                });
+                None
             }
-            self.pending.push_back(PendingUtterance {
-                line,
-                start_ms,
-                end_ms,
-                offset_ms,
-                duration_ms,
-            });
         }
-        None
     }
 
-    /// Check queued utterances against the latest segment snapshot and return
-    /// any newly resolved speaker assignments. Set `final_flush = true` at
-    /// session end after `StreamingDiarizeSidecar::finish()`.
-    pub fn drain_backfills(
-        &mut self,
-        segments: &[DiarSegment],
-        max_emitted_end_ms: u64,
-        final_flush: bool,
-    ) -> Vec<BackfilledSpeaker> {
+    /// Settle the queued utterances that `diarized` now covers, and return the
+    /// speaker assignments among them. The rest stay queued.
+    pub fn drain_backfills(&mut self, diarized: &DiarSnapshot) -> Vec<BackfilledSpeaker> {
         let mut resolved = Vec::new();
-        let mut remaining = VecDeque::with_capacity(self.pending.len());
-        while let Some(u) = self.pending.pop_front() {
-            if let Some(spk) = assign_speaker_for_interval(u.start_ms, u.end_ms, segments) {
-                resolved.push(BackfilledSpeaker {
+        for u in std::mem::take(&mut self.pending) {
+            match (diarized.attribute(u.start_ms, u.end_ms), &u.voiceprint) {
+                (Attribution::NotYet, _) => self.pending.push_back(u),
+                (Attribution::Unclear, _) => {}
+                (Attribution::Speaker(slot), Some(name)) => self.bind_slot(slot, name),
+                (Attribution::Speaker(slot), None) => resolved.push(BackfilledSpeaker {
                     line: u.line,
-                    speaker: self.label_for_slot(spk),
+                    speaker: self.label_for_slot(slot),
                     offset_ms: u.offset_ms,
                     duration_ms: u.duration_ms,
-                });
-            } else if !final_flush
-                && max_emitted_end_ms < u.end_ms.saturating_add(BACKFILL_EXPIRY_LAG_MS)
-            {
-                remaining.push_back(u);
+                }),
             }
         }
-        self.pending = remaining;
         resolved
     }
 
@@ -674,6 +785,15 @@ mod tests {
             start_ms,
             end_ms,
             speaker,
+        }
+    }
+
+    /// A snapshot that has covered everything up to its last segment.
+    fn heard(segments: &[DiarSegment]) -> DiarSnapshot {
+        DiarSnapshot {
+            segments: segments.to_vec(),
+            covered_ms: segments.iter().map(|s| s.end_ms).max().unwrap_or(0),
+            gaps: Vec::new(),
         }
     }
 
@@ -728,18 +848,21 @@ mod tests {
     fn tracker_resolves_inline_and_backfills_delayed_lines() {
         let mut tracker = LiveSpeakerTracker::new();
         // Line 1 finalized before Sortformer emits -> queued.
-        assert_eq!(tracker.resolve_or_queue(1, 0, 2000, 2100, 2000, &[]), None);
+        assert_eq!(
+            tracker.resolve_or_queue(1, 0, 2000, 2100, 2000, &heard(&[])),
+            None
+        );
         assert_eq!(tracker.pending_len(), 1);
 
         // Sortformer catches up past 4s.
-        let segs = [seg(100, 2100, 0), seg(2400, 4200, 2)];
+        let segs = heard(&[seg(100, 2100, 0), seg(2400, 4200, 2)]);
         // Line 2 resolves inline immediately.
         assert_eq!(
             tracker.resolve_or_queue(2, 2400, 4100, 4200, 1700, &segs),
             Some("SPEAKER_3".into())
         );
         // Line 1 drains cleanly as a backfill.
-        let backfills = tracker.drain_backfills(&segs, 4200, false);
+        let backfills = tracker.drain_backfills(&segs);
         assert_eq!(
             backfills,
             vec![BackfilledSpeaker {
@@ -755,7 +878,7 @@ mod tests {
     #[test]
     fn tracker_binds_voiceprint_name_and_abstains_on_conflict() {
         let mut tracker = LiveSpeakerTracker::new();
-        let segs = [seg(0, 3000, 0), seg(3200, 5000, 1)];
+        let segs = heard(&[seg(0, 3000, 0), seg(3200, 5000, 1)]);
         // Bind slot 0 to Mat from a voiceprint-identified utterance.
         tracker.bind_voiceprint_name(0, 3000, "Mat", &segs);
         assert_eq!(
@@ -817,10 +940,112 @@ mod tests {
 
         let mut sidecar = StreamingDiarizeSidecar::spawn(&script, &fake_model).unwrap();
         sidecar.feed_audio(&vec![0.1f32; 1600]);
-        let segs = sidecar.finish();
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0], seg(100, 1900, 0));
-        assert_eq!(segs[1], seg(2200, 3800, 1));
+        let done = sidecar.finish();
+        assert_eq!(done.segments, [seg(100, 1900, 0), seg(2200, 3800, 1)]);
+        assert_eq!(done.covered_ms, u64::MAX, "flushed to the end");
+        assert!(done.gaps.is_empty());
+    }
+
+    #[test]
+    fn a_label_waits_until_the_diarizer_has_heard_the_whole_utterance() {
+        let mut tracker = LiveSpeakerTracker::new();
+        // Speaker 0 finishes a word, then speaker 1 says the rest. After the
+        // first stride only speaker 0 is known.
+        let early = heard(&[seg(900, 1200, 0)]);
+        assert_eq!(tracker.resolve_or_queue(1, 1000, 4000, 0, 0, &early), None);
+        assert!(tracker.drain_backfills(&early).is_empty());
+
+        let later = heard(&[seg(900, 1200, 0), seg(1200, 4100, 1)]);
+        let backfills = tracker.drain_backfills(&later);
+        assert_eq!(backfills.len(), 1);
+        assert_eq!(backfills[0].speaker, "SPEAKER_2");
+    }
+
+    #[test]
+    fn a_voiceprint_name_waits_for_coverage_before_it_claims_a_slot() {
+        let mut tracker = LiveSpeakerTracker::new();
+        let early = heard(&[seg(900, 1200, 0)]);
+        tracker.bind_voiceprint_name(1000, 4000, "Mat", &early);
+        assert_eq!(tracker.label_for_slot(0), "SPEAKER_1");
+
+        let later = heard(&[seg(900, 1200, 0), seg(1200, 4100, 1)]);
+        assert!(tracker.drain_backfills(&later).is_empty(), "already named");
+        assert_eq!(tracker.label_for_slot(0), "SPEAKER_1");
+        assert_eq!(tracker.label_for_slot(1), "Mat");
+    }
+
+    #[test]
+    fn silence_after_an_utterance_counts_as_covered_with_progress() {
+        let mut tracker = LiveSpeakerTracker::new();
+        let mut snapshot = heard(&[seg(0, 1800, 0)]);
+        assert_eq!(tracker.resolve_or_queue(1, 0, 2000, 0, 0, &snapshot), None);
+        snapshot.covered_ms = 2400;
+        assert_eq!(tracker.drain_backfills(&snapshot).len(), 1);
+        // Covered and nobody spoke: settled, not kept forever.
+        assert_eq!(
+            tracker.resolve_or_queue(2, 2000, 2400, 0, 0, &snapshot),
+            None
+        );
+        assert_eq!(tracker.pending_len(), 0);
+    }
+
+    #[test]
+    fn an_utterance_with_dropped_audio_gets_no_speaker_and_binds_no_name() {
+        let mut tracker = LiveSpeakerTracker::new();
+        let mut snapshot = heard(&[seg(0, 2000, 0), seg(5000, 8000, 1)]);
+        snapshot.gaps.push((2000, 5000));
+        tracker.bind_voiceprint_name(1000, 4000, "Mat", &snapshot);
+        assert_eq!(tracker.label_for_slot(0), "SPEAKER_1");
+        assert_eq!(
+            tracker.resolve_or_queue(1, 1000, 4000, 0, 0, &snapshot),
+            None
+        );
+        assert_eq!(
+            tracker.resolve_or_queue(2, 5500, 7000, 0, 0, &snapshot),
+            Some("SPEAKER_2".into())
+        );
+    }
+
+    #[test]
+    fn dropped_chunks_become_silence_so_later_audio_keeps_its_time() {
+        let (tx, rx) = bounded(2);
+        let feeder = StreamingDiarizeFeeder {
+            tx,
+            dropped_chunks: Default::default(),
+            skipped_samples: Default::default(),
+            disconnected: Default::default(),
+        };
+        // Queue two chunks, drop the next eleven, then let one more in.
+        for _ in 0..13 {
+            feeder.feed_audio(&[0.5; 1600]);
+        }
+        let mut queued: Vec<FeedChunk> = rx.try_iter().collect();
+        feeder.feed_audio(&[0.9; 1600]);
+        queued.extend(rx.try_iter());
+        assert_eq!(feeder.dropped_chunks(), 11);
+
+        let state = Mutex::new(DiarSnapshot::default());
+        let mut wire = Vec::new();
+        let written = write_feed(queued, &mut wire, &state);
+
+        let mut heard = Vec::new();
+        let mut rest = &wire[..];
+        while let Some((len, body)) = rest.split_first_chunk::<4>() {
+            let (frame, tail) = body.split_at(u32::from_le_bytes(*len) as usize);
+            assert!(frame.len() <= SILENCE_FRAME_SAMPLES * 4);
+            heard.extend(
+                frame
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+            );
+            rest = tail;
+        }
+        assert_eq!(written, 14 * 1600);
+        assert_eq!(heard.len(), 14 * 1600);
+        assert!(heard[..3200].iter().all(|s| *s == 0.5));
+        assert!(heard[3200..13 * 1600].iter().all(|s| *s == 0.0));
+        assert!(heard[13 * 1600..].iter().all(|s| *s == 0.9));
+        assert_eq!(state.into_inner().unwrap().gaps, [(200, 1300)]);
     }
 
     #[cfg(unix)]
@@ -853,8 +1078,9 @@ mod tests {
         );
 
         let t_finish = Instant::now();
-        let segs = sidecar.finish_with_timeout(Duration::from_millis(200));
-        assert!(segs.is_empty());
+        let partial = sidecar.finish_with_timeout(Duration::from_millis(200));
+        assert!(partial.segments.is_empty());
+        assert_eq!(partial.covered_ms, 0, "a killed sidecar covered nothing");
         assert!(
             t_finish.elapsed() < Duration::from_secs(2),
             "finish must bound shutdown time when sidecar wedges"

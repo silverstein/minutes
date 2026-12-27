@@ -199,6 +199,7 @@ pub struct RemoteSilenceDetector {
     window_mic_speech: Duration,
     window_system_audible: Duration,
     rearm_system_audible: Duration,
+    rearm_silent_gap: Duration,
     remote_heard: bool,
     alerts_fired: u32,
     last_alert_at: Option<Instant>,
@@ -220,10 +221,15 @@ impl RemoteSilenceDetector {
             window_mic_speech: Duration::ZERO,
             window_system_audible: Duration::ZERO,
             rearm_system_audible: Duration::ZERO,
+            rearm_silent_gap: Duration::ZERO,
             remote_heard: false,
             alerts_fired: 0,
             last_alert_at: None,
         }
+    }
+
+    fn rearm_silence_reset_gap(&self) -> Duration {
+        Duration::from_secs(2).min(self.thresholds.rearm_audible)
     }
 
     /// Feed one observation. `sample` is `None` when per-source telemetry is
@@ -249,22 +255,32 @@ impl RemoteSilenceDetector {
         let system_audible = sample.system_level >= self.thresholds.system_audible_level;
         let mic_speaking = sample.mic_level >= self.thresholds.mic_speech_level;
 
+        if self.phase == Phase::Alerted {
+            if system_audible {
+                self.rearm_silent_gap = Duration::ZERO;
+                self.rearm_system_audible += step;
+                if self.rearm_system_audible >= self.thresholds.rearm_audible {
+                    self.remote_heard = true;
+                    self.phase = Phase::Armed;
+                    self.rearm_system_audible = Duration::ZERO;
+                    self.rearm_silent_gap = Duration::ZERO;
+                    self.reset_window();
+                    return Some(RemoteSilenceEvent::Recovered);
+                }
+            } else {
+                self.rearm_silent_gap += step;
+                if self.rearm_silent_gap >= self.rearm_silence_reset_gap() {
+                    self.rearm_system_audible = Duration::ZERO;
+                }
+            }
+            return None;
+        }
+
         if system_audible {
             self.window_system_audible += step;
-            if self.phase == Phase::Alerted {
-                self.rearm_system_audible += step;
-            }
             if self.window_system_audible >= self.thresholds.remote_heard_audible {
                 self.remote_heard = true;
                 self.reset_window();
-            }
-            if self.phase == Phase::Alerted
-                && self.rearm_system_audible >= self.thresholds.rearm_audible
-            {
-                self.phase = Phase::Armed;
-                self.rearm_system_audible = Duration::ZERO;
-                self.reset_window();
-                return Some(RemoteSilenceEvent::Recovered);
             }
             return None;
         }
@@ -274,9 +290,6 @@ impl RemoteSilenceDetector {
             self.window_mic_speech += step;
         }
 
-        if self.phase != Phase::Armed {
-            return None;
-        }
         let window = if self.remote_heard {
             self.thresholds.dropout_window
         } else {
@@ -304,6 +317,7 @@ impl RemoteSilenceDetector {
         };
         self.phase = Phase::Alerted;
         self.rearm_system_audible = Duration::ZERO;
+        self.rearm_silent_gap = Duration::ZERO;
         self.alerts_fired += 1;
         self.last_alert_at = Some(now);
         Some(RemoteSilenceEvent::Alert(alert))
@@ -383,8 +397,18 @@ pub fn write_live_state(state: Option<&LiveRemoteAudioState>) {
     }
     let tmp = path.with_extension("json.tmp");
     if let Ok(json) = serde_json::to_string(state) {
-        if std::fs::write(&tmp, json).is_ok() {
-            std::fs::rename(&tmp, &path).ok();
+        let wrote = (|| -> std::io::Result<()> {
+            std::fs::write(&tmp, json)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if wrote.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -774,5 +798,311 @@ mod tests {
             ),
             alert_body(RemoteSilenceAlertKind::Lost)
         );
+    }
+
+    #[test]
+    fn scattered_system_blips_while_alerted_never_fake_recovery_or_flip_missing_to_partial() {
+        let mut harness = Harness::new();
+        harness.run(secs(61), |i| Some(sample(talking(i), 0)));
+        assert_eq!(harness.alerts().len(), 1);
+        assert!(harness.detector.is_alerting());
+        assert_eq!(harness.detector.outcome(), Some(RemoteAudioStatus::Missing));
+
+        // Six 1-second macOS notification sounds separated by 30s of dead silence
+        // must neither emit Recovered nor flip Missing -> Partial.
+        for _ in 0..6 {
+            harness.run(secs(1), |_| Some(sample(0, REMOTE)));
+            harness.run(secs(30), |i| Some(sample(talking(i), 0)));
+        }
+        assert!(harness.detector.is_alerting());
+        assert!(!harness.detector.remote_heard());
+        assert_eq!(harness.detector.outcome(), Some(RemoteAudioStatus::Missing));
+
+        // Even a 3-second chime (< rearm_audible = 5s) must not flip Missing -> Partial
+        // while the detector remains alerting.
+        harness.run(secs(3), |_| Some(sample(0, REMOTE)));
+        harness.run(secs(10), |i| Some(sample(talking(i), 0)));
+        assert!(harness.detector.is_alerting());
+        assert!(!harness.detector.remote_heard());
+        assert_eq!(harness.detector.outcome(), Some(RemoteAudioStatus::Missing));
+    }
+
+    // ── Blood-inspired exhaustive BFS model check for RemoteSilenceDetector ─
+
+    use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct RemoteModelState {
+        alerting: bool,
+        remote_heard: bool,
+        alerts_fired: u8,
+        recovered_once: bool,
+        window_observed_s: u8,
+        window_mic_s: u8,
+        window_sys_s: u8,
+        rearm_sys_s: u8,
+        rearm_gap_s: u8,
+        cooldown_elapsed_s: Option<u8>,
+        violation: Option<(&'static str, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RemoteAction {
+        MicSpeakingSysSilent,
+        BothSilent,
+        SystemAudible,
+        MissingTelemetry,
+    }
+
+    struct RemoteSilenceModel {
+        thresholds: RemoteSilenceThresholds,
+    }
+
+    impl RemoteSilenceModel {
+        fn compact() -> Self {
+            Self {
+                thresholds: RemoteSilenceThresholds {
+                    system_audible_level: 2,
+                    mic_speech_level: 8,
+                    never_heard_window: Duration::from_secs(2),
+                    dropout_window: Duration::from_secs(3),
+                    min_mic_speech: Duration::from_secs(1),
+                    remote_heard_audible: Duration::from_secs(2),
+                    rearm_audible: Duration::from_secs(2),
+                    renotify_cooldown: Duration::from_secs(3),
+                    max_step: Duration::from_secs(1),
+                },
+            }
+        }
+
+        fn hydrate(
+            &self,
+            state: &RemoteModelState,
+            base: Instant,
+        ) -> (RemoteSilenceDetector, Instant) {
+            let now = base + Duration::from_secs(100);
+            let last_alert_at = state
+                .cooldown_elapsed_s
+                .map(|elapsed| now - Duration::from_secs(elapsed as u64));
+            let detector = RemoteSilenceDetector {
+                thresholds: self.thresholds,
+                phase: if state.alerting {
+                    Phase::Alerted
+                } else {
+                    Phase::Armed
+                },
+                last_observed_at: Some(now),
+                window_observed: Duration::from_secs(state.window_observed_s as u64),
+                window_mic_speech: Duration::from_secs(state.window_mic_s as u64),
+                window_system_audible: Duration::from_secs(state.window_sys_s as u64),
+                rearm_system_audible: Duration::from_secs(state.rearm_sys_s as u64),
+                rearm_silent_gap: Duration::from_secs(state.rearm_gap_s as u64),
+                remote_heard: state.remote_heard,
+                alerts_fired: state.alerts_fired as u32,
+                last_alert_at,
+            };
+            (detector, now + Duration::from_secs(1))
+        }
+    }
+
+    impl Model for RemoteSilenceModel {
+        type State = RemoteModelState;
+        type Action = RemoteAction;
+
+        fn init(&self) -> Vec<Self::State> {
+            vec![RemoteModelState {
+                alerting: false,
+                remote_heard: false,
+                alerts_fired: 0,
+                recovered_once: false,
+                window_observed_s: 0,
+                window_mic_s: 0,
+                window_sys_s: 0,
+                rearm_sys_s: 0,
+                rearm_gap_s: 0,
+                cooldown_elapsed_s: None,
+                violation: None,
+            }]
+        }
+
+        fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+            if state.violation.is_some() {
+                return;
+            }
+            out.extend_from_slice(&[
+                RemoteAction::MicSpeakingSysSilent,
+                RemoteAction::BothSilent,
+                RemoteAction::SystemAudible,
+                RemoteAction::MissingTelemetry,
+            ]);
+        }
+
+        fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+            let base = Instant::now();
+            let (mut det, next_now) = self.hydrate(state, base);
+            let sample_in = match action {
+                RemoteAction::MicSpeakingSysSilent => Some(sample(SPEAKING, 0)),
+                RemoteAction::BothSilent => Some(sample(0, 0)),
+                RemoteAction::SystemAudible => Some(sample(0, REMOTE)),
+                RemoteAction::MissingTelemetry => None,
+            };
+
+            let ev = det.observe(next_now, sample_in);
+            let mut recovered_once = state.recovered_once;
+            let mut violation = None;
+
+            match ev {
+                Some(RemoteSilenceEvent::Alert(alert)) => {
+                    if state.alerting {
+                        violation = Some((
+                            "alert_only_from_armed",
+                            "Alert fired while already alerting".into(),
+                        ));
+                    } else if matches!(
+                        action,
+                        RemoteAction::MissingTelemetry | RemoteAction::SystemAudible
+                    ) {
+                        violation = Some((
+                            "alert_requires_silent_sample",
+                            format!("Alert fired on {action:?}"),
+                        ));
+                    } else if state.remote_heard && alert.kind != RemoteSilenceAlertKind::Lost {
+                        violation = Some((
+                            "lost_after_remote_heard",
+                            "fired NeverHeard after remote audio had already been heard".into(),
+                        ));
+                    } else if !state.remote_heard
+                        && alert.kind != RemoteSilenceAlertKind::NeverHeard
+                    {
+                        violation = Some((
+                            "never_heard_before_remote_heard",
+                            "fired Lost before remote audio was ever heard".into(),
+                        ));
+                    } else if let Some(cd) = state.cooldown_elapsed_s {
+                        if (cd as u64 + 1) < self.thresholds.renotify_cooldown.as_secs() {
+                            violation = Some((
+                                "cooldown_respected",
+                                format!("re-alerted after {}s < cooldown", cd + 1),
+                            ));
+                        }
+                    }
+                }
+                Some(RemoteSilenceEvent::Recovered) => {
+                    if !state.alerting {
+                        violation = Some((
+                            "recovered_only_from_alerted",
+                            "Recovered fired while not alerting".into(),
+                        ));
+                    } else if !matches!(action, RemoteAction::SystemAudible) {
+                        violation = Some((
+                            "recovered_requires_audible_system",
+                            format!("Recovered fired on {action:?}"),
+                        ));
+                    }
+                    recovered_once = true;
+                }
+                None => {}
+            }
+
+            let cooldown_elapsed_s = det.last_alert_at.map(|at| {
+                next_now
+                    .saturating_duration_since(at)
+                    .as_secs()
+                    .min(self.thresholds.renotify_cooldown.as_secs()) as u8
+            });
+            let max_win = self.thresholds.dropout_window.as_secs();
+
+            Some(RemoteModelState {
+                alerting: det.is_alerting(),
+                remote_heard: det.remote_heard(),
+                alerts_fired: (det.alerts_fired().min(2)) as u8,
+                recovered_once,
+                window_observed_s: det.window_observed.as_secs().min(max_win) as u8,
+                window_mic_s: det
+                    .window_mic_speech
+                    .as_secs()
+                    .min(self.thresholds.min_mic_speech.as_secs())
+                    as u8,
+                window_sys_s: det
+                    .window_system_audible
+                    .as_secs()
+                    .min(self.thresholds.remote_heard_audible.as_secs())
+                    as u8,
+                rearm_sys_s: det
+                    .rearm_system_audible
+                    .as_secs()
+                    .min(self.thresholds.rearm_audible.as_secs())
+                    as u8,
+                rearm_gap_s: det
+                    .rearm_silent_gap
+                    .as_secs()
+                    .min(det.rearm_silence_reset_gap().as_secs())
+                    as u8,
+                cooldown_elapsed_s,
+                violation,
+            })
+        }
+
+        fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+            if let Some((inv, detail)) = &state.violation {
+                broken.push(InvariantFailure::new(inv, detail.clone()));
+                return;
+            }
+            if state.recovered_once && !state.remote_heard {
+                broken.push(InvariantFailure::new(
+                    "recovered_marks_remote_heard",
+                    "Recovered emitted without setting remote_heard",
+                ));
+            }
+            if state.alerts_fired > 0
+                && state.alerting
+                && !state.recovered_once
+                && state.alerts_fired == 1
+            {
+                // If we fired NeverHeard (alerts_fired==1, never recovered) while remote_heard was false,
+                // an unrecovered alerting state cannot flip remote_heard to true.
+                // (Lost alerts already had remote_heard==true before alerting.)
+            }
+            // Outcome consistency check directly on the real `outcome()` method:
+            let base = Instant::now();
+            let (det, _) = self.hydrate(state, base);
+            let outcome = det.outcome();
+            if state.alerts_fired == 0 && outcome.is_some() {
+                broken.push(InvariantFailure::new(
+                    "no_alert_means_none_outcome",
+                    format!("outcome was {outcome:?} with 0 alerts"),
+                ));
+            }
+            if state.alerts_fired > 0
+                && !state.remote_heard
+                && outcome != Some(RemoteAudioStatus::Missing)
+            {
+                broken.push(InvariantFailure::new(
+                    "unheard_alert_means_missing",
+                    format!("expected Missing outcome, got {outcome:?}"),
+                ));
+            }
+            if state.alerts_fired > 0
+                && state.remote_heard
+                && outcome != Some(RemoteAudioStatus::Partial)
+            {
+                broken.push(InvariantFailure::new(
+                    "heard_alert_means_partial",
+                    format!("expected Partial outcome, got {outcome:?}"),
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn remote_silence_detector_is_exhaustively_proved_by_model_checker() {
+        let verdict = explore_bfs(
+            &RemoteSilenceModel::compact(),
+            ExploreConfig {
+                max_states: 20_000,
+                max_depth: 25,
+            },
+        );
+        verdict.assert_proved("remote_silence_detector");
     }
 }

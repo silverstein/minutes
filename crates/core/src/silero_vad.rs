@@ -35,7 +35,9 @@
 // wrong panics at session.run with shape mismatch.
 // ──────────────────────────────────────────────────────────────
 
-use crate::silero_smoothing::{Smoothing, SmoothingParams, SAMPLE_RATE, WINDOW_SAMPLES};
+use crate::silero_smoothing::{
+    should_reset_quiet_state, Smoothing, SmoothingParams, SAMPLE_RATE, WINDOW_SAMPLES,
+};
 use crate::vad::{VadEngine, VadResult};
 use ndarray::{Array1, Array2, Array3};
 use ort::session::builder::GraphOptimizationLevel;
@@ -79,6 +81,12 @@ pub struct OrtSileroVad {
     /// call doesn't accumulate enough samples to run inference (e.g.
     /// final small chunk before recording stops).
     last_decision: crate::silero_smoothing::SmoothedDecision,
+    /// Consecutive confirmed non-triggered windows since the last LSTM
+    /// state refresh. Once this reaches `SILENCE_STATE_RESET_WINDOWS`,
+    /// `self.state` is zeroed to prevent long-session drift.
+    quiet_windows_since_reset: usize,
+    /// Number of periodic quiet LSTM state refreshes performed.
+    quiet_state_resets: u64,
     /// Sticky failure flag. Once set, `is_healthy` returns false; the
     /// dispatcher must replace the engine. See trait docs.
     failed: bool,
@@ -134,6 +142,8 @@ impl OrtSileroVad {
                 speaking: false,
                 silence_ms: 0,
             },
+            quiet_windows_since_reset: 0,
+            quiet_state_resets: 0,
             failed: false,
         };
 
@@ -221,7 +231,20 @@ impl OrtSileroVad {
             self.carry[i] = chunk[WINDOW_SAMPLES - CARRY_SAMPLES + i];
         }
 
-        Ok(self.smoothing.feed(prob))
+        let decision = self.smoothing.feed(prob);
+        if should_reset_quiet_state(
+            self.smoothing.is_triggered(),
+            &mut self.quiet_windows_since_reset,
+        ) {
+            // Refresh recurrent LSTM hidden/cell state during confirmed
+            // post-hangover silence to prevent long-session drift while
+            // keeping the 64-sample acoustic carry continuous and leaving
+            // smoothing's silence_ms and current_sample counters intact.
+            self.state.fill(0.0);
+            self.quiet_state_resets = self.quiet_state_resets.saturating_add(1);
+        }
+
+        Ok(decision)
     }
 
     /// Verify the ONNX session's I/O matches the shape contract this
@@ -288,6 +311,8 @@ impl OrtSileroVad {
             speaking: false,
             silence_ms: 0,
         };
+        self.quiet_windows_since_reset = 0;
+        self.quiet_state_resets = 0;
         Ok(())
     }
 
@@ -298,6 +323,11 @@ impl OrtSileroVad {
     #[cfg(test)]
     pub(crate) fn force_failed_for_test(&mut self, value: bool) {
         self.failed = value;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quiet_state_resets(&self) -> u64 {
+        self.quiet_state_resets
     }
 }
 
@@ -369,6 +399,7 @@ impl VadEngine for OrtSileroVad {
             speaking: false,
             silence_ms: 0,
         };
+        self.quiet_windows_since_reset = 0;
         debug_assert!(
             !self.failed,
             "reset called on a failed OrtSileroVad — dispatcher should replace, not reset"
@@ -466,7 +497,7 @@ mod tests {
             return;
         }
         let mut engine = OrtSileroVad::new(&path).unwrap();
-        // 2 s of zero samples, 100 ms at a time.
+        // 2 s of zero samples, 100 ms at a time (62 windows of 512 samples).
         for _ in 0..20 {
             let samples = vec![0.0_f32; 1600];
             let result = engine.process(&samples, 0.0);
@@ -475,6 +506,10 @@ mod tests {
                 "ort-silero must not detect speech in silence"
             );
         }
+        assert!(
+            engine.quiet_state_resets() >= 1,
+            "sustained silence must trigger periodic LSTM state refresh"
+        );
     }
 
     #[test]

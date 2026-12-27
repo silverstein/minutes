@@ -22,6 +22,7 @@
     "typescript": "^5.9.3"
   },
   "overrides": {
+    "postcss-selector-parser": "^7.1.8",
     "semver": "^7.8.6",
     "ws": "^8.23.0",
     "zod": "4.6.7"

@@ -7,13 +7,17 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 /// Ceiling for loading the model into memory (cold start of a multi-GB model).
 const PREWARM_MIN_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long Ollama keeps the model resident after prewarm.
 const PREWARM_KEEP_ALIVE: &str = "30m";
+/// Poll interval while waiting for the next streamed frame so `CancelToken`
+/// stops an in-flight Ollama request promptly even when the server stalls
+/// before headers or between NDJSON lines.
+const STREAM_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
@@ -200,13 +204,75 @@ impl OllamaAdapter {
 
     /// Stream `/api/chat` NDJSON, forwarding each content delta to `on_chunk`.
     ///
-    /// Cancellation is cooperative between frames. The HTTP timeout remains a
-    /// hard upper bound when a server accepts the connection but stops sending.
+    /// Cancellation is polled at [`STREAM_CANCEL_POLL_INTERVAL`] even when
+    /// Ollama stalls before headers or between NDJSON frames, so stopping Coach
+    /// returns promptly instead of blocking until the full HTTP timeout elapses.
     pub fn stream_chat(
         &self,
         request: &OllamaStreamRequest,
         cancel: &CancelToken,
         mut on_chunk: impl FnMut(&str),
+    ) -> Result<OllamaStreamResult, OllamaError> {
+        if cancel.is_cancelled() {
+            return Err(OllamaError::Cancelled);
+        }
+
+        enum StreamMsg {
+            Chunk(String),
+            Done(Result<OllamaStreamResult, OllamaError>),
+        }
+
+        let adapter = self.clone();
+        let request = request.clone();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel::<StreamMsg>();
+
+        std::thread::Builder::new()
+            .name("minutes-ollama-stream".into())
+            .spawn(move || {
+                let result = adapter.stream_chat_blocking(&request, &worker_cancel, |chunk| {
+                    tx.send(StreamMsg::Chunk(chunk.to_string())).is_ok()
+                });
+                let _ = tx.send(StreamMsg::Done(result));
+            })
+            .map_err(|error| OllamaError::Transport(format!("spawn stream worker: {error}")))?;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(OllamaError::Cancelled);
+            }
+            match rx.recv_timeout(STREAM_CANCEL_POLL_INTERVAL) {
+                Ok(StreamMsg::Chunk(text)) => {
+                    if cancel.is_cancelled() {
+                        return Err(OllamaError::Cancelled);
+                    }
+                    on_chunk(&text);
+                }
+                Ok(StreamMsg::Done(result)) => {
+                    if cancel.is_cancelled() {
+                        return Err(OllamaError::Cancelled);
+                    }
+                    return result;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return if cancel.is_cancelled() {
+                        Err(OllamaError::Cancelled)
+                    } else {
+                        Err(OllamaError::StreamRead(
+                            "Ollama stream worker exited unexpectedly".into(),
+                        ))
+                    };
+                }
+            }
+        }
+    }
+
+    fn stream_chat_blocking(
+        &self,
+        request: &OllamaStreamRequest,
+        cancel: &CancelToken,
+        mut on_chunk: impl FnMut(&str) -> bool,
     ) -> Result<OllamaStreamResult, OllamaError> {
         if cancel.is_cancelled() {
             return Err(OllamaError::Cancelled);
@@ -234,6 +300,10 @@ impl OllamaAdapter {
             .header("Content-Type", "application/json")
             .send_json(&body)
             .map_err(|error| OllamaError::Transport(error.to_string()))?;
+
+        if cancel.is_cancelled() {
+            return Err(OllamaError::Cancelled);
+        }
 
         if response.status().as_u16() >= 400 {
             return Err(OllamaError::Http {
@@ -271,7 +341,9 @@ impl OllamaAdapter {
                     }
                     full_response.push_str(text);
                     chunks += 1;
-                    on_chunk(text);
+                    if !on_chunk(text) {
+                        return Err(OllamaError::Cancelled);
+                    }
                 }
             }
         }
@@ -394,5 +466,88 @@ mod tests {
         assert_eq!(request_json["stream"], true);
         assert_eq!(request_json["think"], false);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn adapter_cancels_promptly_between_stalled_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut buffer = [0_u8; 1024];
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    return;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+                if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            while bytes.len() < header_end + content_length {
+                let mut buffer = [0_u8; 1024];
+                let count = stream.read(&mut buffer).unwrap();
+                if count == 0 {
+                    return;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+
+            // Send HTTP headers + one chunk, then stall without closing.
+            let first_chunk = "{\"message\":{\"content\":\"hel\"},\"done\":false}\n";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                first_chunk.len(),
+                first_chunk
+            );
+            let _ = stream.flush();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let adapter = OllamaAdapter::new(
+            format!("http://{address}"),
+            "llama3.2",
+            Duration::from_secs(10),
+        );
+        let request = OllamaStreamRequest::chat(vec![OllamaChatMessage::new("user", "hello")]);
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let started = std::time::Instant::now();
+        let mut received = Vec::new();
+
+        let err = adapter
+            .stream_chat(&request, &cancel, |chunk| {
+                received.push(chunk.to_string());
+                cancel_trigger.cancel();
+            })
+            .unwrap_err();
+
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        let _ = server.join();
+
+        assert!(matches!(err, OllamaError::Cancelled), "got {err:?}");
+        assert_eq!(received, ["hel"]);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation must not block on the 10s HTTP timeout (took {elapsed:?})"
+        );
     }
 }

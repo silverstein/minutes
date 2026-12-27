@@ -57,7 +57,8 @@ const MAX_WIKI_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CITATIONS_PER_FILE: usize = 1_000;
 /// Maximum directory depth scanned under the meetings corpus root.
 const MAX_MEETINGS_SCAN_DEPTH: usize = 4;
-/// Maximum authorized meetings indexed from the meetings corpus root.
+/// Maximum authorized meetings indexed from the meetings corpus root, newest
+/// first.
 const MAX_MEETINGS_INDEXED: usize = 4_000;
 /// Grace window beyond meeting duration before flagging `TimestampOutOfRange`.
 const TIMESTAMP_TOLERANCE_SECS: f64 = 10.0;
@@ -253,7 +254,9 @@ struct ExtractedCitation<'a> {
     malformed_timestamp: Option<String>,
     speaker: Option<String>,
     revision_prefix: Option<String>,
-    quote: Option<String>,
+    quotes: &'a [String],
+    /// Every citation on the line, this one included.
+    same_line: &'a [OwnedCitation],
     /// Prose portion of the line with citation syntax stripped (borrowed or
     /// lazily referenced via the line's single stripped text).
     line_prose: &'a str,
@@ -325,7 +328,7 @@ pub fn lint_wiki_in(
         }
     }
 
-    let index = build_meeting_index(&canonical_meetings);
+    let index = build_meeting_index(&canonical_meetings, MAX_MEETINGS_INDEXED);
     let superseded_by_path = index_superseded_decisions(consistency);
     let stale_by_path = index_stale_commitments(consistency);
 
@@ -399,7 +402,8 @@ pub fn lint_wiki_in(
         if file_truncated {
             scan_truncated = true;
         }
-        for citation in citations {
+        let by_line = citations.chunk_by(|a, b| a.line == b.line);
+        for (citation, same_line) in by_line.flat_map(|line| line.iter().map(move |c| (c, line))) {
             citations_found += 1;
             let prose = line_proses
                 .get(citation.line.saturating_sub(1))
@@ -407,12 +411,13 @@ pub fn lint_wiki_in(
                 .unwrap_or("");
             let cited = ExtractedCitation {
                 line: citation.line,
-                target: citation.target,
+                target: citation.target.clone(),
                 timestamp_seconds: citation.timestamp_seconds,
-                malformed_timestamp: citation.malformed_timestamp,
-                speaker: citation.speaker,
-                revision_prefix: citation.revision_prefix,
-                quote: citation.quote,
+                malformed_timestamp: citation.malformed_timestamp.clone(),
+                speaker: citation.speaker.clone(),
+                revision_prefix: citation.revision_prefix.clone(),
+                quotes: &citation.quotes,
+                same_line,
                 line_prose: prose,
             };
             let before = findings.len();
@@ -510,10 +515,24 @@ fn should_skip_wiki_entry(
     false
 }
 
-fn build_meeting_index(canonical_meetings: &Path) -> MeetingCorpusIndex {
+/// The day a meeting file is from: the date its name starts with, as Minutes
+/// names them, or else the day it was last changed.
+fn meeting_file_day(entry: &walkdir::DirEntry) -> Option<chrono::NaiveDate> {
+    let from_name = entry
+        .file_name()
+        .to_str()
+        .and_then(|name| name.get(..10))
+        .and_then(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok());
+    from_name.or_else(|| {
+        let modified = entry.metadata().ok()?.modified().ok()?;
+        Some(chrono::DateTime::<chrono::Local>::from(modified).date_naive())
+    })
+}
+
+fn build_meeting_index(canonical_meetings: &Path, max_meetings: usize) -> MeetingCorpusIndex {
     let mut index = MeetingCorpusIndex::default();
 
-    for entry in WalkDir::new(canonical_meetings)
+    let mut files: Vec<_> = WalkDir::new(canonical_meetings)
         .follow_links(false)
         .max_depth(MAX_MEETINGS_SCAN_DEPTH)
         .sort_by_file_name()
@@ -534,22 +553,21 @@ fn build_meeting_index(canonical_meetings: &Path) -> MeetingCorpusIndex {
             }
             true
         })
-    {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
-            continue;
-        }
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        })
+        .collect();
+    // Past the limit, the oldest meetings are the ones to leave out.
+    files.sort_by_cached_key(|entry| std::cmp::Reverse(meeting_file_day(entry)));
 
+    for entry in files {
+        let path = entry.path();
         let Ok(snapshot) = read_bound_utf8_file(canonical_meetings, path) else {
             continue;
         };
@@ -569,7 +587,7 @@ fn build_meeting_index(canonical_meetings: &Path) -> MeetingCorpusIndex {
 
         // Only count authorized meetings toward the index ceiling so excluded
         // restricted files cannot create an aggregate scan-limit side channel.
-        if index.meetings.len() >= MAX_MEETINGS_INDEXED {
+        if index.meetings.len() >= max_meetings {
             index.truncated = true;
             break;
         }
@@ -718,6 +736,25 @@ fn verify_citation(
             });
             return;
         }
+        LookupResult::Missing if index.truncated => {
+            // It may be one of the older meetings that were left out.
+            findings.push(WikiLintFinding {
+                severity: WikiLintSeverity::Warning,
+                kind: WikiLintKind::MissingSource,
+                wiki_file: rel_wiki.to_path_buf(),
+                line: citation.line,
+                target_slug: citation.target.clone(),
+                timestamp_seconds: citation.timestamp_seconds,
+                detail: format!(
+                    "cited meeting '{}' is not among the {} newest meetings, which is as many as one check reads; it was not verified",
+                    citation.target,
+                    index.meetings.len()
+                ),
+                remediation: Some(format!("Verify `{}` with `minutes list`", citation.target)),
+                superseded_by: None,
+            });
+            return;
+        }
         LookupResult::Missing => {
             findings.push(WikiLintFinding {
                 severity: WikiLintSeverity::Error,
@@ -785,7 +822,7 @@ fn verify_citation(
         });
     } else if let Some(ts) = citation.timestamp_seconds {
         if let Some(dur) = meeting.effective_duration_secs {
-            if dur > 0.0 && ts > dur + TIMESTAMP_TOLERANCE_SECS {
+            if timestamp_out_of_range(meeting, ts) {
                 timestamp_valid = false;
                 findings.push(WikiLintFinding {
                     severity: WikiLintSeverity::Error,
@@ -853,13 +890,12 @@ fn verify_citation(
         }
     }
 
-    // 4. Verbatim quote check on single-citation lines.
+    // 4. Verbatim quote check. When a line cites several meetings it is not
+    //    certain which one a quote is from, so any of them can hold it.
     if timestamp_valid {
-        if let Some(quote) = citation.quote.as_deref() {
+        for quote in citation.quotes {
             let norm_quote = normalize_prose(quote);
-            if !norm_quote.is_empty()
-                && !quote_exists_in_meeting(meeting, &norm_quote, citation.timestamp_seconds)
-            {
+            if !norm_quote.is_empty() && quote_is_missing(citation.same_line, index, &norm_quote) {
                 let clip_cmd = citation.timestamp_seconds.map(|ts| {
                     format!(
                         "Verify exact wording with `minutes clip {} {}`",
@@ -875,9 +911,14 @@ fn verify_citation(
                     target_slug: meeting.slug.clone(),
                     timestamp_seconds: citation.timestamp_seconds,
                     detail: format!(
-                        "quoted text \"{}\" was not found in '{}'{}",
+                        "quoted text \"{}\" was not found in '{}'{}{}",
                         truncate_preview(quote, 72),
                         meeting.title,
+                        if citation.same_line.len() > 1 {
+                            " or the other meetings cited on this line"
+                        } else {
+                            ""
+                        },
                         citation
                             .timestamp_seconds
                             .map(|ts| format!(" near {}", format_timestamp(ts)))
@@ -986,7 +1027,8 @@ struct OwnedCitation {
     malformed_timestamp: Option<String>,
     speaker: Option<String>,
     revision_prefix: Option<String>,
-    quote: Option<String>,
+    /// Quotes on the line that are closest to this citation.
+    quotes: Vec<String>,
 }
 
 /// Extract deterministic Minutes meeting citations from a Markdown wiki file,
@@ -1026,8 +1068,14 @@ fn extract_citations_from_file(
         )
         .expect("static speaker tag regex")
     });
-    let quote_re =
-        QUOTE_RE.get_or_init(|| Regex::new(r#""([^"\r\n]{20,300})""#).expect("static quote regex"));
+    let quote_re = QUOTE_RE.get_or_init(|| {
+        // Straight or curly. A curly single quote is also an apostrophe, so it
+        // only closes a quote when no letter or digit follows.
+        Regex::new(
+            r#""([^"\r\n]{20,300})"|“([^“”\r\n]{20,300})”|‘([^‘\r\n]{20,300}?)’(?:[^\p{L}\p{N}]|$)"#,
+        )
+        .expect("static quote regex")
+    });
 
     let mut line_proses = Vec::new();
     let mut citations = Vec::new();
@@ -1072,7 +1120,7 @@ fn extract_citations_from_file(
                 malformed_timestamp: uri.malformed_timestamp,
                 speaker: uri.speaker,
                 revision_prefix: None,
-                quote: None,
+                quotes: Vec::new(),
             });
         }
 
@@ -1104,7 +1152,7 @@ fn extract_citations_from_file(
                 malformed_timestamp: frag_bad_ts.or(adj_bad_ts),
                 speaker: frag_spk,
                 revision_prefix: None,
-                quote: None,
+                quotes: Vec::new(),
             });
         }
 
@@ -1156,7 +1204,7 @@ fn extract_citations_from_file(
                 malformed_timestamp: frag_bad_ts.or(adj_bad_ts),
                 speaker: frag_spk,
                 revision_prefix: None,
-                quote: None,
+                quotes: Vec::new(),
             });
         }
 
@@ -1192,17 +1240,22 @@ fn extract_citations_from_file(
             }
         }
 
-        // Attach verbatim quote only when the line has a single citation so we
-        // never cross-attribute a quote across multiple cited meetings.
-        if line_citations.len() == 1 {
-            if let Some(cap) = quote_re.captures(raw_line) {
-                let q = cap[1].trim();
-                let word_count = q
-                    .split_whitespace()
-                    .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
-                    .count();
-                if q.len() >= MIN_QUOTE_CHARS && word_count >= MIN_QUOTE_WORDS {
-                    line_citations[0].quote = Some(q.to_string());
+        // Each quote goes with the citation after it, or the last one before it.
+        // This only decides where a finding is reported.
+        for cap in quote_re.captures_iter(raw_line) {
+            let Some(quote) = cap.iter().skip(1).flatten().next() else {
+                continue;
+            };
+            let next = line_citations.iter().position(|c| c.start >= quote.end());
+            let nearest = next.unwrap_or(line_citations.len().saturating_sub(1));
+            let q = quote.as_str().trim();
+            let word_count = q
+                .split_whitespace()
+                .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+                .count();
+            if q.chars().count() >= MIN_QUOTE_CHARS && word_count >= MIN_QUOTE_WORDS {
+                if let Some(citation) = line_citations.get_mut(nearest) {
+                    citation.quotes.push(q.to_string());
                 }
             }
         }
@@ -1651,6 +1704,31 @@ fn speaker_matches_any(claimed: &str, observed: &BTreeSet<String>) -> bool {
     })
 }
 
+fn timestamp_out_of_range(meeting: &IndexedMeeting, ts: f64) -> bool {
+    meeting
+        .effective_duration_secs
+        .is_some_and(|dur| dur > 0.0 && ts > dur + TIMESTAMP_TOLERANCE_SECS)
+}
+
+/// Whether none of `citations` has the quote. `false` when one of them cannot be
+/// checked, which is reported on its own.
+fn quote_is_missing(
+    citations: &[OwnedCitation],
+    index: &MeetingCorpusIndex,
+    norm_quote: &str,
+) -> bool {
+    citations.iter().all(|c| {
+        let LookupResult::Found(meeting) = index.resolve(&c.target) else {
+            return false;
+        };
+        c.malformed_timestamp.is_none()
+            && !c
+                .timestamp_seconds
+                .is_some_and(|ts| timestamp_out_of_range(meeting, ts))
+            && !quote_exists_in_meeting(meeting, norm_quote, c.timestamp_seconds)
+    })
+}
+
 fn quote_exists_in_meeting(
     meeting: &IndexedMeeting,
     norm_quote: &str,
@@ -1789,6 +1867,138 @@ Decided on pricing and compliance schedule.\n\
         );
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    fn quote_findings(wiki_line: &str) -> Vec<String> {
+        let meetings = tempfile::tempdir().unwrap();
+        let wiki = tempfile::tempdir().unwrap();
+        write_sample_meeting(meetings.path(), "2026-12-10-pricing.md", None);
+        let other = write_sample_meeting(meetings.path(), "2026-12-11-launch.md", None);
+        let text = std::fs::read_to_string(&other).unwrap().replace(
+            "We will ship the SOC 2 compliance pack before Friday.",
+            "The launch isn't moving, whatever the customers' lawyers say.",
+        );
+        std::fs::write(&other, text).unwrap();
+        std::fs::write(wiki.path().join("page.md"), wiki_line).unwrap();
+        let config = Config {
+            output_dir: meetings.path().to_path_buf(),
+            ..Config::default()
+        };
+        let report = lint_wiki_in(
+            wiki.path(),
+            &config,
+            None,
+            &meetings.path().join("no-restricted"),
+        )
+        .unwrap();
+        report
+            .findings
+            .into_iter()
+            .map(|f| {
+                assert_eq!(f.kind, WikiLintKind::QuoteNotFound, "{}", f.detail);
+                format!("{}: {}", f.target_slug, f.detail)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn curly_quotes_are_verified_like_straight_ones() {
+        for (open, close) in [("\"", "\""), ("“", "”"), ("‘", "’")] {
+            let line = |quote: &str| {
+                quote_findings(&format!(
+                    "- {open}{quote}{close} ([[2026-12-10-pricing]])\n"
+                ))
+            };
+            assert!(line("ship the SOC 2 compliance pack before Friday").is_empty());
+            let wrong = line("ship the SOC 2 compliance pack before Monday");
+            assert_eq!(wrong.len(), 1, "{open}{close}");
+        }
+        // An apostrophe does not end the quote.
+        let line = |last: &str| {
+            quote_findings(&format!(
+                "- ‘The launch isn’t moving, whatever the customers’ {last}’ [[2026-12-11-launch]]\n"
+            ))
+        };
+        assert!(line("lawyers say").is_empty());
+        assert!(quote_findings(
+            "- ‘The launch isn’t moving until all of the lawyers agree’ [[2026-12-11-launch]]\n"
+        )
+        .len()
+            == 1);
+    }
+
+    #[test]
+    fn quotes_are_checked_on_lines_with_several_citations() {
+        let pack = "We will ship the SOC 2 compliance pack";
+        let launch = "The launch isn't moving, whatever the customers' lawyers say";
+        let both = |a: &str, b: &str| {
+            quote_findings(&format!(
+                "- \"{a}\" ([[2026-12-10-pricing]]) and \"{b}\" ([[2026-12-11-launch]])\n"
+            ))
+        };
+        assert!(both(pack, launch).is_empty());
+        // Which citation a quote belongs to is a guess, so no false alarm here.
+        assert!(both(launch, pack).is_empty());
+        let wrong = both(pack, "The launch moved to the end of March");
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
+        assert!(wrong[0].starts_with("2026-12-11-launch: "), "{wrong:?}");
+        assert!(wrong[0].contains("or the other meetings"), "{wrong:?}");
+        // Every quote on a line counts, not just the first.
+        let second = quote_findings(&format!(
+            "- \"{pack}\", then \"nobody ever said these words out loud\" [[2026-12-10-pricing]]\n"
+        ));
+        assert_eq!(second.len(), 1, "{second:?}");
+    }
+
+    #[test]
+    fn past_the_limit_the_oldest_meetings_are_left_out() {
+        let meetings = tempfile::tempdir().unwrap();
+        for name in [
+            "2024-01-05-old.md",
+            "2026-12-10-newest.md",
+            "memos/2026-12-09-memo.md",
+            "2025-06-01-middle.md",
+        ] {
+            write_sample_meeting(meetings.path(), name, None);
+        }
+        let root = meetings.path().canonicalize().unwrap();
+        let slugs = |limit| {
+            let index = build_meeting_index(&root, limit);
+            let slugs: Vec<_> = index.meetings.iter().map(|m| m.slug.clone()).collect();
+            (slugs, index.truncated)
+        };
+        let (kept, truncated) = slugs(2);
+        assert_eq!(kept, ["2026-12-10-newest", "2026-12-09-memo"]);
+        assert!(truncated);
+        let (all, truncated) = slugs(4);
+        assert_eq!(all.len(), 4);
+        assert!(!truncated);
+
+        // A meeting that was left out is unverified, not proven missing.
+        let index = build_meeting_index(&root, 2);
+        let mut findings = Vec::new();
+        let (_, citations, _) = extract_citations_from_file("[[2024-01-05-old]]\n", &index);
+        let c = &citations[0];
+        verify_citation(
+            &ExtractedCitation {
+                line: c.line,
+                target: c.target.clone(),
+                timestamp_seconds: None,
+                malformed_timestamp: None,
+                speaker: None,
+                revision_prefix: None,
+                quotes: &[],
+                same_line: &citations,
+                line_prose: "",
+            },
+            Path::new("page.md"),
+            &index,
+            &Default::default(),
+            &Default::default(),
+            &mut findings,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, WikiLintSeverity::Warning);
     }
 
     #[test]

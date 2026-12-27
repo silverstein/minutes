@@ -9,16 +9,19 @@
 //!   args:   --model <path.onnx> (required), --config callhome|dihard3 (default callhome)
 //!   stdin:  repeated frames = u32 LE byte-length L, then L bytes of f32 LE PCM (16 kHz mono).
 //!           A clean EOF before a frame ends the stream (flush + exit 0).
-//!   stdout: NDJSON. First line {"event":"ready","latency_s":F,"chunk_len":N}.
+//!   stdout: NDJSON. First line
+//!           {"event":"ready","latency_s":F,"chunk_len":N,"progress":true}.
 //!           Then one {"start_ms":U,"end_ms":U,"speaker":N} per emitted segment
-//!           (absolute offsets). On EOF {"event":"flush_done","segments":N}.
+//!           (absolute offsets), and {"event":"progress","processed_ms":U} after
+//!           the segments of each step: everything before U has been diarized,
+//!           silence included. On EOF {"event":"flush_done","segments":N}.
 //!   stderr: human logs / fatal errors. Nonzero exit on fatal error.
 //!
 //! CONTRACT: the consumer MUST drain stdout concurrently with writing stdin
 //! (separate threads). This process reads stdin and writes stdout on one thread
 //! and flushes each line, so a consumer that only writes stdin without reading
-//! stdout can deadlock once the stdout pipe fills. Segment output is low-volume
-//! (a handful of lines per minute), so in practice the pipe never fills before a
+//! stdout can deadlock once the stdout pipe fills. Output is low-volume (a few
+//! short lines per second of audio), so in practice the pipe never fills before a
 //! reading consumer drains it; this is a correctness contract, not a throughput
 //! concern. The Minutes live-path integration uses a dedicated reader thread.
 
@@ -27,6 +30,8 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 const SAMPLE_RATE: f64 = 16_000.0;
+/// One Sortformer output frame: 80 ms.
+const FRAME_SAMPLES: u64 = 1_280;
 /// Reject absurd frame lengths so a corrupt header can't trigger a huge alloc.
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
@@ -54,12 +59,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "event": "ready",
             "latency_s": sortformer.latency(),
             "chunk_len": sortformer.chunk_len,
+            "progress": true,
         }),
     )?;
 
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut total_segments: u64 = 0;
+    let mut received: u64 = 0;
+    let mut processed: u64 = 0;
 
     loop {
         match read_frame(&mut input)? {
@@ -75,11 +83,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     emit_segment(&mut out, seg)?;
                     total_segments += 1;
                 }
+                received += samples.len() as u64;
+                let now =
+                    processed_samples(received, sortformer.chunk_len, sortformer.right_context);
+                if now > processed {
+                    processed = now;
+                    emit(
+                        &mut out,
+                        &serde_json::json!({
+                            "event": "progress",
+                            "processed_ms": samples_to_ms(processed),
+                        }),
+                    )?;
+                }
             }
         }
     }
 
-    for seg in &sortformer.flush().map_err(|e| format!("flush() failed: {e}"))? {
+    for seg in &sortformer
+        .flush()
+        .map_err(|e| format!("flush() failed: {e}"))?
+    {
         emit_segment(&mut out, seg)?;
         total_segments += 1;
     }
@@ -88,6 +112,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &serde_json::json!({"event": "flush_done", "segments": total_segments}),
     )?;
     Ok(())
+}
+
+/// How much of `received` samples `Sortformer::feed` has diarized. It moves in
+/// steps of `chunk_len` frames, each once `right_context` more frames are in.
+fn processed_samples(received: u64, chunk_len: usize, right_context: usize) -> u64 {
+    let stride = chunk_len as u64 * FRAME_SAMPLES;
+    let window = stride + right_context as u64 * FRAME_SAMPLES;
+    if stride == 0 || received < window {
+        return 0;
+    }
+    ((received - window) / stride + 1) * stride
 }
 
 fn parse_args() -> Result<(String, DiarizationConfig), Box<dyn std::error::Error>> {
@@ -147,7 +182,10 @@ fn read_frame<R: Read>(r: &mut R) -> Result<Frame, Box<dyn std::error::Error>> {
 
 /// `read_exact`, but distinguishes a clean EOF (zero bytes read => `Ok(false)`)
 /// from a truncated read mid-buffer (=> `Err`). Retries on `Interrupted`.
-fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, Box<dyn std::error::Error>> {
+fn read_exact_or_eof<R: Read>(
+    r: &mut R,
+    buf: &mut [u8],
+) -> Result<bool, Box<dyn std::error::Error>> {
     let mut filled = 0;
     while filled < buf.len() {
         match r.read(&mut buf[filled..]) {
@@ -165,7 +203,10 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, Box<dyn
     Ok(true)
 }
 
-fn emit_segment<W: Write>(w: &mut W, seg: &SpeakerSegment) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_segment<W: Write>(
+    w: &mut W,
+    seg: &SpeakerSegment,
+) -> Result<(), Box<dyn std::error::Error>> {
     emit(
         w,
         &serde_json::json!({
@@ -238,6 +279,15 @@ mod tests {
     fn non_multiple_of_four_is_error() {
         let mut cur = Cursor::new(vec![0x03u8, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC]);
         assert!(read_frame(&mut cur).is_err());
+    }
+
+    #[test]
+    fn progress_moves_by_whole_steps_once_the_context_is_in() {
+        // chunk_len 6, right_context 7: 480 ms steps, 1040 ms windows.
+        assert_eq!(processed_samples(16_639, 6, 7), 0);
+        assert_eq!(processed_samples(16_640, 6, 7), 7_680);
+        assert_eq!(processed_samples(16_640 + 7_679, 6, 7), 7_680);
+        assert_eq!(processed_samples(16_640 + 7_680, 6, 7), 15_360);
     }
 
     #[test]

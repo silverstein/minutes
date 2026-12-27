@@ -2208,7 +2208,11 @@ fn main() -> Result<()> {
                 );
             } else if call && source.len() < 2 {
                 // --call with auto-detect: resolve loopback device
-                if let Some(loopback) = minutes_core::capture::detect_loopback_device() {
+                if call_uses_wasapi_loopback(&config) {
+                    eprintln!(
+                        "[minutes] Capturing what Windows plays, on its default output device. No extra driver is needed."
+                    );
+                } else if let Some(loopback) = minutes_core::capture::detect_loopback_device() {
                     eprintln!(
                         "[minutes] Detected system audio device: {}\n\
                          Starting CLI dual-source call capture.\n\
@@ -2218,10 +2222,15 @@ fn main() -> Result<()> {
                         desktop_call_capture_workaround()
                     );
                 } else {
+                    let advice = if cfg!(target_os = "windows") {
+                        "To capture call audio, connect speakers or headphones. No extra driver is needed."
+                    } else {
+                        "To capture call audio, install a loopback driver:\n\
+                         macOS: brew install blackhole-2ch"
+                    };
                     eprintln!(
                         "[minutes] No system audio device detected.\n\
-                         To capture call audio, install a loopback driver:\n\
-                           macOS: brew install blackhole-2ch\n\
+                         {advice}\n\
                          {}\n\
                          Without a loopback route, the CLI can only record a single input device.",
                         desktop_call_capture_workaround()
@@ -2931,6 +2940,19 @@ fn main() -> Result<()> {
             Some(RoomCliAction::Corrections { action }) => {
                 room::cmd_room_corrections(action, &config)
             }
+            Some(RoomCliAction::List { ttl_hours, json }) => {
+                room::cmd_room_list(ttl_hours, json || args.json, &config)
+            }
+            Some(RoomCliAction::Prune {
+                ttl_hours,
+                dry_run,
+                json,
+            }) => room::cmd_room_prune(
+                ttl_hours,
+                dry_run || args.dry_run,
+                json || args.json,
+                &config,
+            ),
             None => room::cmd_room(
                 room::RoomArgs {
                     host: room::HostSelection::parse(&args.host)?,
@@ -2939,6 +2961,7 @@ fn main() -> Result<()> {
                     scoped: args.scoped,
                     allow_network: args.allow_network,
                     allow_read: args.allow_read,
+                    allow_env: args.allow_env,
                     scope_person: args.scope_person,
                     scope_meeting: args.scope_meeting,
                     max_meetings: args.max_meetings,
@@ -3541,6 +3564,41 @@ fn call_uses_core_audio_tap(config: &Config) -> bool {
     )
 }
 
+/// Whether call capture records what Windows plays, with no loopback device.
+fn call_uses_wasapi_loopback(config: &Config) -> bool {
+    let Some(call) = configured_call_source(config) else {
+        return false;
+    };
+    matches!(
+        minutes_core::system_audio_backend::capture_backend_for_source(config, &call),
+        Ok(minutes_core::system_audio_backend::CaptureBackendKind::WasapiLoopback)
+    )
+}
+
+fn configured_call_source(config: &Config) -> Option<String> {
+    let call = config.recording.sources.as_ref()?.call.as_deref()?.trim();
+    (!call.is_empty()).then(|| call.to_string())
+}
+
+/// The call source for `--call` when no command-line source names one.
+///
+/// Windows can always record the default output, so detection always succeeds
+/// there. It must not replace a source that the config names, or give a loopback
+/// route to PocketStation, which needs the name of an application.
+fn detect_call_source(config: &Config) -> Option<String> {
+    if cfg!(target_os = "windows") {
+        if let Some(configured) = configured_call_source(config) {
+            return Some(configured);
+        }
+        if minutes_core::system_audio_backend::configured_capture_backend(config)
+            == Ok(minutes_core::system_audio_backend::CaptureBackendKind::PocketStation)
+        {
+            return None;
+        }
+    }
+    minutes_core::capture::detect_loopback_device()
+}
+
 fn resolve_recording_device_overrides(
     config: &mut Config,
     source: &[String],
@@ -3571,7 +3629,7 @@ fn resolve_recording_device_overrides(
         let call_source = if call_uses_core_audio_tap(config) {
             Some(minutes_core::system_audio_backend::CORE_AUDIO_TAP_CAPTURE_BACKEND.to_string())
         } else {
-            minutes_core::capture::detect_loopback_device()
+            detect_call_source(config)
         };
         if let Some(call_source) = call_source {
             config.recording.sources = Some(minutes_core::config::SourcesConfig {
@@ -5133,6 +5191,12 @@ fn cmd_cleanup(apply: bool, older_than: Option<&str>, json: bool, config: &Confi
         effective_config.retention.successful_audio_days = parse_retention_days(value)?;
     }
 
+    if apply {
+        let moved = minutes_core::retention::retry_failed_audio_handoffs(&effective_config);
+        if moved > 0 {
+            eprintln!("Moved audio for {moved} earlier recording(s) beside the saved meeting.");
+        }
+    }
     let plan = minutes_core::retention::preview_audio_retention(&effective_config, Local::now());
     let mut report = CleanupReport {
         plan,
@@ -5627,6 +5691,26 @@ struct ConsistencyWithWikiReport {
     wiki_provenance: minutes_core::wiki_lint::WikiLintReport,
 }
 
+fn format_wiki_provenance_header(wiki: &minutes_core::wiki_lint::WikiLintReport) -> String {
+    let mut header = format!(
+        "Wiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
+        wiki.files_scanned,
+        wiki.citations_verified,
+        wiki.citations_found,
+        wiki.errors,
+        wiki.warnings,
+        wiki.infos
+    );
+    if wiki.scan_truncated {
+        header.push_str(&format!(
+            "\n  Incomplete: a scan limit was reached. Checked against the {} newest meeting(s) \
+             ({} wiki file(s) skipped).",
+            wiki.meetings_indexed, wiki.files_skipped
+        ));
+    }
+    header
+}
+
 fn cmd_consistency(
     owner: Option<&str>,
     stale_after_days: i64,
@@ -5714,15 +5798,7 @@ fn cmd_consistency(
         .is_some_and(minutes_core::wiki_lint::WikiLintReport::has_errors);
 
     if let Some(wiki) = wiki_report {
-        eprintln!(
-            "\nWiki provenance ({} file(s), {}/{} verified, {} error(s), {} warning(s), {} info):",
-            wiki.files_scanned,
-            wiki.citations_verified,
-            wiki.citations_found,
-            wiki.errors,
-            wiki.warnings,
-            wiki.infos
-        );
+        eprintln!("\n{}", format_wiki_provenance_header(&wiki));
         for finding in &wiki.findings {
             let sev = match finding.severity {
                 minutes_core::wiki_lint::WikiLintSeverity::Error => "ERROR",
@@ -8884,7 +8960,9 @@ fn cmd_devices() -> Result<()> {
     #[cfg(target_os = "macos")]
     eprintln!("\nTip: Install BlackHole for system audio capture: brew install blackhole-2ch");
     #[cfg(target_os = "windows")]
-    eprintln!("\nTip: Install VB-CABLE for system audio capture: https://vb-audio.com/Cable/");
+    eprintln!(
+        "\nTip: Call capture needs no extra driver. `minutes record --call` records your microphone and what Windows plays."
+    );
     #[cfg(target_os = "linux")]
     eprintln!(
         "\nTip: System audio capture works automatically when PipeWire or PulseAudio is running. \
@@ -8932,6 +9010,9 @@ fn cmd_sources() -> Result<()> {
         }
     } else {
         eprintln!("\nSystem Audio:");
+        #[cfg(target_os = "windows")]
+        eprintln!("    What Windows plays (`minutes record --call`, no driver needed)");
+        #[cfg(not(target_os = "windows"))]
         eprintln!("    (none detected)");
         #[cfg(target_os = "macos")]
         eprintln!("    Install a loopback driver: brew install blackhole-2ch");
@@ -9321,6 +9402,25 @@ fn cmd_setup_demo() -> Result<()> {
     Ok(())
 }
 
+/// Whether the model at `dest` is the pinned one. A file with another hash (an
+/// interrupted or corrupted download) is removed so it can be downloaded again.
+fn keep_verified_model(dest: &Path, expected_sha256: &str) -> Result<bool> {
+    if !dest.exists() {
+        return Ok(false);
+    }
+    let verified = minutes_core::audio_enhance::verify_sha256(dest, expected_sha256)
+        .with_context(|| format!("could not check {}", dest.display()))?;
+    if !verified {
+        eprintln!(
+            "Existing {} failed checksum verification; removing and re-downloading.",
+            dest.display()
+        );
+        std::fs::remove_file(dest)
+            .with_context(|| format!("could not remove {}", dest.display()))?;
+    }
+    Ok(verified)
+}
+
 fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
     use minutes_core::diarize;
     use minutes_core::streaming_diarize;
@@ -9330,10 +9430,10 @@ fn cmd_setup_diarization(requested_model: &str) -> Result<()> {
         let model_dir = &config.diarization.model_path;
         std::fs::create_dir_all(model_dir)?;
         let dest = model_dir.join(streaming_diarize::SORTFORMER_LL_FILENAME);
-        if dest.exists() {
+        if keep_verified_model(&dest, streaming_diarize::SORTFORMER_LL_SHA256)? {
             let size = std::fs::metadata(&dest)?.len();
             eprintln!(
-                "Already downloaded: {} ({:.1} MB)",
+                "Already downloaded and verified: {} ({:.1} MB)",
                 streaming_diarize::SORTFORMER_LL_FILENAME,
                 size as f64 / 1_048_576.0
             );
@@ -9486,9 +9586,7 @@ fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
 
     for (filename, url, expected_sha256, label) in files {
         let dest = model_dir.join(filename);
-        let already_valid =
-            dest.is_file() && audio_enhance::verify_sha256(&dest, expected_sha256).unwrap_or(false);
-        if already_valid {
+        if keep_verified_model(&dest, expected_sha256)? {
             let size = std::fs::metadata(&dest)?.len();
             eprintln!(
                 "Already downloaded and verified: {} ({:.2} MB)",
@@ -9496,13 +9594,6 @@ fn cmd_setup_enhance(requested_model: &str) -> Result<()> {
                 size as f64 / 1_048_576.0
             );
             continue;
-        }
-        if dest.exists() {
-            eprintln!(
-                "Existing {} failed checksum verification; removing and re-downloading.",
-                filename
-            );
-            let _ = std::fs::remove_file(&dest);
         }
         eprintln!("Downloading {} ...", label);
         download_file(url, &dest)?;
@@ -11037,6 +11128,7 @@ mod tests {
         assert!(parse_cli(["minutes", "room", "--mode", "invalid"]).is_err());
         assert!(parse_cli(["minutes", "room", "--allow-network"]).is_err());
         assert!(parse_cli(["minutes", "room", "--scoped", "--cwd", "/tmp"]).is_err());
+        assert!(parse_cli(["minutes", "room", "--allow-env", "HTTPS_PROXY"]).is_err());
 
         let scoped_cli = parse_cli([
             "minutes",
@@ -11051,6 +11143,10 @@ mod tests {
             "pricing",
             "--max-meetings",
             "10",
+            "--allow-env",
+            "HTTPS_PROXY",
+            "--allow-env",
+            "AWS_REGION",
             "--print-profile",
             "--agent",
             "codex",
@@ -11064,6 +11160,7 @@ mod tests {
                 assert_eq!(args.scope_person.as_deref(), Some("Sarah"));
                 assert_eq!(args.scope_meeting.as_deref(), Some("pricing"));
                 assert_eq!(args.max_meetings, 10);
+                assert_eq!(args.allow_env, ["HTTPS_PROXY", "AWS_REGION"]);
                 assert!(args.print_profile);
                 assert_eq!(args.agent.as_deref(), Some("codex"));
             }
@@ -11440,6 +11537,28 @@ mod tests {
         let sources = config.recording.sources.expect("call sources set");
         assert_eq!(sources.call.as_deref(), Some("core-audio-tap"));
         assert!(config.recording.device.is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_call_capture_keeps_the_call_source_from_the_config() {
+        let mut config = Config::default();
+        config.recording.sources = Some(minutes_core::config::SourcesConfig {
+            voice: None,
+            call: Some("CABLE Output".into()),
+        });
+        resolve_recording_device_overrides(&mut config, &[], None, true).unwrap();
+        let sources = config.recording.sources.expect("call sources set");
+        assert_eq!(sources.call.as_deref(), Some("CABLE Output"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_call_capture_does_not_give_pocketstation_a_loopback_route() {
+        let mut config = Config::default();
+        config.recording.capture_backend = "pocketstation".into();
+        resolve_recording_device_overrides(&mut config, &[], None, true).unwrap();
+        assert!(config.recording.sources.is_none());
     }
 
     #[test]
@@ -15398,6 +15517,47 @@ life (qmd://life/)
 
         assert!(active, "the active-engine path must still issue stop");
         assert_eq!(order.borrow().as_slice(), ["stop", "status"]);
+    }
+
+    #[test]
+    fn an_existing_model_is_kept_only_when_its_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.onnx");
+        // SHA-256 of "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(!keep_verified_model(&model, abc).unwrap());
+        std::fs::write(&model, "abc").unwrap();
+        assert!(keep_verified_model(&model, abc).unwrap());
+        assert!(model.exists());
+        std::fs::write(&model, "ab").unwrap();
+        assert!(!keep_verified_model(&model, abc).unwrap());
+        assert!(
+            !model.exists(),
+            "a broken download must not block a new one"
+        );
+    }
+
+    #[test]
+    fn wiki_header_says_when_the_scan_was_incomplete() {
+        let mut wiki = minutes_core::wiki_lint::WikiLintReport {
+            wiki_root: PathBuf::new(),
+            meetings_dir: PathBuf::new(),
+            files_scanned: 3,
+            files_skipped: 0,
+            meetings_indexed: 4000,
+            scan_truncated: false,
+            citations_found: 2,
+            citations_verified: 2,
+            errors: 0,
+            warnings: 0,
+            infos: 0,
+            findings: Vec::new(),
+        };
+        assert!(!format_wiki_provenance_header(&wiki).contains("Incomplete"));
+        wiki.scan_truncated = true;
+        let header = format_wiki_provenance_header(&wiki);
+        assert!(header.contains("Incomplete"), "{header}");
+        assert!(header.contains("4000 newest"), "{header}");
     }
 
     #[test]
@@ -21579,6 +21739,10 @@ struct RoomCliArgs {
     #[arg(long, requires = "scoped")]
     allow_read: Vec<PathBuf>,
 
+    /// Host environment variable to pass into a `--scoped` room, by name only (repeatable; rejects SSH_AUTH_SOCK, REX_*, HERDR_* and variables the room sets itself)
+    #[arg(long, value_name = "NAME", requires = "scoped")]
+    allow_env: Vec<String>,
+
     /// Limit exported `--scoped` evidence to meetings involving this person/slug
     #[arg(long, requires = "scoped")]
     scope_person: Option<String>,
@@ -21666,6 +21830,27 @@ enum RoomCliAction {
         #[command(subcommand)]
         action: room::CorrectionsAction,
     },
+    /// List preserved or stale Scoped Rooms under `~/.minutes/scoped-rooms/`
+    List {
+        /// Age threshold in hours before a room is marked stale
+        #[arg(long, default_value_t = minutes_core::scoped_room::DEFAULT_SCOPED_ROOM_TTL_HOURS)]
+        ttl_hours: u64,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune expired Scoped Rooms older than `--ttl-hours`
+    Prune {
+        /// Age threshold in hours before a room is eligible for removal
+        #[arg(long, default_value_t = minutes_core::scoped_room::DEFAULT_SCOPED_ROOM_TTL_HOURS)]
+        ttl_hours: u64,
+        /// Show which rooms would be removed without deleting them
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -21715,6 +21900,9 @@ struct ClipCliArgs {
 }
 
 fn format_doubt_report_text(report: &minutes_core::acoustic_doubt::DoubtReport) -> String {
+    if let Some(note) = &report.not_analyzed {
+        return note.clone();
+    }
     if report.spans.is_empty() {
         return format!(
             "No high-stakes acoustic doubts found across {} segment(s).",

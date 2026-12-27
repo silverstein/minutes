@@ -3779,6 +3779,7 @@ dependencies = [
  "which 8.0.7",
  "whisper-guard",
  "whisper-rs",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
  "zbus 5.19.0",
  "zeroize",

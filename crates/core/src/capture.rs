@@ -538,6 +538,9 @@ impl CapturePlan {
                 }
                 crate::system_audio_backend::CaptureBackendKind::CoreAudioTap
                 | crate::system_audio_backend::CaptureBackendKind::PocketStation => true,
+                crate::system_audio_backend::CaptureBackendKind::WasapiLoopback => {
+                    windows_plays_to_an_output()
+                }
             },
         }
     }
@@ -556,6 +559,17 @@ fn is_system_audio_route(host: &cpal::Host, name: &str) -> bool {
         return false;
     };
     device.supports_output()
+}
+
+/// Whether WASAPI loopback has a device to record.
+#[cfg(all(target_os = "windows", feature = "streaming"))]
+fn windows_plays_to_an_output() -> bool {
+    crate::wasapi_loopback::followed_output_name().is_some()
+}
+
+#[cfg(not(all(target_os = "windows", feature = "streaming")))]
+fn windows_plays_to_an_output() -> bool {
+    false
 }
 
 const MISSING_DUAL_SOURCE_LOOPBACK_MESSAGE: &str =
@@ -626,7 +640,8 @@ fn resolve_capture_plan(config: &Config) -> Result<CapturePlan, CaptureError> {
 }
 
 pub fn resolve_system_audio_probe_device(config: &Config) -> Result<Option<String>, String> {
-    let capture_backend = crate::system_audio_backend::configured_capture_backend(config)?;
+    // A backend that this system does not have is an error with no call source as well.
+    crate::system_audio_backend::capture_backend_for_source(config, "")?;
     let Some(call_override) = config
         .recording
         .sources
@@ -637,6 +652,8 @@ pub fn resolve_system_audio_probe_device(config: &Config) -> Result<Option<Strin
     else {
         return Ok(None);
     };
+    let capture_backend =
+        crate::system_audio_backend::capture_backend_for_source(config, call_override)?;
 
     if capture_backend == crate::system_audio_backend::CaptureBackendKind::CoreAudioTap {
         if crate::system_audio_backend::core_audio_tap_source_is_supported(call_override) {
@@ -659,6 +676,17 @@ pub fn resolve_system_audio_probe_device(config: &Config) -> Result<Option<Strin
             );
         }
         return Ok(Some(call_override.to_string()));
+    }
+
+    if capture_backend == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback {
+        if crate::system_audio_backend::wasapi_loopback_source_is_supported(call_override) {
+            return Ok(Some(
+                crate::system_audio_backend::WASAPI_LOOPBACK_CAPTURE_BACKEND.to_string(),
+            ));
+        }
+        return Err(crate::system_audio_backend::wasapi_loopback_source_error(
+            call_override,
+        ));
     }
 
     if call_override.eq_ignore_ascii_case("auto") {
@@ -699,8 +727,9 @@ fn resolve_capture_plan_with_host(
     #[cfg(feature = "streaming")]
     if let Some(call_override) = call_override {
         let (_, voice_name) = select_device_with_override(host, voice_override.as_deref())?;
-        let capture_backend = crate::system_audio_backend::configured_capture_backend(config)
-            .map_err(|error| CaptureError::Io(std::io::Error::other(error)))?;
+        let capture_backend =
+            crate::system_audio_backend::capture_backend_for_source(config, call_override)
+                .map_err(|error| CaptureError::Io(std::io::Error::other(error)))?;
         if capture_backend == crate::system_audio_backend::CaptureBackendKind::CoreAudioTap {
             if !crate::system_audio_backend::core_audio_tap_source_is_supported(call_override) {
                 return Err(CaptureError::Io(std::io::Error::other(format!(
@@ -728,6 +757,20 @@ fn resolve_capture_plan_with_host(
                 voice_device_name: voice_name,
                 call_override: call_override.to_string(),
                 call_device_name: format!("PocketStation application: {call_override}"),
+                call_capture_backend: capture_backend,
+            }));
+        }
+        if capture_backend == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback {
+            if !crate::system_audio_backend::wasapi_loopback_source_is_supported(call_override) {
+                return Err(CaptureError::Io(std::io::Error::other(
+                    crate::system_audio_backend::wasapi_loopback_source_error(call_override),
+                )));
+            }
+            return Ok(CapturePlan::Dual(DualCapturePlan {
+                voice_override,
+                voice_device_name: voice_name,
+                call_override: crate::system_audio_backend::WASAPI_LOOPBACK_CAPTURE_BACKEND.into(),
+                call_device_name: crate::system_audio_backend::WASAPI_LOOPBACK_ROUTE_NAME.into(),
                 call_capture_backend: capture_backend,
             }));
         }
@@ -954,14 +997,15 @@ impl CaptureWriteQueue {
     }
 }
 
-// CoreAudio driver teardown can block inside AudioOutputUnitStop. Keep the
-// exact stream on a retiring worker and block another in-process capture until
-// it retires, instead of holding WAV finalization hostage to OS teardown.
-#[cfg(target_os = "macos")]
+// CoreAudio driver teardown can block inside AudioOutputUnitStop, and a Windows
+// driver can hang in the same way. Keep the exact stream on a retiring worker and
+// block another in-process capture until it retires, instead of holding WAV
+// finalization hostage to OS teardown.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 static INPUT_SHUTDOWNS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
     std::sync::LazyLock::new(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn retire_resource_with_timeout<T: Send + 'static>(
     resource: T,
     pending: Arc<std::sync::atomic::AtomicUsize>,
@@ -988,14 +1032,20 @@ fn retire_resource_with_timeout<T: Send + 'static>(
     worker.join().is_ok()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn retire_capture_resource<T: Send + 'static>(resource: T) {
     if !retire_resource_with_timeout(
         resource,
         Arc::clone(&INPUT_SHUTDOWNS),
         std::time::Duration::from_secs(2),
     ) {
-        let message = "Audio capture has stopped, but the input device is still shutting down. Another recording in this process must wait for the device to finish.";
+        // On Windows this can also be a microphone that is replaced while the recording
+        // goes on.
+        let message = if cfg!(target_os = "windows") {
+            "An audio device is still shutting down. Another recording in this process must wait for the device to finish."
+        } else {
+            "Audio capture has stopped, but the input device is still shutting down. Another recording in this process must wait for the device to finish."
+        };
         eprintln!("[minutes] {message}");
         tracing::warn!("{message}");
         crate::logging::append_log(&serde_json::json!({
@@ -1006,7 +1056,7 @@ fn retire_capture_resource<T: Send + 'static>(resource: T) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn retire_capture_resource<T>(resource: T) {
     drop(resource);
 }
@@ -1235,6 +1285,7 @@ struct DualCaptureWriters {
     voice: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
     system: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
     mixed_sample_count: u64,
+    source_levels: DualSourceLevels,
     voice_content: StemContent,
     system_content: StemContent,
 }
@@ -1388,6 +1439,7 @@ impl DualCaptureWriters {
             voice: create_wav_writer(&stems.voice)?,
             system: create_wav_writer(&stems.system)?,
             mixed_sample_count: 0,
+            source_levels: DualSourceLevels::default(),
             voice_content: StemContent::default(),
             system_content: StemContent::default(),
         })
@@ -1403,7 +1455,11 @@ impl DualCaptureWriters {
         write_samples_to_wav(&mut self.system, system_samples, &mut self.system_content)?;
 
         let mixed = mix_dual_source_slot(voice_samples, system_samples);
-        update_audio_level_from_samples(&mixed);
+        AUDIO_LEVEL.store(audio_level_from_samples(&mixed), Ordering::Relaxed);
+        self.source_levels = DualSourceLevels {
+            voice: audio_level_from_samples(voice_samples),
+            system: audio_level_from_samples(system_samples),
+        };
         let mut mixed_content = StemContent::default();
         write_samples_to_wav(&mut self.mixed, &mixed, &mut mixed_content)?;
         self.mixed_sample_count += mixed.len() as u64;
@@ -1431,10 +1487,9 @@ impl DualCaptureWriters {
 }
 
 #[cfg(feature = "streaming")]
-fn update_audio_level_from_samples(samples: &[f32]) {
+fn audio_level_from_samples(samples: &[f32]) -> u32 {
     if samples.is_empty() {
-        AUDIO_LEVEL.store(0, Ordering::Relaxed);
-        return;
+        return 0;
     }
 
     let rms = (samples
@@ -1443,8 +1498,30 @@ fn update_audio_level_from_samples(samples: &[f32]) {
         .sum::<f64>()
         / samples.len() as f64)
         .sqrt();
-    let level = (rms * 2000.0).min(100.0) as u32;
-    AUDIO_LEVEL.store(level, Ordering::Relaxed);
+    (rms * 2000.0).min(100.0) as u32
+}
+
+/// Levels of the most recent slot, one per source and measured before mixing.
+///
+/// The shared [`audio_level`] is the mix, so remote call audio keeps it up even
+/// when the microphone delivers nothing. Microphone health needs its own number.
+#[cfg(feature = "streaming")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DualSourceLevels {
+    voice: u32,
+    system: u32,
+}
+
+#[cfg(feature = "streaming")]
+impl DualSourceLevels {
+    fn mic_sample(self, mic_muted: bool) -> crate::mic_silence::MicLevelSample {
+        crate::mic_silence::MicLevelSample {
+            mic_level: self.voice,
+            mic_muted,
+            // Same threshold the native call path uses for live remote audio.
+            remote_audio_active: self.system >= 2,
+        }
+    }
 }
 
 /// Running tally of how much of a stem is actually audio.
@@ -1473,6 +1550,17 @@ const STEM_CORRUPTION_NONZERO_RATIO: f64 = 0.25;
 /// count: the source name, and what was actually written to its stem.
 #[cfg(feature = "streaming")]
 type StemContentReport = [(&'static str, StemContent); 2];
+
+/// Whether exact zeros in this stem mean that the capture was corrupted.
+#[cfg(feature = "streaming")]
+fn zeros_mean_corruption(
+    source: &str,
+    call_backend: crate::system_audio_backend::CaptureBackendKind,
+) -> bool {
+    // Loopback has no input noise: Windows plays exact zeros between speakers.
+    source != "system"
+        || call_backend != crate::system_audio_backend::CaptureBackendKind::WasapiLoopback
+}
 
 #[cfg(feature = "streaming")]
 impl StemContent {
@@ -1665,26 +1753,48 @@ impl PendingSourceSlots {
 struct DualSourceSlots {
     slot_base: u64,
     next_slot: Option<u64>,
+    flushed_any: bool,
     voice: PendingSourceSlots,
     system: PendingSourceSlots,
 }
 
 #[cfg(feature = "streaming")]
 impl DualSourceSlots {
+    fn accept_slot(&mut self, slot: u64) -> bool {
+        match self.next_slot {
+            None => {
+                self.next_slot = Some(slot);
+                true
+            }
+            Some(next) if slot < next && self.flushed_any => {
+                // Already emitted `slot`: dropping prevents an unreachable
+                // orphan entry from accumulating in `PendingSourceSlots`.
+                false
+            }
+            Some(next) if slot < next => {
+                self.next_slot = Some(slot);
+                true
+            }
+            Some(_) => true,
+        }
+    }
+
     fn queue_voice(&mut self, mut chunk: AudioChunk, mic_muted: bool) {
         // Muting preserves the slot and frame count of voice audio.
         if mic_muted {
             chunk.samples.fill(0.0);
         }
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
-        self.next_slot.get_or_insert(slot);
-        self.voice.insert(slot, chunk.samples);
+        if self.accept_slot(slot) {
+            self.voice.insert(slot, chunk.samples);
+        }
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
-        self.next_slot.get_or_insert(slot);
-        self.system.insert(slot, chunk.samples);
+        if self.accept_slot(slot) {
+            self.system.insert(slot, chunk.samples);
+        }
     }
 
     fn drain(
@@ -1731,13 +1841,12 @@ impl DualSourceSlots {
         Some(self.voice.last?.min(self.system.last?).saturating_sub(1))
     }
 
-    fn flush_through(
+    fn flush_slots_with<E>(
         &mut self,
         last_slot: Option<u64>,
-        writers: &mut DualCaptureWriters,
-        live_tx: &Option<crate::live_audio_coverage::LiveAudioSender>,
         slot_stats: &mut DualSlotStats,
-    ) -> Result<(), CaptureError> {
+        mut on_slot: impl FnMut(u64, Option<Vec<f32>>, Option<Vec<f32>>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let (Some(mut slot), Some(last_slot)) = (self.next_slot, last_slot) else {
             return Ok(());
         };
@@ -1746,12 +1855,251 @@ impl DualSourceSlots {
             let system = self.system.samples.remove(&slot);
             // A slot with neither source pads both stems.
             slot_stats.record(voice.is_some(), system.is_some());
-            writers.write_slot(&padded_slot(voice), &padded_slot(system), live_tx)?;
+            on_slot(slot, voice, system)?;
+            self.flushed_any = true;
             slot += 1;
         }
         self.next_slot = Some(slot);
         Ok(())
     }
+
+    fn flush_through(
+        &mut self,
+        last_slot: Option<u64>,
+        writers: &mut DualCaptureWriters,
+        live_tx: &Option<crate::live_audio_coverage::LiveAudioSender>,
+        slot_stats: &mut DualSlotStats,
+    ) -> Result<(), CaptureError> {
+        self.flush_slots_with(last_slot, slot_stats, |_slot, voice, system| {
+            writers.write_slot(&padded_slot(voice), &padded_slot(system), live_tx)
+        })
+    }
+}
+
+/// How long a microphone has for its first audio. A Bluetooth headset needs about a
+/// second, and some need several.
+#[cfg(feature = "streaming")]
+const FIRST_AUDIO_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until `first_sample` has a time. `None` if none came within `limit`, or if
+/// `give_up` says so.
+#[cfg(feature = "streaming")]
+fn first_sample_time(
+    first_sample: impl Fn() -> Option<Instant>,
+    limit: std::time::Duration,
+    give_up: impl Fn() -> bool,
+) -> Option<Instant> {
+    let waiting = Instant::now();
+    loop {
+        let first = first_sample();
+        if first.is_some() || waiting.elapsed() >= limit || give_up() {
+            return first;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A device that Windows lists, by its own id.
+///
+/// cpal's default device is another thing: a virtual one that Windows opens on one of
+/// a few worker threads of its own, in the multithreaded COM apartment. The device
+/// notifications of cpal run on the same threads. When a device goes away, they leave
+/// their thread in a single-threaded apartment. `ActivateAudioInterfaceAsync` then
+/// fails with RPC_E_CHANGED_MODE each time that it gets such a thread, and it gets no
+/// other after some more changes. That lasted for more than a minute in a real call.
+/// A device by id opens on the calling thread, and it has no notifications.
+#[cfg(feature = "streaming")]
+pub(crate) fn listed_device(device: &cpal::Device) -> Option<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cached_default_host().device_by_id(&device.id().ok()?)
+}
+
+/// Whether the recording must stop. Ctrl+C sets the flag, and `minutes stop` leaves a
+/// file.
+#[cfg(feature = "streaming")]
+fn stop_requested(stop_flag: &AtomicBool) -> bool {
+    if crate::pid::check_and_clear_sentinel() {
+        tracing::info!("stop sentinel detected — stopping dual-source recording");
+        stop_flag.store(true, Ordering::Relaxed);
+    }
+    stop_flag.load(Ordering::Relaxed)
+}
+
+/// Opens the microphone of a recording whose call side is placed by the clock, so the
+/// microphone must keep to the clock as well. Also returns the time of its first sample,
+/// which must come within `limit`.
+#[cfg(feature = "streaming")]
+fn start_microphone_on_clock(
+    voice_override: Option<&str>,
+    limit: std::time::Duration,
+    stop_flag: &AtomicBool,
+) -> Result<(AudioStream, Instant), CaptureError> {
+    let device = select_input_device(cached_default_host(), voice_override)?;
+    let device = listed_device(&device).ok_or(CaptureError::DeviceNotFound)?;
+    let voice = AudioStream::start_on_clock(&device)?;
+    let give_up = || stop_requested(stop_flag) || voice.has_error();
+    if let Some(origin) = first_sample_time(|| voice.first_sample(), limit, give_up) {
+        return Ok((voice, origin));
+    }
+    let message = format!("the microphone \"{}\" sent no audio", voice.device_name);
+    retire_capture_resource(voice);
+    if stop_flag.load(Ordering::Relaxed) {
+        return Err(CaptureError::EmptyRecording);
+    }
+    Err(CaptureError::Io(std::io::Error::other(message)))
+}
+
+/// Starts both sides of a call that is recorded through WASAPI loopback. An error also
+/// names the side that failed.
+#[cfg(feature = "streaming")]
+fn start_on_clock(
+    plan: &DualCapturePlan,
+    system_backend: &mut dyn crate::system_audio_backend::SystemAudioBackend,
+    system_tx: Sender<AudioChunk>,
+    first_audio_limit: std::time::Duration,
+    stop_flag: &AtomicBool,
+) -> Result<(AudioStream, crate::system_audio_backend::StreamHandle), (&'static str, CaptureError)>
+{
+    let voice_override = plan.voice_override.as_deref();
+    let (voice, origin) = start_microphone_on_clock(voice_override, first_audio_limit, stop_flag)
+        .map_err(|error| ("the microphone", error))?;
+    // The voice stem begins with the first sample that the microphone delivers, so the
+    // call side begins at that same moment.
+    match system_backend.start_at(system_tx, origin) {
+        Ok(system) => Ok((voice, system)),
+        Err(error) => {
+            retire_capture_resource(voice);
+            Err(("the capture of the call side", error))
+        }
+    }
+}
+
+/// How long both sides may fail to start again before the recording ends. When a headset
+/// goes off, Windows can need a moment to offer another microphone.
+#[cfg(feature = "streaming")]
+const RESTART_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the first of these attempts waits for audio. A microphone that sends nothing
+/// must leave time for another attempt.
+#[cfg(feature = "streaming")]
+const RESTART_AUDIO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Starts both sides again. `None` ends the recording.
+#[cfg(feature = "streaming")]
+fn restart_on_clock(
+    plan: &DualCapturePlan,
+    system_backend: &mut dyn crate::system_audio_backend::SystemAudioBackend,
+    system_tx: &Sender<AudioChunk>,
+    stop_flag: &AtomicBool,
+) -> Option<(AudioStream, crate::system_audio_backend::StreamHandle)> {
+    let stopped = || stop_requested(stop_flag);
+    let restarted = try_until(RESTART_LIMIT, RESTART_AUDIO_LIMIT, stopped, |wait| {
+        start_on_clock(plan, system_backend, system_tx.clone(), wait, stop_flag)
+    });
+    match restarted {
+        Ok(streams) => Some(streams),
+        Err(_) if stop_flag.load(Ordering::Relaxed) => None,
+        Err((side, error)) => {
+            report_call_capture(
+                "error",
+                "call_capture_stopped",
+                &format!("The recording stops, because {side} cannot be started again: {error}. The audio until now is kept."),
+            );
+            None
+        }
+    }
+}
+
+/// Repeats `attempt` until it works, and returns its last error after `limit`. The
+/// attempt gets the time that it may wait: `first`, and all that is left after one that
+/// used its time up. Some headsets need more than `first` each time that they open.
+#[cfg(feature = "streaming")]
+fn try_until<T, E: std::fmt::Debug>(
+    limit: std::time::Duration,
+    first: std::time::Duration,
+    give_up: impl Fn() -> bool,
+    mut attempt: impl FnMut(std::time::Duration) -> Result<T, E>,
+) -> Result<T, E> {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+    let started = Instant::now();
+    let left = || limit.saturating_sub(started.elapsed());
+    let mut longest = first;
+    loop {
+        let (begun, wait) = (Instant::now(), longest.min(left()));
+        match attempt(wait) {
+            Err(error) if left() > PAUSE && !give_up() => {
+                tracing::debug!(?error, "the devices are not ready");
+                if begun.elapsed() >= wait {
+                    longest = limit;
+                }
+                std::thread::sleep(PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Notices what the streams of a call recording do not report. Both sides then start
+/// again, because the time between them is not known any more.
+#[cfg(feature = "streaming")]
+#[derive(Default)]
+struct SharedClock {
+    /// The time of the first sample of the call side. It moves when the computer slept.
+    origin: Option<Instant>,
+    /// The packets of the microphone, and when their number last changed.
+    heard: Option<(u64, Instant)>,
+    checked: Option<Instant>,
+}
+
+#[cfg(feature = "streaming")]
+impl SharedClock {
+    /// A microphone always sends packets, also while nobody speaks.
+    const NO_AUDIO: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Call this many times per second. `origin` is `None` for a call side that is not
+    /// placed by the clock, and then nothing is wrong.
+    fn is_broken(&mut self, origin: Option<Instant>, packets: u64, now: Instant) -> bool {
+        let Some(origin) = origin else {
+            return false;
+        };
+        let slept = self
+            .origin
+            .replace(origin)
+            .is_some_and(|last| last != origin);
+        // Nothing arrives while the computer sleeps, and that is no fault.
+        let since_check = self.checked.replace(now).map(|last| now - last);
+        let paused = since_check.is_some_and(|time| time >= Self::NO_AUDIO);
+        let heard = self.heard.filter(|(count, _)| *count == packets && !paused);
+        let (_, heard_at) = *self.heard.insert(heard.unwrap_or((packets, now)));
+        slept || now.saturating_duration_since(heard_at) >= Self::NO_AUDIO
+    }
+}
+
+/// Say it in the terminal and in the log file. The desktop app has only the log file.
+/// A trace would show the message in the terminal a second time.
+#[cfg(feature = "streaming")]
+pub(crate) fn report_call_capture(level: &str, step: &str, message: &str) {
+    eprintln!("[minutes] {message}");
+    crate::logging::append_log(&serde_json::json!({
+        "ts": chrono::Local::now().to_rfc3339(),
+        "level": level,
+        "step": step,
+        "message": message,
+    }))
+    .ok();
+}
+
+/// Whether the call side of a finished recording holds nothing at all.
+#[cfg(feature = "streaming")]
+fn call_side_is_empty(
+    source: &str,
+    call_backend: crate::system_audio_backend::CaptureBackendKind,
+    content: &StemContent,
+) -> bool {
+    source == "system"
+        && call_backend == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback
+        && content.written > 0
+        && content.nonzero == 0
 }
 
 #[cfg(feature = "streaming")]
@@ -1793,13 +2141,31 @@ fn record_to_wav_dual_source(
         screen_context_session_id.as_deref(),
     );
 
-    let mut voice_stream = Some(AudioStream::start(plan.voice_override.as_deref())?);
+    // WASAPI loopback places the call side by the clock. The other backends count samples
+    // on both sides.
+    let on_clock = plan.call_capture_backend
+        == crate::system_audio_backend::CaptureBackendKind::WasapiLoopback;
+    let mut voice_stream = if on_clock {
+        None
+    } else {
+        Some(AudioStream::start(plan.voice_override.as_deref())?)
+    };
     let (system_tx, mut system_rx) = crossbeam_channel::bounded(DUAL_SYSTEM_QUEUE_CAPACITY);
     let mut system_backend = crate::system_audio_backend::system_audio_backend_for_config(
         config,
         plan.call_override.clone(),
     )?;
-    let mut system_stream = Some(system_backend.start(system_tx)?);
+    let mut system_stream = if on_clock {
+        let backend = system_backend.as_mut();
+        let (voice, system) =
+            start_on_clock(&plan, backend, system_tx, FIRST_AUDIO_LIMIT, &stop_flag)
+                .map_err(|(_, error)| error)?;
+        voice_stream = Some(voice);
+        Some(system)
+    } else {
+        Some(system_backend.start(system_tx)?)
+    };
+    let mut shared_clock = SharedClock::default();
     let system_device_name = system_stream
         .as_ref()
         .and_then(|stream| stream.route().device_name)
@@ -1873,11 +2239,9 @@ fn record_to_wav_dual_source(
         let current_level = audio_level();
         if let Some(event) = mic_silence.observe(
             Instant::now(),
-            crate::mic_silence::MicLevelSample {
-                mic_level: current_level,
-                mic_muted: crate::streaming::is_mic_muted(),
-                remote_audio_active: false,
-            },
+            writers
+                .source_levels
+                .mic_sample(crate::streaming::is_mic_muted()),
         ) {
             match event {
                 crate::mic_silence::MicSilenceEvent::Alert(alert) => {
@@ -1930,6 +2294,11 @@ fn record_to_wav_dual_source(
                 .as_ref()
                 .is_some_and(|stream| stream.has_error())
             || device_monitor.check_changes().is_some()
+            || shared_clock.is_broken(
+                system_stream.as_ref().and_then(|stream| stream.origin()),
+                voice_stream.as_ref().map_or(0, AudioStream::packets),
+                Instant::now(),
+            )
         {
             tracing::warn!("dual-source stream issue detected — attempting restart");
             let retired_voice_rx = voice_stream
@@ -1937,6 +2306,13 @@ fn record_to_wav_dual_source(
                 .expect("voice stream should stay active")
                 .receiver
                 .clone();
+            if on_clock {
+                // The driver of a microphone that failed can hang when it is closed.
+                if let Some(voice) = voice_stream.take() {
+                    voice.finish();
+                    retire_capture_resource(voice);
+                }
+            }
             drop(voice_stream.take());
             drop(system_stream.take());
             let (system_tx, new_system_rx) = slots.begin_next_generation(
@@ -1945,10 +2321,22 @@ fn record_to_wav_dual_source(
                 crate::streaming::is_mic_muted,
             );
 
-            match (
-                AudioStream::start(plan.voice_override.as_deref()),
-                system_backend.start(system_tx),
-            ) {
+            let restarted = if on_clock {
+                let backend = system_backend.as_mut();
+                let Some((voice, system)) =
+                    restart_on_clock(&plan, backend, &system_tx, &stop_flag)
+                else {
+                    break;
+                };
+                shared_clock = SharedClock::default();
+                (Ok(voice), Ok(system))
+            } else {
+                (
+                    AudioStream::start(plan.voice_override.as_deref()),
+                    system_backend.start(system_tx),
+                )
+            };
+            match restarted {
                 (Ok(new_voice), Ok(new_system)) => {
                     let new_system_name = new_system
                         .route()
@@ -2017,6 +2405,13 @@ fn record_to_wav_dual_source(
         slots.flush_through(slots.safe_slot(), &mut writers, &live_tx, &mut slot_stats)?;
     }
 
+    if let Some(voice) = voice_stream.as_ref().filter(|_| on_clock) {
+        // Audio after a stall waits until its place is known. This is the last read.
+        voice.finish();
+        let no_more = crossbeam_channel::never();
+        slots.drain(&voice.receiver, &no_more, crate::streaming::is_mic_muted);
+    }
+
     // Final flush: write any remaining slots (pad with silence for missing sources)
     slots.flush_through(slots.last_slot(), &mut writers, &live_tx, &mut slot_stats)?;
 
@@ -2056,7 +2451,15 @@ fn record_to_wav_dual_source(
     // budget error hours later in another subsystem, about audio that was by
     // then unrecoverable.
     for (source, content) in stem_contents {
-        if content.looks_zero_stuffed() {
+        if call_side_is_empty(source, plan.call_capture_backend, &content) {
+            report_call_capture(
+                "warn",
+                "system_audio_never_heard",
+                "WARNING: the call side of this recording is completely silent. Windows played nothing on the default output or on the default communications device. If you heard the other side, the call app plays on another device: choose the default device in its audio settings.",
+            );
+        }
+        if content.looks_zero_stuffed() && zeros_mean_corruption(source, plan.call_capture_backend)
+        {
             let percent = content.nonzero_ratio().unwrap_or(0.0) * 100.0;
             eprintln!(
                 "[minutes] WARNING: the {source} stem is {percent:.1}% audio and the rest exact silence. That is the signature of a corrupted capture, not a quiet room. Keep the recording and report it."
@@ -2229,7 +2632,7 @@ pub fn record_to_wav_with_lifecycle(
 ) -> Result<(), CaptureError> {
     use cpal::traits::DeviceTrait;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if INPUT_SHUTDOWNS.load(Ordering::Acquire) != 0 {
         return Err(CaptureError::CaptureOwnerBusy);
     }
@@ -3333,6 +3736,16 @@ fn infer_recording_intent(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+const MICROPHONE_ONLY_CALL_HINT: &str = "To record both sides, use the desktop app's native call capture path or choose a system-audio device like BlackHole.";
+#[cfg(target_os = "windows")]
+const MICROPHONE_ONLY_CALL_HINT: &str = "To record both sides, run `minutes record --call` or set [recording.sources] call = \"auto\". Both record what Windows plays, with no extra driver.";
+
+#[cfg(not(target_os = "windows"))]
+const MISSING_CALL_ROUTE_HINT: &str = "To record both sides, choose a loopback/system-audio device like BlackHole for the call source or use the desktop app's native call capture path.";
+#[cfg(target_os = "windows")]
+const MISSING_CALL_ROUTE_HINT: &str = "To record both sides, connect speakers or headphones, and run `minutes record --call` or set [recording.sources] call = \"auto\". Both record what Windows plays, with no extra driver.";
+
 fn evaluate_capture_preflight(
     mode: CaptureMode,
     requested_intent: Option<RecordingIntent>,
@@ -3365,7 +3778,7 @@ fn evaluate_capture_preflight(
             ));
         } else {
             blocking_reason = Some(format!(
-                "Minutes inferred a call capture, but '{}' looks like a microphone input, not a call-audio route. To record both sides, use the desktop app's native call capture path or choose a system-audio device like BlackHole. If you intentionally want mic-only capture, explicitly allow degraded call capture.",
+                "Minutes inferred a call capture, but '{}' looks like a microphone input, not a call-audio route. {MICROPHONE_ONLY_CALL_HINT} If you intentionally want mic-only capture, explicitly allow degraded call capture.",
                 input_device
             ));
             blocking_kind = Some(CapturePreflightBlockKind::CallRoute);
@@ -3449,7 +3862,7 @@ pub fn preflight_recording_with_native_call_capture(
             }
         } else if !preflight.allow_degraded {
             preflight.blocking_reason = Some(format!(
-                "Minutes inferred a call capture, but '{}' does not include a recognized system-audio route. To record both sides, choose a loopback/system-audio device like BlackHole for the call source or use the desktop app's native call capture path. If you intentionally want mic-only capture, explicitly allow degraded call capture.",
+                "Minutes inferred a call capture, but '{}' does not include a recognized system-audio route. {MISSING_CALL_ROUTE_HINT} If you intentionally want mic-only capture, explicitly allow degraded call capture.",
                 preflight.input_device
             ));
             preflight.blocking_kind = Some(CapturePreflightBlockKind::CallRoute);
@@ -3730,8 +4143,13 @@ pub fn list_devices_categorized() -> Vec<CategorizedDevice> {
 }
 
 /// Auto-detect a loopback/system-audio device for `--call` / `call = "auto"`.
-/// Returns the device name if found, None otherwise.
+/// Returns the value for `[recording.sources] call` if found, None otherwise.
+/// That is a device name, except on Windows: every output device can be recorded
+/// there, so the value is the WASAPI loopback route and no driver is needed.
 pub fn detect_loopback_device() -> Option<String> {
+    if windows_plays_to_an_output() {
+        return Some(crate::system_audio_backend::WASAPI_LOOPBACK_CAPTURE_BACKEND.into());
+    }
     let devices = list_devices_categorized();
     devices
         .into_iter()
@@ -4454,6 +4872,50 @@ mod tests {
         assert!(error.contains("application name"));
     }
 
+    #[cfg(all(target_os = "windows", feature = "streaming"))]
+    #[test]
+    fn windows_call_capture_needs_no_virtual_cable() {
+        let sources = |call: &str| crate::config::SourcesConfig {
+            voice: Some("default".into()),
+            call: Some(call.into()),
+        };
+        let mut config = Config::default();
+        config.recording.sources = Some(sources("auto"));
+        assert_eq!(
+            resolve_system_audio_probe_device(&config)
+                .unwrap()
+                .as_deref(),
+            Some("wasapi-loopback")
+        );
+
+        // A named device still wins over the automatic route.
+        config.recording.sources = Some(sources("CABLE Output"));
+        assert_eq!(
+            resolve_system_audio_probe_device(&config)
+                .unwrap()
+                .as_deref(),
+            Some("CABLE Output")
+        );
+
+        config.recording.capture_backend = "wasapi-loopback".into();
+        let error = resolve_system_audio_probe_device(&config).unwrap_err();
+        assert!(error.contains("CABLE Output"), "{error}");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn digital_silence_in_a_wasapi_loopback_stem_is_not_corruption() {
+        use crate::system_audio_backend::CaptureBackendKind::{CoreAudioTap, Cpal, WasapiLoopback};
+
+        // Nobody speaks for most of a call, and Windows then plays exact zeros.
+        assert!(!zeros_mean_corruption("system", WasapiLoopback));
+        assert!(zeros_mean_corruption("voice", WasapiLoopback));
+        for backend in [Cpal, CoreAudioTap] {
+            assert!(zeros_mean_corruption("system", backend));
+            assert!(zeros_mean_corruption("voice", backend));
+        }
+    }
+
     #[test]
     fn categorize_camo_microphone_is_not_false_positive() {
         // Critical regression test: Camo Microphone is a REAL microphone
@@ -4940,6 +5402,593 @@ mod tests {
     #[test]
     fn dual_source_restart_twice_does_not_pad_the_middle_of_either_stem() {
         assert_dual_source_restart_preserves_stems(&[400, 50, 25]);
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn the_recording_starts_with_the_first_microphone_sample_and_not_before() {
+        use std::time::Duration;
+
+        // A Bluetooth headset needs about a second to switch its microphone on.
+        let started = Instant::now();
+        let expected = started + Duration::from_millis(300);
+        let first = || (Instant::now() >= expected).then_some(expected);
+        let limit = Duration::from_secs(5);
+        assert_eq!(first_sample_time(first, limit, || false), Some(expected));
+
+        // A microphone that never delivers is an error, and a recording that stops does
+        // not wait for it at all.
+        let limit = Duration::from_millis(100);
+        assert_eq!(first_sample_time(|| None, limit, || false), None);
+        let stopping = Instant::now();
+        let limit = Duration::from_secs(60);
+        assert_eq!(first_sample_time(|| None, limit, || true), None);
+        assert!(stopping.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_restart_waits_for_a_device_for_some_time_and_then_fails() {
+        use std::time::Duration;
+
+        let mut attempts = 0;
+        let mut third_works = |_| {
+            attempts += 1;
+            (attempts == 3)
+                .then_some(())
+                .ok_or(CaptureError::DeviceNotFound)
+        };
+        let (limit, each) = (Duration::from_secs(5), Duration::from_secs(1));
+        assert!(try_until(limit, each, || false, &mut third_works).is_ok());
+
+        let mut never = |_| Err::<(), _>(CaptureError::DeviceNotFound);
+        let started = Instant::now();
+        let limit = Duration::from_millis(300);
+        assert!(try_until(limit, each, || false, &mut never).is_err());
+        let limit = Duration::from_secs(60);
+        assert!(try_until(limit, each, || true, &mut never).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Such a microphone uses all the time that an attempt has.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_microphone_that_sends_nothing_leaves_time_for_another_attempt() {
+        use std::time::Duration;
+
+        let started = Instant::now();
+        let limit = Duration::from_millis(900);
+        let mut ends = Vec::new();
+        let silent = |wait| {
+            ends.push(started.elapsed() + wait);
+            std::thread::sleep(wait);
+            Err::<(), _>(CaptureError::DeviceNotFound)
+        };
+        assert!(try_until(limit, Duration::from_millis(270), || false, silent).is_err());
+        assert!(ends.len() >= 2, "{ends:?}");
+        // This clock began a moment before that of `try_until`.
+        let latest = limit + Duration::from_millis(100);
+        assert!(ends.iter().all(|end| *end < latest), "{ends:?}");
+        assert!(RESTART_LIMIT >= RESTART_AUDIO_LIMIT * 3);
+    }
+
+    /// Such a headset passes the start of a recording, so a restart must not end it.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_microphone_that_is_slow_after_each_open_survives_a_restart() {
+        use std::time::Duration;
+
+        let needs = Duration::from_secs(6);
+        let mut waits = Vec::new();
+        let slow = |wait| {
+            waits.push(wait);
+            if wait >= needs {
+                return Ok(());
+            }
+            std::thread::sleep(wait);
+            Err(CaptureError::DeviceNotFound)
+        };
+        assert!(try_until(RESTART_LIMIT, RESTART_AUDIO_LIMIT, || false, slow).is_ok());
+        assert_eq!(waits.len(), 2, "{waits:?}");
+    }
+
+    /// A device that is not there yet takes no time, and the one that comes next can
+    /// still be silent once.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_microphone_that_is_silent_once_gets_a_second_attempt() {
+        use std::time::Duration;
+
+        let mut attempts = 0;
+        let silent_once = |wait| {
+            attempts += 1;
+            match attempts {
+                1 => Err(CaptureError::DeviceNotFound),
+                2 => {
+                    std::thread::sleep(wait);
+                    Err(CaptureError::DeviceNotFound)
+                }
+                _ => Ok(()),
+            }
+        };
+        let (limit, first) = (Duration::from_millis(1500), Duration::from_millis(300));
+        assert!(try_until(limit, first, || false, silent_once).is_ok());
+        assert_eq!(attempts, 3);
+    }
+
+    /// `minutes stop` is another process, and a microphone can send nothing for seconds.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_stop_from_another_process_ends_the_wait_for_the_microphone() {
+        use std::time::Duration;
+
+        crate::test_support::with_temp_home(|_| {
+            let stop_flag = AtomicBool::new(false);
+            let limit = Duration::from_secs(20);
+            assert!(!stop_requested(&stop_flag));
+            crate::pid::write_stop_sentinel().unwrap();
+            let started = Instant::now();
+            assert_eq!(
+                first_sample_time(|| None, limit, || stop_requested(&stop_flag)),
+                None
+            );
+            assert!(
+                stop_flag.load(Ordering::Relaxed),
+                "the screen capture reads the flag"
+            );
+            crate::pid::check_and_clear_sentinel();
+
+            let failing = |_| Err::<(), _>(CaptureError::DeviceNotFound);
+            let stopped = || stop_requested(&stop_flag);
+            assert!(try_until(limit, limit, stopped, failing).is_err());
+            assert!(started.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn both_sides_start_again_after_a_sleep_and_for_a_microphone_that_goes_silent() {
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let hour = Duration::from_secs(3_600);
+        let healthy = || {
+            let mut clock = SharedClock::default();
+            for step in 0..100 {
+                assert!(!clock.is_broken(Some(start), step, at(step * 50)));
+            }
+            clock
+        };
+
+        let mut clock = healthy();
+        assert!(!clock.is_broken(Some(start), 99, at(6_900)));
+        assert!(clock.is_broken(Some(start), 99, at(6_950)), "no packets");
+
+        // The first check after a sleep can come before the first packet.
+        let mut clock = healthy();
+        assert!(!clock.is_broken(Some(start), 99, at(5_000) + hour));
+        assert!(clock.is_broken(Some(start + hour), 99, at(5_050) + hour));
+
+        // The other backends report their errors, and they count samples.
+        let mut clock = SharedClock::default();
+        assert!(!clock.is_broken(None, 0, start));
+        assert!(!clock.is_broken(None, 0, start + hour));
+    }
+
+    /// See `listed_device`. CI has no microphone.
+    #[cfg(all(feature = "streaming", target_os = "windows"))]
+    #[test]
+    fn the_microphone_of_a_call_is_never_the_virtual_default_device() {
+        use cpal::traits::HostTrait;
+        if let Some(virtual_default) = cached_default_host().default_input_device() {
+            assert!(listed_device(&virtual_default).unwrap() != virtual_default);
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_call_side_with_no_sound_at_all_is_reported() {
+        use crate::system_audio_backend::CaptureBackendKind::{CoreAudioTap, WasapiLoopback};
+
+        let mut silent = StemContent::default();
+        silent.record(&[0; 1_600]);
+        let mut heard = silent;
+        heard.record(&[5]);
+        assert!(call_side_is_empty("system", WasapiLoopback, &silent));
+        assert!(!call_side_is_empty("system", WasapiLoopback, &heard));
+        assert!(!call_side_is_empty("voice", WasapiLoopback, &silent));
+        assert!(!call_side_is_empty("system", CoreAudioTap, &silent));
+        let nothing = StemContent::default();
+        assert!(!call_side_is_empty("system", WasapiLoopback, &nothing));
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn dual_source_slots_preserves_slot_zero_when_slot_one_arrives_first_and_never_leaks_orphans() {
+        use crate::streaming::SourceRole;
+
+        let make = |index, source, val: f32| AudioChunk {
+            samples: vec![val; 4],
+            index,
+            rms: val.abs(),
+            timestamp: Instant::now(),
+            source,
+        };
+        let mut slots = DualSourceSlots::default();
+        let mut stats = DualSlotStats::default();
+        let mut emitted = Vec::new();
+
+        // Voice delivers index 1 before system delivers index 0 (e.g. startup skew).
+        slots.queue_voice(make(1, SourceRole::Voice, 0.5), false);
+        slots.queue_system(make(0, SourceRole::Call, 0.25));
+        slots.queue_system(make(1, SourceRole::Call, 0.25));
+
+        // Flush up to safe_slot() (= 0), then arrive a stale duplicate/out-of-order
+        // chunk for already-emitted slot 0: it must be dropped instead of leaking.
+        slots
+            .flush_slots_with::<()>(slots.safe_slot(), &mut stats, |slot, v, s| {
+                emitted.push((slot, v.is_some(), s.is_some()));
+                Ok(())
+            })
+            .unwrap();
+        slots.queue_voice(make(0, SourceRole::Voice, 0.9), false);
+
+        // Final flush must emit slot 1 and leave BOTH pending maps completely empty.
+        slots
+            .flush_slots_with::<()>(slots.last_slot(), &mut stats, |slot, v, s| {
+                emitted.push((slot, v.is_some(), s.is_some()));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(emitted, vec![(0, false, true), (1, true, true)]);
+        assert!(
+            slots.voice.samples.is_empty() && slots.system.samples.is_empty(),
+            "final flush left orphaned entries in pending maps"
+        );
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn dual_source_slots_reconnect_and_ordering_is_exhaustively_proved() {
+        use crate::streaming::SourceRole;
+        use crate::verify::{explore_bfs, ExploreConfig, InvariantFailure, Model};
+        use std::collections::BTreeSet;
+
+        fn chunk(index: u64, source: SourceRole, val: f32) -> AudioChunk {
+            AudioChunk {
+                samples: vec![val],
+                index,
+                rms: val.abs(),
+                timestamp: Instant::now(),
+                source,
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        struct CaptureSlotsState {
+            generation: u8,
+            slot_base: u64,
+            next_slot: Option<u64>,
+            flushed_any: bool,
+            voice_last: Option<u64>,
+            system_last: Option<u64>,
+            voice_pending: Vec<u64>,
+            system_pending: Vec<u64>,
+            voice_gen_next: u64,
+            system_gen_next: u64,
+            emitted_count: u64,
+            double_silence_slots: u64,
+            skipped_a_chunk: bool,
+            violation: Option<(&'static str, String)>,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum SlotAction {
+            VoiceChunk { muted: bool },
+            VoiceSkipOneThenChunk,
+            SystemChunk,
+            FlushSafe,
+            RestartGeneration { stale_system_in_retired_queue: bool },
+            FinalFlush,
+        }
+
+        struct DualSourceModel {
+            max_generations: u8,
+            max_chunks_per_gen: u64,
+        }
+
+        impl DualSourceModel {
+            fn hydrate(state: &CaptureSlotsState) -> DualSourceSlots {
+                let mut voice = PendingSourceSlots {
+                    last: state.voice_last,
+                    samples: BTreeMap::new(),
+                };
+                for &slot in &state.voice_pending {
+                    voice.samples.insert(slot, vec![0.25]);
+                }
+                let mut system = PendingSourceSlots {
+                    last: state.system_last,
+                    samples: BTreeMap::new(),
+                };
+                for &slot in &state.system_pending {
+                    system.samples.insert(slot, vec![0.25]);
+                }
+                DualSourceSlots {
+                    slot_base: state.slot_base,
+                    next_slot: state.next_slot,
+                    flushed_any: state.flushed_any,
+                    voice,
+                    system,
+                }
+            }
+        }
+
+        impl Model for DualSourceModel {
+            type State = CaptureSlotsState;
+            type Action = SlotAction;
+
+            fn init(&self) -> Vec<Self::State> {
+                vec![CaptureSlotsState {
+                    generation: 0,
+                    slot_base: 0,
+                    next_slot: None,
+                    flushed_any: false,
+                    voice_last: None,
+                    system_last: None,
+                    voice_pending: Vec::new(),
+                    system_pending: Vec::new(),
+                    voice_gen_next: 0,
+                    system_gen_next: 0,
+                    emitted_count: 0,
+                    double_silence_slots: 0,
+                    skipped_a_chunk: false,
+                    violation: None,
+                }]
+            }
+
+            fn actions(&self, state: &Self::State, out: &mut Vec<Self::Action>) {
+                if state.violation.is_some() {
+                    return;
+                }
+                if state.voice_gen_next < self.max_chunks_per_gen {
+                    out.push(SlotAction::VoiceChunk { muted: false });
+                    out.push(SlotAction::VoiceChunk { muted: true });
+                    if state.voice_gen_next == 0 && !state.flushed_any {
+                        out.push(SlotAction::VoiceSkipOneThenChunk);
+                    }
+                }
+                if state.system_gen_next < self.max_chunks_per_gen {
+                    out.push(SlotAction::SystemChunk);
+                }
+                out.push(SlotAction::FlushSafe);
+                if state.generation < self.max_generations
+                    && (state.voice_gen_next > 0 || state.system_gen_next > 0)
+                {
+                    out.push(SlotAction::RestartGeneration {
+                        stale_system_in_retired_queue: false,
+                    });
+                    out.push(SlotAction::RestartGeneration {
+                        stale_system_in_retired_queue: true,
+                    });
+                }
+                if !state.voice_pending.is_empty() || !state.system_pending.is_empty() {
+                    out.push(SlotAction::FinalFlush);
+                }
+            }
+
+            fn step(&self, state: &Self::State, action: &Self::Action) -> Option<Self::State> {
+                let mut slots = Self::hydrate(state);
+                let mut stats = DualSlotStats::default();
+                let mut emitted_count = state.emitted_count;
+                let mut double_silence_slots = state.double_silence_slots;
+                let mut skipped_a_chunk = state.skipped_a_chunk;
+                let mut generation = state.generation;
+                let mut voice_gen_next = state.voice_gen_next;
+                let mut system_gen_next = state.system_gen_next;
+                let mut violation = None;
+
+                match *action {
+                    SlotAction::VoiceChunk { muted } => {
+                        let idx = voice_gen_next;
+                        voice_gen_next += 1;
+                        slots.queue_voice(chunk(idx, SourceRole::Voice, 0.5), muted);
+                        if muted {
+                            let expected_slot = slots.slot_base + idx;
+                            if let Some(buf) = slots.voice.samples.get(&expected_slot) {
+                                if buf.iter().any(|&s| s != 0.0) {
+                                    violation = Some((
+                                        "muted_voice_zeroed",
+                                        "muted voice chunk retained non-zero samples".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    SlotAction::VoiceSkipOneThenChunk => {
+                        // Deliver index 1 before index 0 to test early-slot lowering.
+                        skipped_a_chunk = true;
+                        voice_gen_next = 2;
+                        slots.queue_voice(chunk(1, SourceRole::Voice, 0.5), false);
+                    }
+                    SlotAction::SystemChunk => {
+                        let idx = system_gen_next;
+                        system_gen_next += 1;
+                        slots.queue_system(chunk(idx, SourceRole::Call, 0.25));
+                    }
+                    SlotAction::FlushSafe => {
+                        let mut prev_slot = state.next_slot.map(|n| n.saturating_sub(1));
+                        slots
+                            .flush_slots_with::<()>(slots.safe_slot(), &mut stats, |slot, v, s| {
+                                if let Some(prev) = prev_slot {
+                                    if state.flushed_any && slot != prev + 1 {
+                                        violation = Some((
+                                            "contiguous_slots",
+                                            format!("non-contiguous slot {slot} after {prev}"),
+                                        ));
+                                    }
+                                }
+                                prev_slot = Some(slot);
+                                emitted_count += 1;
+                                if v.is_none() && s.is_none() {
+                                    double_silence_slots += 1;
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    SlotAction::RestartGeneration {
+                        stale_system_in_retired_queue,
+                    } => {
+                        let (_vtx, vrx) = crossbeam_channel::bounded::<AudioChunk>(4);
+                        let (stx, srx) = crossbeam_channel::bounded::<AudioChunk>(4);
+                        if stale_system_in_retired_queue {
+                            // Simulate a chunk from the retiring stream still sitting in
+                            // its channel during teardown (#1374 / #1376).
+                            let _ = stx.try_send(chunk(system_gen_next, SourceRole::Call, 0.25));
+                        }
+                        let (_new_stx, _new_srx) = slots.begin_next_generation(vrx, srx, || false);
+                        generation += 1;
+                        voice_gen_next = 0;
+                        system_gen_next = 0;
+                    }
+                    SlotAction::FinalFlush => {
+                        slots
+                            .flush_slots_with::<()>(slots.last_slot(), &mut stats, |_slot, v, s| {
+                                emitted_count += 1;
+                                if v.is_none() && s.is_none() {
+                                    double_silence_slots += 1;
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                        if !slots.voice.samples.is_empty() || !slots.system.samples.is_empty() {
+                            violation = Some((
+                                "no_orphaned_slots_after_final_flush",
+                                format!(
+                                    "orphaned slots remained: voice={:?}, system={:?}",
+                                    slots.voice.samples.keys().collect::<Vec<_>>(),
+                                    slots.system.samples.keys().collect::<Vec<_>>()
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                // Every pending key must be >= next_slot whenever next_slot is set.
+                if violation.is_none() {
+                    if let Some(next_slot) = slots.next_slot {
+                        let orphans: BTreeSet<u64> = slots
+                            .voice
+                            .samples
+                            .keys()
+                            .chain(slots.system.samples.keys())
+                            .copied()
+                            .filter(|&k| k < next_slot)
+                            .collect();
+                        if !orphans.is_empty() {
+                            violation = Some((
+                                "no_unreachable_pending_slots",
+                                format!(
+                                    "pending slots {orphans:?} fell behind next_slot {next_slot}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                Some(CaptureSlotsState {
+                    generation,
+                    slot_base: slots.slot_base,
+                    next_slot: slots.next_slot,
+                    flushed_any: slots.flushed_any,
+                    voice_last: slots.voice.last,
+                    system_last: slots.system.last,
+                    voice_pending: slots.voice.samples.keys().copied().collect(),
+                    system_pending: slots.system.samples.keys().copied().collect(),
+                    voice_gen_next,
+                    system_gen_next,
+                    emitted_count,
+                    double_silence_slots,
+                    skipped_a_chunk,
+                    violation,
+                })
+            }
+
+            fn check(&self, state: &Self::State, broken: &mut Vec<InvariantFailure>) {
+                if let Some((inv, detail)) = &state.violation {
+                    broken.push(InvariantFailure::new(inv, detail.clone()));
+                    return;
+                }
+                if !state.skipped_a_chunk && state.double_silence_slots > 0 {
+                    broken.push(InvariantFailure::new(
+                        "no_double_silence_slot_from_restart",
+                        format!(
+                            "emitted {} double-silence slot(s) across contiguous restart",
+                            state.double_silence_slots
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let verdict = explore_bfs(
+            &DualSourceModel {
+                max_generations: 1,
+                max_chunks_per_gen: 2,
+            },
+            ExploreConfig {
+                max_states: 15_000,
+                max_depth: 14,
+            },
+        );
+        verdict.assert_proved("dual_source_slots_reconnect_and_ordering");
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn dual_source_remote_audio_never_masks_a_silent_microphone() {
+        use crate::mic_silence::{MicSilenceAlertKind, MicSilenceDetector, MicSilenceEvent};
+
+        let speech: Vec<f32> = (0..DUAL_SOURCE_SLOT_SAMPLES)
+            .map(|i| 0.2 * (i as f32 * 0.17).sin())
+            .collect();
+        let silence = vec![0.0f32; DUAL_SOURCE_SLOT_SAMPLES];
+
+        // Replays one minute of slots through the real writer and the detector.
+        let run = |voice: &[f32], system: &[f32]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writers = DualCaptureWriters::new(&dir.path().join("call.wav")).unwrap();
+            let mut detector = MicSilenceDetector::default();
+            let start = Instant::now();
+            let event = (0..600u64).find_map(|slot| {
+                writers.write_slot(voice, system, &None).unwrap();
+                detector.observe(
+                    start + std::time::Duration::from_millis(slot * 100),
+                    writers.source_levels.mic_sample(false),
+                )
+            });
+            (writers.source_levels, event)
+        };
+
+        let (levels, event) = run(&silence, &speech);
+        assert_eq!(levels.voice, 0);
+        assert!(levels.system >= 2);
+        assert!(
+            levels.mic_sample(false).remote_audio_active,
+            "system audio must be reported as remote activity"
+        );
+        assert!(
+            matches!(event, Some(MicSilenceEvent::Alert(alert))
+                if alert.kind == MicSilenceAlertKind::NeverHeard),
+            "a loud call must not hide a dead microphone, got {event:?}"
+        );
+
+        let (levels, event) = run(&speech, &silence);
+        assert!(levels.voice >= 2);
+        assert!(!levels.mic_sample(false).remote_audio_active);
+        assert_eq!(event, None, "a working microphone must not alert");
     }
 
     fn test_config() -> crate::config::RecordingConfig {
@@ -5519,3 +6568,7 @@ mod stem_content_tests {
         assert!(!at.looks_zero_stuffed());
     }
 }
+
+#[cfg(all(test, feature = "streaming"))]
+#[path = "capture_loopback_tests.rs"]
+mod loopback_tests;

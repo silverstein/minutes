@@ -15,7 +15,7 @@ pub enum CaptureError {
     DeviceNotFound,
 
     #[cfg(target_os = "windows")]
-    #[error("audio device not found — is VB-CABLE installed? See https://vb-audio.com/Cable/")]
+    #[error("audio device not found — check that a microphone and speakers or headphones are enabled in Windows Settings > System > Sound")]
     DeviceNotFound,
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

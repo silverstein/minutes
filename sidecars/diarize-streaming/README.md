@@ -48,7 +48,7 @@ streaming_diarize_config = "callhome"
 
 - **args:** `--model <path.onnx>` (required), `--config callhome|dihard3` (default `callhome`).
 - **stdin:** repeated frames = `u32` LE byte-length `L`, then `L` bytes of `f32` LE PCM (16 kHz mono). A clean EOF flushes and exits 0.
-- **stdout:** NDJSON. First line `{"event":"ready","latency_s":F,"chunk_len":N}`; then one `{"start_ms":U,"end_ms":U,"speaker":N}` per segment (absolute offsets); on EOF `{"event":"flush_done","segments":N}`.
+- **stdout:** NDJSON. First line `{"event":"ready","latency_s":F,"chunk_len":N,"progress":true}`; then one `{"start_ms":U,"end_ms":U,"speaker":N}` per segment (absolute offsets), and `{"event":"progress","processed_ms":U}` after the segments of each step (everything before `U` is diarized, silence included); on EOF `{"event":"flush_done","segments":N}`.
 - **stderr:** logs / fatal errors; nonzero exit on fatal error.
 - **Contract:** the consumer MUST drain stdout concurrently with writing stdin (separate threads), or a full stdout pipe can deadlock the single-threaded sidecar. Output is low-volume, so this is a correctness contract, not throughput.
 

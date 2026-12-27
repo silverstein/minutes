@@ -972,6 +972,15 @@ impl LiveTranscriptWriter {
 
     fn maybe_write_heartbeat(&mut self) {
         if self.last_status_write.elapsed() >= SIDECAR_HEARTBEAT_INTERVAL {
+            // The last line before a pause should not wait for the next one.
+            #[cfg(feature = "streaming-diarize")]
+            if let Some(diarizer) = self.streaming_diarizer.as_mut() {
+                if diarizer.tracker.pending_len() > 0 {
+                    let diarized = diarizer.sidecar.snapshot();
+                    let backfills = diarizer.tracker.drain_backfills(&diarized);
+                    self.emit_speaker_backfills(backfills);
+                }
+            }
             match self.stall_diagnostic() {
                 Some(diagnostic) => {
                     self.write_status(LiveStatusState::Degraded, 0, Some(&diagnostic))
@@ -1031,12 +1040,12 @@ impl LiveTranscriptWriter {
                         (end_ms.saturating_sub(duration_ms), end_ms)
                     })
                 });
-                let segments = diarizer.sidecar.segments();
+                let diarized = diarizer.sidecar.snapshot();
                 let resolved_speaker = match (speaker, effective_span) {
                     (Some(vp_name), Some((start_ms, end_ms))) => {
                         diarizer
                             .tracker
-                            .bind_voiceprint_name(start_ms, end_ms, &vp_name, &segments);
+                            .bind_voiceprint_name(start_ms, end_ms, &vp_name, &diarized);
                         Some(vp_name)
                     }
                     (Some(vp_name), None) => Some(vp_name),
@@ -1046,12 +1055,11 @@ impl LiveTranscriptWriter {
                         end_ms,
                         offset_ms,
                         duration_ms,
-                        &segments,
+                        &diarized,
                     ),
                     (None, None) => None,
                 };
-                let max_end = diarizer.sidecar.max_emitted_end_ms();
-                let backfills = diarizer.tracker.drain_backfills(&segments, max_end, false);
+                let backfills = diarizer.tracker.drain_backfills(&diarized);
                 (resolved_speaker, backfills)
             } else {
                 (speaker, Vec::new())
@@ -1138,12 +1146,19 @@ impl LiveTranscriptWriter {
 
     /// Finalize the WAV file and return session summary.
     fn finalize(mut self) -> (usize, f64, PathBuf) {
+        let duration = self.start_time.elapsed().as_secs_f64();
+        // The audio is made safe first: the diarizer below can take seconds to
+        // stop, and the process may be killed in that time.
+        if let Some(writer) = self.wav_writer.take() {
+            if let Err(e) = writer.finalize() {
+                tracing::warn!("WAV finalize failed: {}", e);
+            }
+        }
         #[cfg(feature = "streaming-diarize")]
         if let Some(mut diarizer) = self.streaming_diarizer.take() {
             let dropped = diarizer.sidecar.dropped_chunks();
-            let segments = diarizer.sidecar.finish();
-            let max_end = segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
-            let backfills = diarizer.tracker.drain_backfills(&segments, max_end, true);
+            let diarized = diarizer.sidecar.finish();
+            let backfills = diarizer.tracker.drain_backfills(&diarized);
             if dropped > 0 {
                 tracing::warn!(
                     dropped_chunks = dropped,
@@ -1156,12 +1171,6 @@ impl LiveTranscriptWriter {
             coverage.finish();
         }
         self.mark_stopped();
-        if let Some(writer) = self.wav_writer.take() {
-            if let Err(e) = writer.finalize() {
-                tracing::warn!("WAV finalize failed: {}", e);
-            }
-        }
-        let duration = self.start_time.elapsed().as_secs_f64();
         (self.line_count, duration, self.jsonl_path)
     }
 }
@@ -1776,6 +1785,7 @@ fn run_inner(
     let mut was_speaking = false;
     let mut utterance_samples: usize = 0;
     let mut speech_samples_total: usize = 0;
+    let mut pre_roll = crate::vad::AudioPreRollBuffer::new(crate::vad::DEFAULT_PRE_ROLL_SAMPLES);
     let max_utterance_secs = config.live_transcript.max_utterance_secs.max(5);
     let max_utterance_samples = (max_utterance_secs as usize).saturating_mul(16000);
 
@@ -1987,6 +1997,7 @@ fn run_inner(
                     apple_utterance_samples.clear();
                     #[cfg(feature = "parakeet")]
                     parakeet_utterance_samples.clear();
+                    pre_roll.clear();
                     utterance_samples = 0;
                     was_speaking = false;
                     continue;
@@ -2070,6 +2081,7 @@ fn run_inner(
                         apple_utterance_samples.clear();
                         #[cfg(feature = "parakeet")]
                         parakeet_utterance_samples.clear();
+                        pre_roll.clear();
                         utterance_samples = 0;
                         was_speaking = false;
                         continue;
@@ -2126,9 +2138,14 @@ fn run_inner(
         let vad_result = vad.process(chunk.rms);
 
         if vad_result.speaking {
+            let pre_roll_samples = if !was_speaking {
+                pre_roll.take()
+            } else {
+                Vec::new()
+            };
             was_speaking = true;
-            utterance_samples += chunk.samples.len();
-            speech_samples_total += chunk.samples.len();
+            utterance_samples += pre_roll_samples.len() + chunk.samples.len();
+            speech_samples_total += pre_roll_samples.len() + chunk.samples.len();
             if let Some(publisher) = partial_publisher.as_mut() {
                 publisher.begin_utterance(audio_received_at);
             }
@@ -2136,16 +2153,26 @@ fn run_inner(
             if apple_live_enabled {
                 #[cfg(target_os = "macos")]
                 {
+                    if !pre_roll_samples.is_empty() {
+                        apple_utterance_samples.extend_from_slice(&pre_roll_samples);
+                    }
                     apple_utterance_samples.extend_from_slice(&chunk.samples);
                 }
             } else if parakeet_live_enabled {
                 #[cfg(feature = "parakeet")]
                 {
+                    if !pre_roll_samples.is_empty() {
+                        parakeet_utterance_samples.extend_from_slice(&pre_roll_samples);
+                    }
                     parakeet_utterance_samples.extend_from_slice(&chunk.samples);
                 }
             } else if let Ok(whisper_ctx) = ensure_live_whisper_ctx(&mut whisper_ctx, config) {
                 // Shadow keeps its own copy of what whisper is fed: StreamingWhisper
                 // does not hand its buffer back. No-op unless shadow is armed.
+                if !pre_roll_samples.is_empty() {
+                    writer.push_shadow_samples(&pre_roll_samples);
+                    streaming.accumulate(&pre_roll_samples);
+                }
                 writer.push_shadow_samples(&chunk.samples);
                 if let Some(sr) = streaming.feed(&chunk.samples, whisper_ctx) {
                     if let Some(publisher) = partial_publisher.as_mut() {
@@ -2203,6 +2230,7 @@ fn run_inner(
                     tracing::error!("JSONL write failed — stopping session to prevent data loss");
                     break;
                 }
+                pre_roll.clear();
                 utterance_samples = 0;
                 was_speaking = false;
             }
@@ -2246,9 +2274,12 @@ fn run_inner(
                 tracing::error!("JSONL write failed — stopping session to prevent data loss");
                 break;
             }
+            pre_roll.clear();
             utterance_samples = 0;
             was_speaking = false;
             // No silence timeout — keep running until stop
+        } else {
+            pre_roll.push(&chunk.samples);
         }
     }
 
@@ -2344,10 +2375,10 @@ impl RecordingSidecarVad {
     fn new(config: &Config) -> Self {
         #[cfg(feature = "vad-ort")]
         {
-            return Self::new_with_ort_constructor(
+            Self::new_with_ort_constructor(
                 config,
                 crate::silero_vad::OrtSileroVad::new_catching_unwind,
-            );
+            )
         }
         #[cfg(not(feature = "vad-ort"))]
         {
@@ -4678,6 +4709,15 @@ fn read_since_line_from_path(
     path: &Path,
     since_line: usize,
 ) -> Result<Vec<TranscriptLine>, MinutesError> {
+    let events_path = crate::events::active_events_path();
+    read_since_line_with_events(path, &events_path, since_line)
+}
+
+fn read_since_line_with_events(
+    path: &Path,
+    events_path: &Path,
+    since_line: usize,
+) -> Result<Vec<TranscriptLine>, MinutesError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -4685,6 +4725,7 @@ fn read_since_line_from_path(
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut lines = Vec::new();
+    let mut earliest_ts: Option<DateTime<Local>> = None;
 
     for line_result in reader.lines() {
         let line_str = match line_result {
@@ -4699,15 +4740,48 @@ fn read_since_line_from_path(
             continue;
         }
         match serde_json::from_str::<TranscriptLine>(&line_str) {
-            Ok(tl) if tl.line > since_line => lines.push(tl),
-            Ok(_) => {} // before cursor
+            Ok(tl) => {
+                if earliest_ts.is_none() {
+                    earliest_ts = Some(tl.ts);
+                }
+                if tl.line > since_line {
+                    lines.push(tl);
+                }
+            }
             Err(e) => {
                 tracing::warn!("skipping malformed JSONL line: {}", e);
             }
         }
     }
 
+    if !lines.is_empty() {
+        apply_live_speaker_backfills(&mut lines, path, events_path, earliest_ts);
+    }
+
     Ok(lines)
+}
+
+fn apply_live_speaker_backfills(
+    lines: &mut [TranscriptLine],
+    transcript_path: &Path,
+    events_path: &Path,
+    earliest_ts: Option<DateTime<Local>>,
+) {
+    let backfills =
+        crate::events::load_live_speaker_backfills(events_path, transcript_path, earliest_ts);
+    if backfills.is_empty() {
+        return;
+    }
+    let mut by_key: std::collections::HashMap<(usize, u64, u64), String> =
+        std::collections::HashMap::with_capacity(backfills.len());
+    for bf in backfills {
+        by_key.insert((bf.line, bf.offset_ms, bf.duration_ms), bf.speaker);
+    }
+    for tl in lines.iter_mut() {
+        if let Some(speaker) = by_key.get(&(tl.line, tl.offset_ms, tl.duration_ms)) {
+            tl.speaker = Some(speaker.clone());
+        }
+    }
 }
 
 /// Read transcript lines from the last N milliseconds (wall clock time).
@@ -5256,6 +5330,79 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].line, 4);
         assert_eq!(lines[1].line, 5);
+    }
+
+    #[test]
+    fn read_since_line_overlays_live_speaker_assigned_without_cross_session_bleed() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript_path = dir.path().join("live-transcript.jsonl");
+        let events_path = dir.path().join("events.jsonl");
+        let now = Local::now();
+
+        let line1 = TranscriptLine {
+            line: 1,
+            ts: now,
+            offset_ms: 1000,
+            duration_ms: 2500,
+            text: "First utterance".into(),
+            speaker: None,
+        };
+        let line2 = TranscriptLine {
+            line: 2,
+            ts: now,
+            offset_ms: 4000,
+            duration_ms: 1800,
+            text: "Second utterance".into(),
+            speaker: Some("Mat".into()),
+        };
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&line1).unwrap(),
+                serde_json::to_string(&line2).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // Stale event from an hour ago must be ignored even if line/offset match.
+        let mut stale =
+            crate::events::EventEnvelope::new(crate::events::MinutesEvent::LiveSpeakerAssigned {
+                session_id: Some("old-session".into()),
+                source: "recording-sidecar".into(),
+                transcript_path: transcript_path.display().to_string(),
+                line: 2,
+                speaker: "STALE_SPEAKER".into(),
+                offset_ms: 4000,
+                duration_ms: 1800,
+            });
+        stale.timestamp = now - chrono::Duration::hours(1);
+
+        // Current-session backfill for line 1 must apply cleanly.
+        let fresh =
+            crate::events::EventEnvelope::new(crate::events::MinutesEvent::LiveSpeakerAssigned {
+                session_id: Some("cur-session".into()),
+                source: "recording-sidecar".into(),
+                transcript_path: transcript_path.display().to_string(),
+                line: 1,
+                speaker: "SPEAKER_1".into(),
+                offset_ms: 1000,
+                duration_ms: 2500,
+            });
+        std::fs::write(
+            &events_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&stale).unwrap(),
+                serde_json::to_string(&fresh).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let read = read_since_line_with_events(&transcript_path, &events_path, 0).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].speaker.as_deref(), Some("SPEAKER_1"));
+        assert_eq!(read[1].speaker.as_deref(), Some("Mat"));
     }
 
     #[test]
@@ -8033,6 +8180,68 @@ mod tests {
 
     #[cfg(all(unix, feature = "streaming-diarize"))]
     #[test]
+    fn finalize_saves_the_wav_before_it_waits_for_a_stuck_diarizer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_home(|| {
+            let tmp = tempdir().unwrap();
+            let pid_file = tmp.path().join("pid");
+            let script = tmp.path().join("stuck-sidecar.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                    pid_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_model = tmp.path().join("model.onnx");
+            std::fs::write(&fake_model, b"fake-onnx").unwrap();
+
+            let mut config = Config::default();
+            config.live_transcript.save_wav = true;
+            config.live_transcript.streaming_diarize = true;
+            config.live_transcript.streaming_diarize_bin = Some(script);
+            config.live_transcript.streaming_diarize_model = Some(fake_model);
+            let mut writer = LiveTranscriptWriter::new(
+                &config,
+                Some("stuck-diarizer".into()),
+                TranscriptSource::Standalone,
+            )
+            .unwrap();
+            assert!(writer.streaming_diarizer.is_some());
+            writer.write_audio(&[0.25; 16_000]);
+
+            let wav = pid::live_transcript_wav_path();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let wait_for = |ready: &dyn Fn() -> bool| {
+                while !ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ready()
+            };
+            let pid = || {
+                let text = std::fs::read_to_string(&pid_file).ok()?;
+                text.trim().parse::<i32>().ok()
+            };
+            assert!(wait_for(&|| pid().is_some()), "the sidecar started");
+
+            let finalizing = std::thread::spawn(move || writer.finalize());
+            let saved = wait_for(&|| {
+                hound::WavReader::open(&wav).is_ok_and(|reader| reader.duration() == 16_000)
+            });
+            let still_waiting = !finalizing.is_finished();
+            // SAFETY: signals the child this test started and has not reaped.
+            unsafe { libc::kill(pid().unwrap(), libc::SIGKILL) };
+            finalizing.join().unwrap();
+            assert!(saved, "the WAV must not wait for the diarizer");
+            assert!(still_waiting, "the diarizer was still holding up finalize");
+        });
+    }
+
+    #[cfg(all(unix, feature = "streaming-diarize"))]
+    #[test]
     fn streaming_diarize_populates_inline_binds_voiceprint_and_backfills_on_finalize() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -8074,7 +8283,7 @@ mod tests {
                 let count = writer
                     .streaming_diarizer
                     .as_ref()
-                    .map(|d| d.sidecar.segments().len())
+                    .map(|d| d.sidecar.snapshot().segments.len())
                     .unwrap_or(0);
                 if count >= 1 {
                     break;
@@ -8109,11 +8318,21 @@ mod tests {
             let (line_count, _, jsonl_path) = writer.finalize();
             assert_eq!(line_count, 3);
 
+            // Raw live-transcript.jsonl remains strictly append-only (line 3 has no inline speaker).
+            let raw_lines: Vec<TranscriptLine> = std::fs::read_to_string(&jsonl_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<TranscriptLine>(l).unwrap())
+                .collect();
+            assert_eq!(raw_lines.len(), 3);
+            assert_eq!(raw_lines[2].speaker, None);
+
+            // Reader path overlays the delayed append-only LiveSpeakerAssigned backfill.
             let lines = read_since_line_from_path(&jsonl_path, 0).unwrap();
             assert_eq!(lines.len(), 3);
             assert_eq!(lines[0].speaker.as_deref(), Some("Mat"));
             assert_eq!(lines[1].speaker.as_deref(), Some("Mat"));
-            assert_eq!(lines[2].speaker, None);
+            assert_eq!(lines[2].speaker.as_deref(), Some("SPEAKER_2"));
 
             // Verify delayed append-only LiveSpeakerAssigned event resolved line 3 -> SPEAKER_2.
             let events = crate::events::read_events(None, Some(50));

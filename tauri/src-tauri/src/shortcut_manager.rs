@@ -110,6 +110,10 @@ pub struct ShortcutStateMachine {
     pub key_down_started_at: Option<Instant>,
     pub active_capture: Option<CaptureStyle>,
     pub capture_started_at: Option<Instant>,
+    /// The latest press turned out to be a keyboard chord after its hold
+    /// capture was requested. Startup reads this to catch a discard that
+    /// arrived before the session could observe it.
+    pub press_discarded: bool,
 }
 
 /// Actions the state machine tells the caller to take.
@@ -153,6 +157,7 @@ impl ShortcutStateMachine {
         }
         self.key_down = true;
         self.key_down_started_at = Some(Instant::now());
+        self.press_discarded = false;
 
         if is_session_active || self.active_capture.is_some() {
             return StateMachineAction::None;
@@ -208,6 +213,26 @@ impl ShortcutStateMachine {
 
         // Short tap with no active session = start locked mode.
         StateMachineAction::StartLocked
+    }
+
+    /// The held key became part of a keyboard chord (fn+Delete, fn+Arrow).
+    ///
+    /// Only the hold capture this same press started is discarded. A latched
+    /// capture, or a session started anywhere else, keeps running: editing with
+    /// fn chords during hands-free dictation must never throw the audio away.
+    /// The monitor sends no release after a chord, so the press ends here.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn handle_chord_cancel(&mut self) -> StateMachineAction {
+        let owns_capture = self.key_down && matches!(self.active_capture, Some(CaptureStyle::Hold));
+        self.key_down = false;
+        self.key_down_started_at = None;
+        if !owns_capture {
+            return StateMachineAction::None;
+        }
+        self.active_capture = None;
+        self.capture_started_at = None;
+        self.press_discarded = true;
+        StateMachineAction::Stop { discard: true }
     }
 
     /// Whether the current capture should be discarded (too short to be useful).
@@ -507,6 +532,17 @@ impl ShortcutManager {
         (slot, action)
     }
 
+    /// Handle a key press that turned into a keyboard chord. Returns the action
+    /// to execute AFTER the caller drops the lock.
+    #[cfg(target_os = "macos")]
+    pub fn handle_chord_cancel(&mut self, slot: ShortcutSlot) -> StateMachineAction {
+        self.slots
+            .get_mut(&slot)
+            .map_or(StateMachineAction::None, |active| {
+                active.state_machine.handle_chord_cancel()
+            })
+    }
+
     /// Update native monitor lifecycle status.
     #[cfg(target_os = "macos")]
     pub fn update_native_status(
@@ -749,6 +785,22 @@ pub fn execute_action(app: &tauri::AppHandle, slot: ShortcutSlot, action: StateM
                     }
                 }
                 crate::commands::show_user_notification(app, slot.label(), &e);
+                return;
+            }
+            // Starting a session resets its stop and cancel flags, so a chord
+            // that landed during startup would be lost and the capture would run
+            // with no key held. Repeat the discard now that it can be seen.
+            let discarded =
+                app.try_state::<Arc<Mutex<ShortcutManager>>>()
+                    .is_some_and(|mgr_state| {
+                        mgr_state.lock().is_ok_and(|mgr| {
+                            mgr.slots
+                                .get(&slot)
+                                .is_some_and(|active| active.state_machine.press_discarded)
+                        })
+                    });
+            if discarded {
+                stop_slot_session(app, slot, true);
             }
         }
         StateMachineAction::StartLocked => {
@@ -917,6 +969,27 @@ fn handle_native_event_callback(
                         state.dictation_stop_flag.store(true, Ordering::Relaxed);
                     }
                 }
+            }
+        }
+        minutes_core::hotkey_macos::HotkeyEvent::ChordCancelled => {
+            let action = match mgr_state.lock() {
+                Ok(mut mgr) => mgr.handle_chord_cancel(slot),
+                Err(e) => {
+                    eprintln!("[shortcut_manager] mutex poisoned on chord: {}", e);
+                    return;
+                }
+            }; // lock dropped
+            if !matches!(action, StateMachineAction::None) {
+                minutes_core::logging::log_step(
+                    "dictation_cancel_request",
+                    "",
+                    0,
+                    serde_json::json!({ "source": "fn_chord", "slot": slot.as_str() }),
+                );
+                let app_clone = app.clone();
+                std::thread::spawn(move || {
+                    execute_action(&app_clone, slot, action);
+                });
             }
         }
         minutes_core::hotkey_macos::HotkeyEvent::Press => {
@@ -1161,6 +1234,64 @@ mod tests {
             action,
             StateMachineAction::Stop { discard: false }
         ));
+    }
+
+    #[test]
+    fn chord_during_latched_dictation_keeps_it_running() {
+        let mut sm = ShortcutStateMachine::default();
+        sm.handle_press(false);
+        assert!(matches!(sm.handle_release(true), StateMachineAction::Lock));
+
+        // fn+Delete and fn+Arrow while hands-free: press, chord, no release.
+        for _ in 0..3 {
+            assert!(matches!(sm.handle_press(true), StateMachineAction::None));
+            assert!(matches!(sm.handle_chord_cancel(), StateMachineAction::None));
+            assert!(matches!(sm.active_capture, Some(CaptureStyle::Locked)));
+            assert!(!sm.press_discarded);
+        }
+
+        // The next lone tap still finishes the dictation and keeps its audio.
+        sm.handle_press(true);
+        assert!(matches!(
+            sm.handle_release(true),
+            StateMachineAction::Stop { discard: false }
+        ));
+    }
+
+    #[test]
+    fn chord_discards_only_the_hold_its_own_press_started() {
+        let mut sm = ShortcutStateMachine::default();
+        assert!(matches!(
+            sm.handle_press(false),
+            StateMachineAction::StartHold
+        ));
+        assert!(matches!(
+            sm.handle_chord_cancel(),
+            StateMachineAction::Stop { discard: true }
+        ));
+        assert!(
+            sm.press_discarded,
+            "startup must be able to see the discard"
+        );
+        assert!(sm.active_capture.is_none());
+        // A repeated chord has nothing left to cancel.
+        assert!(matches!(sm.handle_chord_cancel(), StateMachineAction::None));
+
+        // No release follows a chord, so the next press must start afresh.
+        assert!(matches!(
+            sm.handle_press(false),
+            StateMachineAction::StartHold
+        ));
+        assert!(!sm.press_discarded);
+    }
+
+    #[test]
+    fn chord_leaves_a_session_started_elsewhere_alone() {
+        let mut sm = ShortcutStateMachine::default();
+        // Dictation was started from the app, not from this shortcut.
+        assert!(matches!(sm.handle_press(true), StateMachineAction::None));
+        assert!(matches!(sm.handle_chord_cancel(), StateMachineAction::None));
+        assert!(!sm.press_discarded);
     }
 
     #[test]

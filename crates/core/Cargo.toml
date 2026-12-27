@@ -47,6 +47,12 @@ vad-ort = ["streaming", "dep:ort", "dep:ndarray"]
 # answers. Without it that fallback returns a diagnostic placeholder as if it
 # were a transcript, which is worse than either engine failing honestly.
 engine-sherpa = ["dep:libloading", "whisper"]
+# Opt-in cross-platform transcribe.cpp plugin loader (RFC 0010, off by default).
+# Loads crates/transcribe-plugin inside a supervised worker process so ggml
+# never collides with whisper-rs and native crashes cannot take down capture.
+# Implies `whisper` so missing plugin/model or worker failure degrades honestly
+# to Whisper rather than returning a diagnostic placeholder.
+engine-transcribe = ["dep:libloading", "whisper"]
 # Voice Live: push-to-talk spoken assistant over a realtime speech model (RFC 0007).
 # Implies `streaming` for the 16 kHz mic stream. Blocking WebSocket (tungstenite +
 # rustls) so core stays tokio-free. Off by default: it is a cloud provider.

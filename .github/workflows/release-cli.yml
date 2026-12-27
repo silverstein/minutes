@@ -46,22 +46,22 @@ jobs:
             os: macos-latest
             binary: minutes
             asset: minutes-macos-arm64
-            # The loader adds about 0.1 MiB to the CLI. The isolated runtime is
-            # packaged in the sherpa archive below so it does not conflict with
-            # diarization's newer ONNX Runtime.
-            features: parakeet,metal,engine-sherpa,voice-live
+            # The loader adds about 0.1 MiB to the CLI. The isolated runtimes are
+            # packaged in separate plugin archives so they do not conflict with
+            # diarization's ONNX Runtime or Whisper's ggml.
+            features: parakeet,metal,engine-sherpa,engine-transcribe,voice-live
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             binary: minutes.exe
             asset: minutes-windows-x64.exe
-            features: parakeet
+            features: parakeet,engine-transcribe
           - target: x86_64-unknown-linux-gnu
             # Compile inside Debian 12 so the published binary starts on that
             # baseline. The host stays Ubuntu only because GitHub has no Debian runner.
             os: ubuntu-24.04
             binary: minutes
             asset: minutes-linux-x64
-            features: parakeet
+            features: parakeet,engine-transcribe
 
     steps:
       - uses: actions/checkout@v7
@@ -509,9 +509,202 @@ jobs:
           draft: true
           files: minutes.mcpb
 
+  # Separate versioned transcribe.cpp plugin artifacts (RFC 0010).
+  # Never merged into the Sherpa or bare CLI archives so existing MCP auto-install
+  # extractors (`crates/mcp/src/autoInstall.ts`) remain 100% compatible.
+  transcribe_plugin:
+    name: Package transcribe plugin (${{ matrix.asset }})
+    needs: release_readiness
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: minutes-transcribe-plugin-linux-x64.tar.gz
+          - os: windows-latest
+            asset: minutes-transcribe-plugin-windows-x64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/transcribe-plugin -> target
+
+      - name: Build, verify, and package Linux transcribe plugin (Debian 12 baseline)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_BMI2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AMX_TILE=OFF -DGGML_AMX_INT8=OFF -DGGML_AMX_BF16=OFF"
+        run: |
+          set -euo pipefail
+          (cd crates/transcribe-plugin && ../../.github/scripts/run-in-linux-release-debian12.sh cargo build --release --locked)
+          out="minutes-transcribe-plugin-linux-x64"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp -f crates/transcribe-plugin/target/release/libminutes_transcribe.so "$out/libminutes_transcribe.so"
+          python3 scripts/check_linux_glibc.py "$out/libminutes_transcribe.so"
+          .github/scripts/run-in-linux-release-debian12.sh \
+            env -C /tmp -u LD_LIBRARY_PATH python3 \
+              /workspace/scripts/verify_transcribe_plugin.py \
+              "/workspace/$out/libminutes_transcribe.so"
+          tar czf "${{ matrix.asset }}" "$out"
+
+      - name: Build, verify, and package Windows transcribe plugin
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location crates/transcribe-plugin
+          try {
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          } finally {
+            Pop-Location
+          }
+          $out = 'minutes-transcribe-plugin-windows-x64'
+          Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item 'crates/transcribe-plugin/target/release/minutes_transcribe.dll' (Join-Path $out 'minutes_transcribe.dll') -Force
+          Push-Location $env:RUNNER_TEMP
+          try {
+            python "$env:GITHUB_WORKSPACE\scripts\verify_transcribe_plugin.py" "$env:GITHUB_WORKSPACE\$out\minutes_transcribe.dll"
+            if ($LASTEXITCODE -ne 0) { throw "verify_transcribe_plugin.py failed" }
+          } finally {
+            Pop-Location
+          }
+          Compress-Archive -Path "$out\*" -DestinationPath '${{ matrix.asset }}' -Force
+
+      - name: Upload transcribe plugin artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+      - name: Upload transcribe plugin release asset
+        uses: softprops/action-gh-release@v3
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          draft: true
+          files: ${{ matrix.asset }}
+
+  macos_transcribe_plugin:
+    name: Package signed macOS transcribe plugin (${{ matrix.asset }})
+    needs: [release_readiness, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+            asset: minutes-transcribe-plugin-macos-arm64.tar.gz
+            dir: minutes-transcribe-plugin-macos-arm64
+          - os: macos-15-intel
+            arch: x64
+            asset: minutes-transcribe-plugin-macos-x64.tar.gz
+            dir: minutes-transcribe-plugin-macos-x64
+    runs-on: ${{ matrix.os }}
+    # Developer ID credentials are environment-scoped, matching macos_sherpa_archive.
+    environment: production-release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/transcribe-plugin -> target
+
+      - name: Download the arm64 CLI artifact for packaged-host smoke
+        if: matrix.arch == 'arm64'
+        uses: actions/download-artifact@v8
+        with:
+          name: minutes-macos-arm64
+          path: release-input
+
+      - name: Build, sign, verify, and package macOS transcribe plugin
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          (cd crates/transcribe-plugin && cargo build --release --locked)
+          out="${{ matrix.dir }}"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp -f crates/transcribe-plugin/target/release/libminutes_transcribe.dylib "$out/libminutes_transcribe.dylib"
+          if [[ -f crates/transcribe-plugin/target/release/default.metallib ]]; then
+            cp -f crates/transcribe-plugin/target/release/default.metallib "$out/default.metallib"
+          fi
+
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            keychain="$RUNNER_TEMP/minutes-transcribe-release.keychain-db"
+            certificate="$RUNNER_TEMP/minutes-transcribe-release.p12"
+            keychain_password="$(openssl rand -hex 24)"
+            python3 - "$certificate" <<'PY'
+          import base64
+          import os
+          import pathlib
+          import sys
+
+          pathlib.Path(sys.argv[1]).write_bytes(
+              base64.b64decode(os.environ["APPLE_CERTIFICATE"], validate=True)
+          )
+          PY
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$certificate" -k "$keychain" \
+              -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: \
+              -s -k "$keychain_password" "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain"
+            security find-identity -v -p codesigning "$keychain" \
+              | grep -Fq "$APPLE_SIGNING_IDENTITY"
+            codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" "$out/libminutes_transcribe.dylib"
+            codesign --verify --strict --verbose=4 "$out/libminutes_transcribe.dylib"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::error::Apple signing credentials are required for a release archive"
+            exit 1
+          else
+            echo "Apple signing credentials unavailable; producing an ad-hoc signed workflow-dispatch artifact"
+            codesign --force --options runtime --sign - "$out/libminutes_transcribe.dylib"
+          fi
+
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH python3 \
+            "$GITHUB_WORKSPACE/scripts/verify_transcribe_plugin.py" \
+            "$GITHUB_WORKSPACE/$out/libminutes_transcribe.dylib")
+          if [[ "${{ matrix.arch }}" == "arm64" && -f "release-input/minutes-macos-arm64" ]]; then
+            smoke="$RUNNER_TEMP/transcribe-host-smoke"
+            rm -rf "$smoke"
+            mkdir -p "$smoke"
+            cp -f "release-input/minutes-macos-arm64" "$smoke/minutes"
+            chmod 755 "$smoke/minutes"
+            cp -f "$out/libminutes_transcribe.dylib" "$smoke/libminutes_transcribe.dylib"
+            "$smoke/minutes" health --json >/dev/null
+          fi
+          COPYFILE_DISABLE=1 tar czf "${{ matrix.asset }}" "$out"
+
+      - name: Upload macOS transcribe plugin artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+      - name: Upload macOS transcribe plugin release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          files: ${{ matrix.asset }}
+
   checksums:
     name: Publish CLI checksums
-    needs: [release_readiness, build, macos_sherpa_archive, mcpb]
+    needs: [release_readiness, build, macos_sherpa_archive, mcpb, transcribe_plugin, macos_transcribe_plugin]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     # The updater signing key is environment-scoped. Keep it out of the

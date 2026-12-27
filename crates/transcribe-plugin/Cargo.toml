@@ -1,0 +1,39 @@
+[package]
+name = "minutes-transcribe-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Isolated transcribe.cpp speech engine plugin for Minutes (RFC 0010)"
+
+[lib]
+name = "minutes_transcribe"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# Opt-in Vulkan backend for Linux/Windows x86_64 separate GPU plugin artifacts (Phase 1.6).
+vulkan = ["transcribe-cpp/vulkan"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Pinned to exact audited anomalyco/transcribe.cpp perf/metal-parakeet-encoder commit.
+# default-features = false so platform targets control Metal/Vulkan explicitly
+# (Intel macOS stays CPU-only per RFC 0010 Section 7.1).
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "ead6971ec1fc537786df1c668cffced9e764fba9", default-features = false }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "ead6971ec1fc537786df1c668cffced9e764fba9", default-features = false, features = ["metal"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+hound = "3.5"
+libloading = "0.9"
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+strip = "symbols"

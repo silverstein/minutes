@@ -226,6 +226,14 @@ pub mod search;
 pub mod search_index;
 pub(crate) mod self_reference;
 pub mod sensitive;
+// Always compiled: curated GGUF catalog, immutable content-addressed storage,
+// and SHA-256 verification for `engine = "transcribe"` (RFC 0010).
+pub mod transcribe_engine;
+/// Runtime loader for the isolated `transcribe.cpp` plugin (RFC 0010).
+#[cfg(feature = "engine-transcribe")]
+pub mod transcribe_plugin;
+/// Supervised child-process execution boundary for `engine = "transcribe"` (RFC 0010).
+pub mod transcribe_worker;
 // Always compiled: the path/resolution helpers are pure std/Config so `setup`
 // can install models without the engine. Only `transcribe_samples` is gated.
 pub mod sherpa_engine;

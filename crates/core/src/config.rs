@@ -282,6 +282,7 @@ impl Default for VoiceConfig {
 #[serde(default)]
 pub struct TranscriptionConfig {
     /// Transcription engine preference: "auto" (default), "whisper", "sherpa",
+    /// "transcribe" (opt-in supervised transcribe.cpp GGUF plugin, RFC 0010),
     /// "parakeet", "apple-speech", or "openai-compatible" (remote batch only).
     /// Auto selects sherpa Parakeet v3 only on
     /// Apple Silicon when the engine is compiled and the model is installed;
@@ -382,6 +383,14 @@ pub struct TranscriptionConfig {
     /// joiner `.onnx` + `tokens.txt`) for the opt-in `engine-sherpa` engine. Empty
     /// resolves to the default models dir (or the `MINUTES_SHERPA_MODEL_DIR` override).
     pub sherpa_model_dir: String,
+    /// Verified GGUF catalog model ID for `engine = "transcribe"` (RFC 0010).
+    /// Default: `"parakeet-tdt-0.6b-v3-q8_0"`.
+    #[serde(default = "default_transcribe_model")]
+    pub transcribe_model: String,
+    /// Compute backend preference for `engine = "transcribe"`:
+    /// `"auto"` (default: GPU where supported with CPU fallback), `"metal"`, or `"cpu"`.
+    #[serde(default = "default_transcribe_backend")]
+    pub transcribe_backend: String,
     /// Maximum number of knowledge-graph phrases to pass via `--boost`.
     /// Set to 0 to disable phrase boosting. Default: off until tuned further.
     pub parakeet_boost_limit: usize,
@@ -457,6 +466,14 @@ pub struct TranscriptionConfig {
     /// available; everywhere else it is a no-op.
     #[serde(default)]
     pub apple_speech_shadow: bool,
+}
+
+fn default_transcribe_model() -> String {
+    crate::transcribe_engine::DEFAULT_TRANSCRIBE_MODEL_ID.into()
+}
+
+fn default_transcribe_backend() -> String {
+    crate::transcribe_engine::DEFAULT_TRANSCRIBE_BACKEND.into()
 }
 
 pub const VALID_PARAKEET_MODELS: &[&str] = &["tdt-ctc-110m", "tdt-600m"];
@@ -1916,6 +1933,8 @@ impl Default for TranscriptionConfig {
             parakeet_binary: "parakeet".into(),
             parakeet_model: "tdt-600m".into(),
             sherpa_model_dir: String::new(),
+            transcribe_model: default_transcribe_model(),
+            transcribe_backend: default_transcribe_backend(),
             parakeet_boost_limit: 0,
             parakeet_boost_score: 2.0,
             // Reserved for a future supported GPU transport. Current Linux
@@ -2073,6 +2092,7 @@ impl Config {
                     .transcription
                     .engine
                     .eq_ignore_ascii_case("openai-compatible")
+                || self.transcription.engine.eq_ignore_ascii_case("transcribe")
             {
                 "whisper"
             } else {

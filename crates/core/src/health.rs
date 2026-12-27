@@ -321,6 +321,100 @@ pub fn model_status(config: &Config) -> HealthItem {
         };
     }
     let requested = config.transcription.engine.as_str();
+    if requested.eq_ignore_ascii_case("transcribe") {
+        let whisper_fallback_ready =
+            crate::transcribe::resolve_model_path_by_name(&config.transcription.model, config)
+                .is_ok();
+        let fallback_note = if whisper_fallback_ready {
+            format!(
+                "Whisper fallback '{}' is installed.",
+                config.transcription.model
+            )
+        } else {
+            format!(
+                "Whisper fallback '{}' is NOT installed (run `minutes setup` so fallback works if transcribe fails).",
+                config.transcription.model
+            )
+        };
+        if !cfg!(feature = "engine-transcribe") {
+            return HealthItem {
+                label: "Speech model".into(),
+                state: "attention".into(),
+                detail: format!(
+                    "This build was compiled without `engine-transcribe`. Transcription will fall back to Whisper. {fallback_note}"
+                ),
+                optional: false,
+            };
+        }
+        if !crate::transcribe::transcribe_plugin_present() {
+            return HealthItem {
+                label: "Speech model".into(),
+                state: "attention".into(),
+                detail: format!(
+                    "The transcribe.cpp plugin library is not installed beside this binary. Transcription will fall back to Whisper. {fallback_note}"
+                ),
+                optional: false,
+            };
+        }
+        if let Err(err) = crate::transcribe_engine::backend_supported_on_this_platform(
+            &config.transcription.transcribe_backend,
+        ) {
+            return HealthItem {
+                label: "Speech model".into(),
+                state: "attention".into(),
+                detail: format!("{err}. Transcription will fall back to Whisper. {fallback_note}"),
+                optional: false,
+            };
+        }
+        let Some(model) = crate::transcribe_engine::configured_catalog_model(config) else {
+            return HealthItem {
+                label: "Speech model".into(),
+                state: "attention".into(),
+                detail: format!(
+                    "Configured transcribe_model '{}' is not in the verified catalog. Transcription will fall back to Whisper. {fallback_note}",
+                    config.transcription.transcribe_model
+                ),
+                optional: false,
+            };
+        };
+        if !crate::transcribe_engine::model_fits_language(
+            model,
+            config.transcription.language.as_deref(),
+        ) {
+            return HealthItem {
+                label: "Speech model".into(),
+                state: "attention".into(),
+                detail: format!(
+                    "Configured language '{}' is not supported by {}. Transcription will fall back to Whisper. {fallback_note}",
+                    config.transcription.language.as_deref().unwrap_or("auto"),
+                    model.display_name
+                ),
+                optional: false,
+            };
+        }
+        let installed = crate::transcribe_engine::model_installed_fast(config, model);
+        let weights = crate::transcribe_engine::model_weights_path(config, model);
+        return HealthItem {
+            label: "Speech model".into(),
+            state: if installed { "ready" } else { "attention" }.into(),
+            detail: if installed {
+                format!(
+                    "{} ({}) is installed at {} (backend: {}). {fallback_note}",
+                    model.display_name,
+                    model.license_id,
+                    weights.display(),
+                    config.transcription.transcribe_backend
+                )
+            } else {
+                format!(
+                    "{} is not installed at {}. Run `minutes setup --transcribe` to download it. {fallback_note}",
+                    model.display_name,
+                    weights.display()
+                )
+            },
+            optional: false,
+        };
+    }
     let sherpa_plugin_required = cfg!(feature = "engine-sherpa")
         && (requested.eq_ignore_ascii_case("sherpa")
             || (requested.eq_ignore_ascii_case("auto")

@@ -71,6 +71,12 @@ pub struct CheckpointSpan {
     /// Whisper completed audio in this span after a Sherpa dispatch failure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sherpa_fell_back_to_whisper: bool,
+    /// Whisper completed audio in this span after a `transcribe.cpp` dispatch failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcribe_fell_back_to_whisper: bool,
+    /// Structured engine provenance for this span (RFC 0010 Section 5.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_provenance: Option<transcribe::EngineProvenance>,
 }
 
 /// The spans a host transcribed while recording. Order does not matter.
@@ -341,6 +347,8 @@ impl SpanTranscriber {
             lines: result.lines,
             segments: result.segments,
             sherpa_fell_back_to_whisper: result.stats.sherpa_fell_back_to_whisper,
+            transcribe_fell_back_to_whisper: result.stats.transcribe_fell_back_to_whisper,
+            engine_provenance: result.stats.engine_provenance,
         })
     }
 }
@@ -554,7 +562,12 @@ impl<'a> SourcePass<'a> {
             &self.plan,
             accepted,
             decode,
-            |range, lines, segments, sherpa_fell_back_to_whisper| {
+            |range,
+             lines,
+             segments,
+             sherpa_fell_back_to_whisper,
+             transcribe_fell_back_to_whisper,
+             engine_provenance| {
                 let Some(file) = progress.as_mut() else {
                     return;
                 };
@@ -567,6 +580,8 @@ impl<'a> SourcePass<'a> {
                     lines,
                     segments,
                     sherpa_fell_back_to_whisper,
+                    transcribe_fell_back_to_whisper,
+                    engine_provenance,
                 };
                 match file.add(span) {
                     Ok(()) => {
@@ -633,6 +648,8 @@ fn assemble_source(
         Vec<String>,
         Vec<transcribe::TranscriptSegment>,
         bool,
+        bool,
+        Option<transcribe::EngineProvenance>,
     ),
 ) -> Result<transcribe::ChunkLines, TranscribeError> {
     let mut out = transcribe::ChunkLines {
@@ -660,11 +677,18 @@ fn assemble_source(
             let mut lines = Vec::new();
             let mut segments = Vec::new();
             let mut sherpa_fell_back_to_whisper = false;
+            let mut transcribe_fell_back_to_whisper = false;
+            let mut engine_provenance = None;
             let gap = decode(&groups[first..next], &mut |index, group| {
                 let g = first + index;
                 lines.extend(group.lines.iter().cloned());
                 segments.extend(group.segments.iter().cloned());
                 sherpa_fell_back_to_whisper |= group.stats.sherpa_fell_back_to_whisper;
+                transcribe_fell_back_to_whisper |= group.stats.transcribe_fell_back_to_whisper;
+                engine_provenance = transcribe::merge_engine_provenance(
+                    engine_provenance.take(),
+                    group.stats.engine_provenance.clone(),
+                );
                 let to = cuts[g].min(gap_end);
                 if to.saturating_sub(from) >= SAVE_EVERY_SAMPLES || g == last {
                     finished(
@@ -672,6 +696,8 @@ fn assemble_source(
                         std::mem::take(&mut lines),
                         std::mem::take(&mut segments),
                         std::mem::take(&mut sherpa_fell_back_to_whisper),
+                        std::mem::take(&mut transcribe_fell_back_to_whisper),
+                        engine_provenance.take(),
                     );
                     from = to;
                 }
@@ -684,6 +710,11 @@ fn assemble_source(
             out.lines.extend(span.lines.iter().cloned());
             out.segments.extend(span.segments.iter().cloned());
             out.stats.sherpa_fell_back_to_whisper |= span.sherpa_fell_back_to_whisper;
+            out.stats.transcribe_fell_back_to_whisper |= span.transcribe_fell_back_to_whisper;
+            out.stats.engine_provenance = transcribe::merge_engine_provenance(
+                out.stats.engine_provenance.take(),
+                span.engine_provenance.clone(),
+            );
             covered = span.end_sample as usize;
             while next < groups.len() && groups[next].start() < span.end_sample as usize {
                 next += 1;
@@ -795,8 +826,15 @@ fn fingerprint_with_strategy(config: &Config, hints: &DecodeHints, strategy: &st
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update([0]);
-    hasher.update(transcribe::effective_batch_engine(config).as_bytes());
+    let engine = transcribe::effective_batch_engine(config);
+    hasher.update(engine.as_bytes());
     hasher.update([0]);
+    if engine == "transcribe" {
+        if let Some(model) = crate::transcribe_engine::configured_catalog_model(config) {
+            hasher.update(model.weights.sha256.as_bytes());
+            hasher.update([0]);
+        }
+    }
     hasher.update(strategy.as_bytes());
     hasher.update([0]);
     hasher.update(format!("{:?}", config.transcription).as_bytes());
@@ -837,6 +875,8 @@ mod tests {
             lines: vec![format!("[0:{:02}] span at {start}", start / SAMPLE_RATE)],
             segments: Vec::new(),
             sherpa_fell_back_to_whisper: false,
+            transcribe_fell_back_to_whisper: false,
+            engine_provenance: None,
         }
     }
 

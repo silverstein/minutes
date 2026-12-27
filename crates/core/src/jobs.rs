@@ -2543,6 +2543,8 @@ mod tests {
                     lines: vec!["[0:00] said while recording".into()],
                     segments: Vec::new(),
                     sherpa_fell_back_to_whisper: false,
+                    transcribe_fell_back_to_whisper: false,
+                    engine_provenance: None,
                 }],
                 ..Default::default()
             };
@@ -2680,6 +2682,8 @@ mod tests {
                         lines: vec!["[0:00] finished before the crash".into()],
                         segments: Vec::new(),
                         sherpa_fell_back_to_whisper: false,
+                        transcribe_fell_back_to_whisper: false,
+                        engine_provenance: None,
                     }],
                     ..Default::default()
                 };

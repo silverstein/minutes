@@ -118,6 +118,18 @@ if [[ ",$MINUTES_BUILD_FEATURES," == *,engine-sherpa,* ]]; then
         codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE/Contents/MacOS/$lib"
     done
 fi
+if [[ ",$MINUTES_BUILD_FEATURES," == *,engine-transcribe,* ]]; then
+    (cd crates/transcribe-plugin && MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked)
+    cp -f "crates/transcribe-plugin/target/release/libminutes_transcribe.dylib" \
+        "$APP_BUNDLE/Contents/MacOS/libminutes_transcribe.dylib"
+    codesign --force --options runtime --sign "$SIGN_ID" \
+        "$APP_BUNDLE/Contents/MacOS/libminutes_transcribe.dylib"
+    if [[ -f "crates/transcribe-plugin/target/release/default.metallib" ]]; then
+        mkdir -p "$APP_BUNDLE/Contents/Resources/transcribe"
+        cp -f "crates/transcribe-plugin/target/release/default.metallib" \
+            "$APP_BUNDLE/Contents/Resources/transcribe/default.metallib"
+    fi
+fi
 (cd crates/embed-worker && cargo build --release --locked)
 cp -f crates/embed-worker/target/release/minutes-embed-worker "$APP_BUNDLE/Contents/MacOS/minutes-embed-worker"
 codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE/Contents/MacOS/minutes-embed-worker"

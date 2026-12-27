@@ -75,6 +75,8 @@ jobs:
               # so `cargo clippy --all` never reaches it and only the filter
               # keeps it covered.
               - 'crates/sherpa-plugin/**'
+              # Excluded from the workspace (isolated transcribe.cpp cdylib).
+              - 'crates/transcribe-plugin/**'
               # Also excluded from the workspace (it compiles a pinned llama.cpp).
               - 'crates/embed-worker/**'
               - 'crates/archive-convert/**'
@@ -274,6 +276,27 @@ jobs:
         run: |
           cargo check -p minutes-core --no-default-features --features diarize,engine-sherpa
           cargo check -p minutes-core --no-default-features --features vad-ort,engine-sherpa
+
+      - name: Transcribe plugin loader coexists with every engine feature (RFC 0010)
+        run: |
+          cargo check -p minutes-core --no-default-features --features engine-transcribe
+          cargo check -p minutes-core --no-default-features --features diarize,engine-transcribe
+          cargo check -p minutes-core --no-default-features --features vad-ort,engine-transcribe
+          cargo check -p minutes-core --no-default-features --features engine-sherpa,engine-transcribe
+
+      - name: The host image must not link transcribe-cpp directly (RFC 0010)
+        shell: bash
+        run: |
+          if cargo tree -p minutes-core --no-default-features \
+              --features engine-transcribe,diarize,engine-sherpa 2>/dev/null | grep -q 'transcribe-cpp'; then
+            echo "::error::minutes-core links transcribe-cpp directly; ggml symbol isolation is broken"
+            exit 1
+          fi
+          echo "host graph is free of transcribe-cpp"
+
+      - name: Supervised transcribe worker IPC, timeout, and startup-error contracts
+        run: cargo test -p minutes-cli --no-default-features --features engine-transcribe --test transcribe_worker -- --test-threads=1
+        timeout-minutes: 10
 
       - name: Test optional engine and streaming-diarization contracts
         # Loader/IPC and synthetic VAD tests only; no model or audio device.
@@ -1332,11 +1355,81 @@ jobs:
             (cd /tmp && python3 "$GITHUB_WORKSPACE/scripts/verify_sherpa_plugin_loads.py" "$relocated/$layout/libminutes_sherpa.dylib")
           done
 
+  transcribe_plugin:
+    name: Transcribe plugin (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/transcribe-plugin -> target
+
+      - name: Build, test, and verify macOS transcribe plugin
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          (cd crates/transcribe-plugin && cargo build --release --locked && cargo test --release --locked)
+          relocated="$RUNNER_TEMP/transcribe-relocated"
+          rm -rf "$relocated"
+          mkdir -p "$relocated"
+          cp -f crates/transcribe-plugin/target/release/libminutes_transcribe.dylib "$relocated/libminutes_transcribe.dylib"
+          codesign --force --options runtime --sign - "$relocated/libminutes_transcribe.dylib"
+          codesign --verify --strict "$relocated/libminutes_transcribe.dylib"
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH python3 "$GITHUB_WORKSPACE/scripts/verify_transcribe_plugin.py" "$relocated/libminutes_transcribe.dylib")
+
+      - name: Build, test, and verify Linux transcribe plugin (Debian 12 baseline)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_BMI2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AMX_TILE=OFF -DGGML_AMX_INT8=OFF -DGGML_AMX_BF16=OFF"
+        run: |
+          set -euo pipefail
+          (cd crates/transcribe-plugin && ../../.github/scripts/run-in-linux-release-debian12.sh cargo build --release --locked)
+          (cd crates/transcribe-plugin && ../../.github/scripts/run-in-linux-release-debian12.sh cargo test --release --locked)
+          plugin="crates/transcribe-plugin/target/release/libminutes_transcribe.so"
+          python3 scripts/check_linux_glibc.py "$plugin"
+          relocated="$GITHUB_WORKSPACE/.transcribe-relocated"
+          rm -rf "$relocated"
+          mkdir -p "$relocated"
+          trap 'rm -rf "$relocated"' EXIT
+          cp -f "$plugin" "$relocated/libminutes_transcribe.so"
+          .github/scripts/run-in-linux-release-debian12.sh \
+            env -C /tmp -u LD_LIBRARY_PATH python3 \
+              /workspace/scripts/verify_transcribe_plugin.py \
+              /workspace/.transcribe-relocated/libminutes_transcribe.so
+
+      - name: Build, test, and verify Windows transcribe plugin
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF"
+        run: |
+          set -euo pipefail
+          rm -rf crates/transcribe-plugin/target/release/build/transcribe-cpp-sys-*
+          (cd crates/transcribe-plugin && cargo build --release --locked && cargo test --release --locked)
+          relocated="$RUNNER_TEMP/transcribe-relocated"
+          rm -rf "$relocated"
+          mkdir -p "$relocated"
+          cp -f crates/transcribe-plugin/target/release/minutes_transcribe.dll "$relocated/minutes_transcribe.dll"
+          (cd "$RUNNER_TEMP" && python "$GITHUB_WORKSPACE/scripts/verify_transcribe_plugin.py" "$relocated/minutes_transcribe.dll")
+
   ci_gate:
     name: CI Gate
     needs:
       - changes
       - sherpa_macos_packaging
+      - transcribe_plugin
       - test
       - core_tests
       - install

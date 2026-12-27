@@ -40,6 +40,80 @@ pub use whisper_guard::params::{
 };
 pub use whisper_guard::segments::{clean_transcript, CleanStats};
 
+/// Structured engine provenance carried across `FilterStats`, checkpoints,
+/// dual-source merges, and processing warnings (RFC 0010 Section 5.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EngineProvenance {
+    pub requested_engine: String,
+    pub actual_engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// Populated when `actual_engine == "mixed"` so per-span / per-track
+    /// engine records (model digest, backend, plugin version, fallback reason)
+    /// are never collapsed or discarded (Astra P1 #13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<EngineProvenance>,
+}
+
+fn flatten_provenance_components(p: EngineProvenance, out: &mut Vec<EngineProvenance>) {
+    if p.actual_engine == "mixed" && !p.components.is_empty() {
+        for c in p.components {
+            flatten_provenance_components(c, out);
+        }
+    } else if !out.contains(&p) {
+        out.push(p);
+    }
+}
+
+/// Merge two optional provenance records. If both describe the same engine
+/// identity, returns that record; otherwise returns an explicit `"mixed"`
+/// summary retaining every distinct underlying component record (Astra P1 #13).
+pub(crate) fn merge_engine_provenance(
+    a: Option<EngineProvenance>,
+    b: Option<EngineProvenance>,
+) -> Option<EngineProvenance> {
+    match (a, b) {
+        (Some(pa), Some(pb)) => {
+            if pa == pb {
+                return Some(pa);
+            }
+            let requested = if !pa.requested_engine.is_empty() {
+                pa.requested_engine.clone()
+            } else {
+                pb.requested_engine.clone()
+            };
+            let mut components = Vec::new();
+            flatten_provenance_components(pa, &mut components);
+            flatten_provenance_components(pb, &mut components);
+            if components.len() == 1 {
+                return components.into_iter().next();
+            }
+            let fallback_reason = components.iter().find_map(|c| c.fallback_reason.clone());
+            Some(EngineProvenance {
+                requested_engine: requested,
+                actual_engine: "mixed".to_string(),
+                model_id: None,
+                model_sha256: None,
+                backend_used: None,
+                plugin_version: None,
+                fallback_reason,
+                components,
+            })
+        }
+        (Some(p), None) | (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
 /// Diagnostics from the transcription filtering pipeline.
 /// Tracks how many segments survived each anti-hallucination layer,
 /// so blank transcripts can be diagnosed.
@@ -73,6 +147,12 @@ pub struct FilterStats {
     pub cross_source_echo_suppressed: usize,
     /// Whisper decoded audio after Sherpa could not complete dispatch.
     pub sherpa_fell_back_to_whisper: bool,
+    /// Whisper decoded audio after `engine = "transcribe"` could not complete
+    /// dispatch (RFC 0010).
+    pub transcribe_fell_back_to_whisper: bool,
+    /// Structured provenance recording requested vs. actual engine, model
+    /// digest, backend, and fallback reason when applicable.
+    pub engine_provenance: Option<EngineProvenance>,
     /// Silero ran over the whole input and found no speech, so whisper was
     /// not run (#1417).
     pub silero_found_no_speech: bool,
@@ -97,6 +177,14 @@ impl FilterStats {
                 "decode-hint prompt echoes dropped: {}",
                 self.prompt_echo_dropped
             ));
+        }
+        if self.transcribe_fell_back_to_whisper {
+            let reason = self
+                .engine_provenance
+                .as_ref()
+                .and_then(|p| p.fallback_reason.as_deref())
+                .unwrap_or("transcribe worker fallback");
+            parts.push(format!("transcribe_fell_back_to_whisper: {reason}"));
         }
         if self.silero_found_no_speech {
             parts.push("Silero VAD heard no speech, so whisper did not run".into());
@@ -435,6 +523,10 @@ pub struct DecodeHints {
     remote_policy: Option<std::sync::Arc<openai_compatible::AudioPolicy>>,
     // What the audio is. Decides which preprocessing may touch it.
     purpose: crate::audio_enhance::AudioPurpose,
+    // Set when audio entered through `AuthorizedProcessAudioInput` so Linux
+    // child-process workers refuse private audio even outside an active
+    // sensitive session (Astra P0 #1).
+    restricted_audio_authority: bool,
 }
 
 impl DecodeHints {
@@ -487,6 +579,7 @@ impl DecodeHints {
             preserve_source_timeline: false,
             remote_policy: None,
             purpose: Default::default(),
+            restricted_audio_authority: false,
         }
     }
 
@@ -506,7 +599,18 @@ impl DecodeHints {
         merged.preserve_source_timeline = self.preserve_source_timeline;
         merged.remote_policy = self.remote_policy.clone();
         merged.purpose = self.purpose;
+        merged.restricted_audio_authority = self.restricted_audio_authority;
         merged
+    }
+
+    pub(crate) fn with_restricted_audio_authority(mut self, restricted: bool) -> Self {
+        self.restricted_audio_authority = restricted;
+        self
+    }
+
+    #[cfg_attr(not(feature = "engine-transcribe"), allow(dead_code))]
+    pub(crate) fn restricted_audio_authority(&self) -> bool {
+        self.restricted_audio_authority
     }
 
     pub(crate) fn with_audio_format_extension(mut self, extension: &str) -> Self {
@@ -776,11 +880,12 @@ pub(crate) fn transcribe_authorized_with_hints(
             "authorized private processing currently supports bounded WAV input only".into(),
         ));
     }
+    let authorized_hints = hints.clone().with_restricted_audio_authority(true);
     match content_type {
         crate::markdown::ContentType::Meeting => {
-            transcribe_meeting_with_hints_inner(input.processing_path(), config, hints)
+            transcribe_meeting_with_hints_inner(input.processing_path(), config, &authorized_hints)
         }
-        _ => transcribe_dispatch(input.processing_path(), config, hints),
+        _ => transcribe_dispatch(input.processing_path(), config, &authorized_hints),
     }
 }
 
@@ -793,13 +898,28 @@ pub(crate) fn transcribe_dispatch(
     BatchTranscriptionSession::new(config).transcribe(audio_path, hints)
 }
 
+#[cfg(feature = "engine-transcribe")]
+struct ActiveTranscribeWorker {
+    worker: crate::transcribe_worker::SupervisedTranscribeWorker,
+    model_id: u64,
+    catalog: &'static crate::transcribe_engine::CatalogModel,
+    backend_used: String,
+    plugin_version: String,
+}
+
 /// Owns model state for one batch operation, never across meetings or configs.
 /// Each plugin decode still creates a fresh stream; only model weights are reused.
 struct BatchTranscriptionSession<'a> {
     config: &'a Config,
     front_end: crate::audio_enhance::AudioFrontEnd,
+    #[cfg(feature = "whisper")]
+    whisper: Option<whisper_rs::WhisperContext>,
     #[cfg(feature = "engine-sherpa")]
     sherpa: Option<crate::sherpa_plugin::PluginRecognizer>,
+    #[cfg(feature = "engine-transcribe")]
+    transcribe: Option<ActiveTranscribeWorker>,
+    #[cfg(feature = "engine-transcribe")]
+    transcribe_latched_failed: Option<String>,
 }
 
 impl<'a> BatchTranscriptionSession<'a> {
@@ -807,8 +927,45 @@ impl<'a> BatchTranscriptionSession<'a> {
         Self {
             config,
             front_end: Default::default(),
+            #[cfg(feature = "whisper")]
+            whisper: None,
             #[cfg(feature = "engine-sherpa")]
             sherpa: None,
+            #[cfg(feature = "engine-transcribe")]
+            transcribe: None,
+            #[cfg(feature = "engine-transcribe")]
+            transcribe_latched_failed: None,
+        }
+    }
+
+    fn transcribe_whisper_reused(
+        &mut self,
+        audio_path: &Path,
+        hints: &DecodeHints,
+    ) -> Result<TranscribeResult, TranscribeError> {
+        #[cfg(feature = "whisper")]
+        {
+            let samples = load_audio_samples_with_format(
+                audio_path,
+                hints.audio_format_extension(),
+                self.config,
+            )?;
+            if self.whisper.is_none() {
+                self.whisper = Some(load_whisper_context(self.config)?);
+            }
+            let ctx = self.whisper.as_ref().expect("whisper context loaded above");
+            transcribe_whisper_samples(
+                ctx,
+                &samples,
+                audio_path,
+                self.config,
+                hints,
+                &mut self.front_end,
+            )
+        }
+        #[cfg(not(feature = "whisper"))]
+        {
+            transcribe_whisper_dispatch(audio_path, self.config, hints, &mut self.front_end)
         }
     }
 
@@ -830,7 +987,21 @@ impl<'a> BatchTranscriptionSession<'a> {
         match effective_engine {
             "openai-compatible" => openai_compatible::transcribe(audio_path, config, hints),
             "whisper" => {
-                transcribe_whisper_dispatch(audio_path, config, hints, &mut self.front_end)
+                let mut result = self.transcribe_whisper_reused(audio_path, hints)?;
+                if requested_engine.eq_ignore_ascii_case("transcribe") {
+                    result.stats.transcribe_fell_back_to_whisper = true;
+                    result.stats.engine_provenance = Some(EngineProvenance {
+                        requested_engine: requested_engine.to_string(),
+                        actual_engine: "whisper".to_string(),
+                        model_id: Some(config.transcription.model.clone()),
+                        model_sha256: None,
+                        backend_used: None,
+                        plugin_version: None,
+                        fallback_reason: Some(transcribe_unavailable_reason(config).to_string()),
+                        components: Vec::new(),
+                    });
+                }
+                Ok(result)
             }
             "parakeet" => {
                 transcribe_parakeet_dispatch(audio_path, config, hints, &mut self.front_end)
@@ -866,9 +1037,75 @@ impl<'a> BatchTranscriptionSession<'a> {
                         }
                     }
                 }
-                let mut result =
-                    transcribe_whisper_dispatch(audio_path, config, hints, &mut self.front_end)?;
+                let mut result = self.transcribe_whisper_reused(audio_path, hints)?;
                 result.stats.sherpa_fell_back_to_whisper = true;
+                Ok(result)
+            }
+            "transcribe" => {
+                let fallback_reason: String;
+                #[cfg(feature = "engine-transcribe")]
+                if let Some(ref latched) = self.transcribe_latched_failed {
+                    fallback_reason = latched.clone();
+                } else if !transcribe_selectable(config) {
+                    let reason = transcribe_unavailable_reason(config);
+                    tracing::warn!(
+                        compiled = cfg!(feature = "engine-transcribe"),
+                        reason,
+                        "engine = \"transcribe\" selected but unavailable; falling back to whisper"
+                    );
+                    fallback_reason = reason.to_string();
+                } else {
+                    match self.transcribe_with_plugin(audio_path, hints) {
+                        Ok(result) => return Ok(result),
+                        Err(TranscribeError::EmptyAudio) => {
+                            return Err(TranscribeError::EmptyAudio)
+                        }
+                        Err(TranscribeError::EmptyTranscript(n)) => {
+                            return Err(TranscribeError::EmptyTranscript(n));
+                        }
+                        Err(TranscribeError::Cancelled(reason)) => {
+                            // Never silently fall back to Whisper on explicit cancellation (Astra P1 #6/#8).
+                            return Err(TranscribeError::Cancelled(reason));
+                        }
+                        Err(error) => {
+                            if let Some(active) = self.transcribe.take() {
+                                active.worker.shutdown();
+                            }
+                            let reason = error.to_string();
+                            tracing::warn!(
+                                %error,
+                                "transcribe.cpp supervised worker failed; latching fallback to whisper for remainder of batch"
+                            );
+                            // Latch terminal worker failure so subsequent chunks
+                            // do not incur repeated load/decode timeouts (Astra P1 #10).
+                            self.transcribe_latched_failed = Some(reason.clone());
+                            fallback_reason = reason;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "engine-transcribe"))]
+                {
+                    fallback_reason = transcribe_unavailable_reason(config).to_string();
+                }
+
+                let mut result =
+                    self.transcribe_whisper_reused(audio_path, hints)
+                        .map_err(|whisper_err| {
+                            TranscribeError::TranscriptionFailed(format!(
+                                "transcribe failed ({fallback_reason}); Whisper fallback also failed ({whisper_err})"
+                            ))
+                        })?;
+                result.stats.transcribe_fell_back_to_whisper = true;
+                result.stats.engine_provenance = Some(EngineProvenance {
+                    requested_engine: requested_engine.to_string(),
+                    actual_engine: "whisper".to_string(),
+                    model_id: Some(config.transcription.model.clone()),
+                    model_sha256: None,
+                    backend_used: None,
+                    plugin_version: None,
+                    fallback_reason: Some(fallback_reason),
+                    components: Vec::new(),
+                });
                 Ok(result)
             }
             "apple-speech" => {
@@ -905,6 +1142,7 @@ pub(crate) fn effective_batch_engine(config: &Config) -> &str {
         // in pipeline.rs compares the requested engine against this function,
         // and sherpa always answered "sherpa" no matter what actually ran.
         || (requested.eq_ignore_ascii_case("sherpa") && !sherpa_selectable(config))
+        || (requested.eq_ignore_ascii_case("transcribe") && !transcribe_selectable(config))
     {
         "whisper"
     } else if requested.eq_ignore_ascii_case("openai-compatible") {
@@ -1036,6 +1274,10 @@ pub fn transcription_engine_resolution(config: &Config) -> TranscriptionEngineRe
         "whisper: configured sherpa model missing"
     } else if requested.eq_ignore_ascii_case("sherpa") {
         "whisper: configured sherpa plugin could not be loaded"
+    } else if requested.eq_ignore_ascii_case("transcribe") && engine == "transcribe" {
+        "transcribe: configured and available"
+    } else if requested.eq_ignore_ascii_case("transcribe") {
+        transcribe_unavailable_reason(config)
     } else if engine == "whisper" {
         "whisper: configured engine unavailable"
     } else {
@@ -1210,6 +1452,11 @@ impl ChunkLines {
         self.stats.rescued_no_speech += other.rescued_no_speech;
         self.stats.prompt_echo_dropped += other.prompt_echo_dropped;
         self.stats.sherpa_fell_back_to_whisper |= other.sherpa_fell_back_to_whisper;
+        self.stats.transcribe_fell_back_to_whisper |= other.transcribe_fell_back_to_whisper;
+        self.stats.engine_provenance = merge_engine_provenance(
+            self.stats.engine_provenance.take(),
+            other.engine_provenance.clone(),
+        );
     }
 }
 
@@ -1403,15 +1650,30 @@ pub(crate) fn should_bypass_meeting_chunk_rotation(
     config: &Config,
     private_audio_available: bool,
 ) -> bool {
+    let effective = effective_batch_engine(config);
     // Remote uploads use their own byte limit and source clock, never VAD spans.
-    effective_batch_engine(config) == "openai-compatible"
-        || (!private_audio_available
-            && chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::DispatchPerChunk)
+    if effective == "openai-compatible" {
+        return true;
+    }
+    // When Silero VAD is installed, let `transcribe` consume Silero-planned
+    // meeting chunks (preserving quiet speakers and silence short-circuit)
+    // instead of bypassing VAD completely (Astra P1 #9).
+    #[cfg(feature = "whisper")]
+    if effective == "transcribe" && resolve_vad_model_path(config).is_some() {
+        return false;
+    }
+    !private_audio_available
+        && chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::DispatchPerChunk
 }
 
 /// The VAD group target for meeting transcription with `config`: Whisper
-/// packs chunks into groups, other engines keep one call per chunk (0).
+/// packs chunks into groups, `transcribe` packs Silero chunks up to 55 s
+/// (safely inside the 60 s plugin ceiling), and other engines keep one call
+/// per chunk (0).
 pub(crate) fn meeting_group_target(config: &Config) -> usize {
+    if effective_batch_engine(config) == "transcribe" {
+        return 16_000 * 55;
+    }
     match chunk_transcription_strategy(config) {
         ChunkTranscriptionStrategy::SharedWhisperContext => {
             crate::decode_groups::whisper_group_target_samples()
@@ -1923,6 +2185,73 @@ fn transcribe_parakeet_dispatch(
     }
 }
 
+/// Whether `engine = "transcribe"` is compiled in, its trusted plugin artifact
+/// exists, its configured backend is valid on this platform, its curated GGUF
+/// catalog model fits the configured language, and the model is installed on
+/// disk. Never loads a plugin or spawns a worker.
+pub fn transcribe_selectable(config: &Config) -> bool {
+    if !cfg!(feature = "engine-transcribe") || !transcribe_plugin_present() {
+        return false;
+    }
+    if crate::transcribe_engine::backend_supported_on_this_platform(
+        &config.transcription.transcribe_backend,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let Some(model) = crate::transcribe_engine::configured_catalog_model(config) else {
+        return false;
+    };
+    if !crate::transcribe_engine::model_fits_language(
+        model,
+        config.transcription.language.as_deref(),
+    ) {
+        return false;
+    }
+    crate::transcribe_engine::model_installed_fast(config, model)
+}
+
+#[cfg(feature = "engine-transcribe")]
+pub(crate) fn transcribe_plugin_present() -> bool {
+    crate::transcribe_plugin::plugin_available()
+}
+
+#[cfg(not(feature = "engine-transcribe"))]
+pub(crate) fn transcribe_plugin_present() -> bool {
+    false
+}
+
+/// Stable user-facing reason why `engine = "transcribe"` is unavailable.
+pub(crate) fn transcribe_unavailable_reason(config: &Config) -> &'static str {
+    if !cfg!(feature = "engine-transcribe") {
+        "whisper: configured transcribe engine not compiled"
+    } else if !transcribe_plugin_present() {
+        "whisper: configured transcribe plugin missing"
+    } else if crate::transcribe_engine::backend_supported_on_this_platform(
+        &config.transcription.transcribe_backend,
+    )
+    .is_err()
+    {
+        "whisper: configured transcribe backend unsupported on this platform"
+    } else if crate::transcribe_engine::configured_catalog_model(config).is_none() {
+        "whisper: configured transcribe model not in verified catalog"
+    } else if let Some(model) = crate::transcribe_engine::configured_catalog_model(config) {
+        if !crate::transcribe_engine::model_fits_language(
+            model,
+            config.transcription.language.as_deref(),
+        ) {
+            "whisper: configured language unsupported by transcribe catalog model"
+        } else if !crate::transcribe_engine::model_installed_fast(config, model) {
+            "whisper: configured transcribe model missing: run `minutes setup --transcribe`"
+        } else {
+            "whisper: configured transcribe worker failed"
+        }
+    } else {
+        "whisper: configured transcribe engine unavailable"
+    }
+}
+
 /// Whether sherpa can actually run: compiled in, model installed, plugin
 /// loadable.
 ///
@@ -2092,10 +2421,217 @@ impl BatchTranscriptionSession<'_> {
             Err(TranscribeError::EngineNotAvailable("engine-sherpa".into()))
         }
     }
+
+    #[cfg(feature = "engine-transcribe")]
+    fn transcribe_with_plugin(
+        &mut self,
+        audio_path: &Path,
+        hints: &DecodeHints,
+    ) -> Result<TranscribeResult, TranscribeError> {
+        let config = self.config;
+        {
+            const CHUNK_SAMPLES: usize = 16_000 * 55; // safely below 60 s plugin ceiling
+            const WORKER_LOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+            const WORKER_CHUNK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+            let catalog =
+                crate::transcribe_engine::configured_catalog_model(config).ok_or_else(|| {
+                    TranscribeError::TranscriptionFailed(
+                        "configured transcribe_model is not in the verified catalog".into(),
+                    )
+                })?;
+            let backend = crate::transcribe_engine::backend_supported_on_this_platform(
+                &config.transcription.transcribe_backend,
+            )
+            .map_err(TranscribeError::TranscriptionFailed)?;
+            if !crate::transcribe_engine::model_fits_language(
+                catalog,
+                config.transcription.language.as_deref(),
+            ) {
+                return Err(TranscribeError::TranscriptionFailed(format!(
+                    "configured language '{}' is not supported by {}",
+                    config.transcription.language.as_deref().unwrap_or("auto"),
+                    catalog.id
+                )));
+            }
+
+            let restricted_audio =
+                crate::sensitive::is_active() || hints.restricted_audio_authority();
+            let trust_boundary = if restricted_audio {
+                crate::transcribe_worker::AudioTrustBoundary::PrivateRestricted
+            } else {
+                crate::transcribe_worker::AudioTrustBoundary::Standard
+            };
+            #[cfg(target_os = "linux")]
+            if trust_boundary == crate::transcribe_worker::AudioTrustBoundary::PrivateRestricted {
+                return Err(TranscribeError::TranscriptionFailed(
+                    "authorized private audio cannot cross a Linux child-process boundary".into(),
+                ));
+            }
+
+            let samples =
+                load_audio_samples_with_format(audio_path, hints.audio_format_extension(), config)?;
+            if samples.is_empty() {
+                return Err(TranscribeError::EmptyAudio);
+            }
+            let samples = preprocess_samples_for_transcription(
+                &samples,
+                config,
+                hints.purpose(),
+                &mut self.front_end,
+            );
+            let audio_duration_secs = samples.len() as f64 / 16_000.0;
+
+            if self.transcribe.is_none() {
+                let spawn_cfg =
+                    crate::transcribe_worker::spawn_config_for_boundary(backend, trust_boundary)
+                        .map_err(|e| TranscribeError::TranscriptionFailed(e.to_string()))?;
+                let mut worker =
+                    crate::transcribe_worker::SupervisedTranscribeWorker::spawn(&spawn_cfg)
+                        .map_err(|e| TranscribeError::TranscriptionFailed(e.to_string()))?;
+                let probe = worker
+                    .probe(WORKER_LOAD_DEADLINE)
+                    .map_err(|e| TranscribeError::TranscriptionFailed(e.to_string()))?;
+                let weights_path = crate::transcribe_engine::model_weights_path(config, catalog);
+                let model_id = worker
+                    .load_model(
+                        crate::transcribe_plugin::PluginModelLoadRequest {
+                            model_path: weights_path.to_string_lossy().into_owned(),
+                            model_id: catalog.id.to_string(),
+                            model_sha256: catalog.weights.sha256.to_string(),
+                            backend: backend.to_string(),
+                            no_mmap: false,
+                        },
+                        WORKER_LOAD_DEADLINE,
+                    )
+                    .map_err(|e| TranscribeError::TranscriptionFailed(e.to_string()))?;
+                self.transcribe = Some(ActiveTranscribeWorker {
+                    worker,
+                    model_id,
+                    catalog,
+                    backend_used: backend.to_string(),
+                    plugin_version: probe.plugin_version,
+                });
+            }
+
+            let active = self.transcribe.as_mut().expect("worker initialized above");
+            let mut seg_data: Vec<SherpaSegData> = Vec::new();
+            let mut detected_language: Option<String> = None;
+
+            let threads = config
+                .transcription
+                .whisper_threads
+                .map(|t| t.clamp(1, 32) as i32);
+
+            let mut offset = 0usize;
+            while offset < samples.len() {
+                let end = (offset + CHUNK_SAMPLES).min(samples.len());
+                let chunk = &samples[offset..end];
+                let chunk_offset_secs = offset as f64 / 16_000.0;
+
+                let envelope = active
+                    .worker
+                    .run_pcm(
+                        active.model_id,
+                        chunk,
+                        crate::transcribe_plugin::PluginRunOptions {
+                            language: config.transcription.language.clone(),
+                            threads,
+                            timestamps: Some("word".into()),
+                            vocabulary: Vec::new(),
+                        },
+                        WORKER_CHUNK_DEADLINE,
+                    )
+                    .map_err(|e| match e {
+                        crate::transcribe_worker::TranscribeWorkerError::Cancelled(msg) => {
+                            TranscribeError::Cancelled(msg)
+                        }
+                        other => TranscribeError::TranscriptionFailed(other.to_string()),
+                    })?;
+
+                active.backend_used = envelope.backend_used.clone();
+                if detected_language.is_none() {
+                    detected_language = envelope.detected_language.clone();
+                }
+
+                for seg in envelope.segments {
+                    let clean_text = seg.text.trim();
+                    if clean_text.is_empty() {
+                        continue;
+                    }
+                    let start_secs = chunk_offset_secs + seg.start_secs;
+                    let end_secs = chunk_offset_secs + seg.end_secs;
+                    let secs_int = start_secs.max(0.0).floor() as u64;
+                    let line = format!("[{}:{:02}] {}", secs_int / 60, secs_int % 60, clean_text);
+                    let words: Vec<crate::word_timing::WordTiming> = seg
+                        .words
+                        .into_iter()
+                        .filter(|w| !w.text.trim().is_empty())
+                        .map(|w| crate::word_timing::WordTiming {
+                            text: w.text,
+                            start: chunk_offset_secs + w.start_secs,
+                            end: chunk_offset_secs + w.end_secs,
+                        })
+                        .collect();
+                    seg_data.push((line, start_secs, end_secs, clean_text.to_string(), words));
+                }
+
+                offset = end;
+            }
+
+            let lines: Vec<String> = seg_data.iter().map(|(l, ..)| l.clone()).collect();
+            let raw_segments = lines.len();
+            let cleanup = run_transcript_cleanup_pipeline(lines.clone());
+            let transcript = cleanup.lines.join("\n");
+            let transcript = if transcript.is_empty() {
+                transcript
+            } else {
+                format!("{transcript}\n")
+            };
+            let word_count = transcript.split_whitespace().count();
+            if word_count < config.transcription.min_words {
+                return Err(TranscribeError::EmptyTranscript(
+                    config.transcription.min_words,
+                ));
+            }
+
+            let stats = FilterStats {
+                audio_duration_secs,
+                samples_after_silence_strip: samples.len(),
+                raw_segments,
+                after_no_speech_filter: raw_segments,
+                after_dedup: cleanup.after(TranscriptCleanupStage::DedupSegments),
+                after_interleaved: cleanup.after(TranscriptCleanupStage::DedupInterleaved),
+                after_script_filter: cleanup.after(TranscriptCleanupStage::StripForeignScript),
+                after_noise_markers: cleanup.after(TranscriptCleanupStage::CollapseNoiseMarkers),
+                after_trailing_trim: cleanup.after(TranscriptCleanupStage::TrimTrailingNoise),
+                final_words: word_count,
+                engine_provenance: Some(EngineProvenance {
+                    requested_engine: config.transcription.engine.clone(),
+                    actual_engine: "transcribe".to_string(),
+                    model_id: Some(active.catalog.id.to_string()),
+                    model_sha256: Some(active.catalog.weights.sha256.to_string()),
+                    backend_used: Some(active.backend_used.clone()),
+                    plugin_version: Some(active.plugin_version.clone()),
+                    fallback_reason: None,
+                    components: Vec::new(),
+                }),
+                ..Default::default()
+            };
+            let transcript_segments = correlate_sherpa_segments(&cleanup.lines, &lines, &seg_data);
+            Ok(TranscribeResult {
+                text: transcript,
+                stats,
+                segments: transcript_segments,
+                acoustic_confidence: Vec::new(),
+                detected_language,
+            })
+        }
+    }
 }
 
-/// One sherpa segment before cleanup: `(line, start_secs, end_secs, text, words)`.
-#[cfg(any(feature = "engine-sherpa", test))]
+/// One sherpa or transcribe.cpp segment before cleanup: `(line, start_secs, end_secs, text, words)`.
+#[cfg(any(feature = "engine-sherpa", feature = "engine-transcribe", test))]
 type SherpaSegData = (
     String,
     f64,
@@ -2112,7 +2648,7 @@ type SherpaSegData = (
 /// when available). Cleanup also adds annotation lines and changes lines. Such
 /// a line matches no raw line. It gets no segment, and the search for the next
 /// line continues from the same place, so the lines after it keep their timing.
-#[cfg(any(feature = "engine-sherpa", test))]
+#[cfg(any(feature = "engine-sherpa", feature = "engine-transcribe", test))]
 fn correlate_sherpa_segments(
     cleanup_lines: &[String],
     all_lines: &[String],
@@ -2332,7 +2868,9 @@ pub(crate) fn plan_meeting_decode_chunks(
     let target = meeting_group_target(config);
 
     #[cfg(feature = "whisper")]
-    if chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::SharedWhisperContext {
+    if chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::SharedWhisperContext
+        || effective_batch_engine(config) == "transcribe"
+    {
         if let Some(vad_path) = resolve_vad_model_path(config) {
             match detect_silero_meeting_chunks(&vad_path, samples) {
                 Ok(chunks) => {
@@ -7661,6 +8199,8 @@ Hello there.
             final_words: 5,
             cross_source_echo_suppressed: 0,
             sherpa_fell_back_to_whisper: false,
+            transcribe_fell_back_to_whisper: false,
+            engine_provenance: None,
             silero_found_no_speech: false,
             prompt_echo_dropped: 0,
         };
@@ -7699,6 +8239,8 @@ Hello there.
             final_words: 500,
             cross_source_echo_suppressed: 0,
             sherpa_fell_back_to_whisper: false,
+            transcribe_fell_back_to_whisper: false,
+            engine_provenance: None,
             silero_found_no_speech: false,
             prompt_echo_dropped: 0,
         };

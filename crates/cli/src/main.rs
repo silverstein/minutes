@@ -881,7 +881,7 @@ enum Commands {
         model: Option<String>,
 
         /// Install --model without changing any saved model or engine selection
-        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "demo"])]
+        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "transcribe", "demo"])]
         download_only: bool,
 
         /// Download only the Silero VAD model(s) into the configured model directory; takes precedence over --model
@@ -913,8 +913,12 @@ enum Commands {
         sherpa: bool,
 
         /// Download and select a verified model for the sherpa engine (~672 MB)
-        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "transcribe", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         sherpa_model: Option<String>,
+
+        /// Download the verified Parakeet v3 Q8_0 GGUF model for `engine = "transcribe"` (~740 MB, CC BY 4.0)
+        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        transcribe: bool,
 
         /// Install the bundled 5-meeting fixture corpus for demoing search, graph, and MCP flows
         #[arg(long)]
@@ -2073,6 +2077,9 @@ fn main() -> Result<()> {
     if let Some(code) = minutes_core::audio_decode_worker::maybe_run_audio_decode_worker() {
         std::process::exit(code);
     }
+    if let Some(code) = minutes_core::transcribe_worker::maybe_run_transcribe_worker() {
+        std::process::exit(code);
+    }
     #[cfg(feature = "voice-live")]
     if let Some(result) = local_work_fast_path() {
         return result;
@@ -2663,6 +2670,7 @@ fn main() -> Result<()> {
             parakeet_model,
             sherpa,
             sherpa_model,
+            transcribe,
             demo,
         } => {
             if vad {
@@ -2671,6 +2679,8 @@ fn main() -> Result<()> {
                 cmd_setup_demo()
             } else if parakeet {
                 cmd_setup_parakeet(&parakeet_model)
+            } else if transcribe {
+                cmd_setup_transcribe(&config)
             } else if sherpa_model.is_some() {
                 cmd_setup_orukeet(&config)
             } else if sherpa {
@@ -9950,6 +9960,73 @@ fn cmd_setup_sherpa(config: &Config, select_sherpa: bool) -> Result<()> {
             "Note: the sherpa plugin library is not installed, so transcription falls back to \
              whisper until it is. Install `minutes-macos-arm64-sherpa-shared.tar.gz` or the signed \
              desktop app, or build `crates/sherpa-plugin`."
+        );
+    }
+    Ok(())
+}
+
+fn cmd_setup_transcribe(config: &Config) -> Result<()> {
+    if !cfg!(feature = "engine-transcribe") {
+        anyhow::bail!(
+            "This build of Minutes was compiled without `engine-transcribe`, so it cannot run \
+             transcribe.cpp GGUF models. Nothing was downloaded and your config was not changed.\n\n\
+             Build with `--features engine-transcribe` (plus `crates/transcribe-plugin`) or install \
+             a release archive that includes the transcribe plugin."
+        );
+    }
+
+    let model = minutes_core::transcribe_engine::configured_catalog_model(config)
+        .unwrap_or(&minutes_core::transcribe_engine::CATALOG[0]);
+    let dir = minutes_core::transcribe_engine::model_generation_dir(config, model);
+    eprintln!(
+        "Installing {} ({}, ~{} MiB)",
+        model.display_name,
+        model.license_id,
+        model.weights.bytes / (1024 * 1024)
+    );
+    eprintln!("  Dir: {}", dir.display());
+    let weights_path = minutes_core::transcribe_engine::install_catalog_model(config, model)
+        .map_err(|e| anyhow::anyhow!("transcribe model install failed: {e}"))?;
+    eprintln!("\nVerified GGUF model ready at {}", weights_path.display());
+
+    #[cfg(feature = "engine-transcribe")]
+    let plugin_ready = minutes_core::transcribe_plugin::plugin_available();
+    #[cfg(not(feature = "engine-transcribe"))]
+    let plugin_ready = false;
+
+    if plugin_ready {
+        let mut cfg = Config::load();
+        cfg.transcription.engine = "transcribe".to_string();
+        cfg.transcription.transcribe_model = model.id.to_string();
+        match cfg.save() {
+            Ok(()) => eprintln!(
+                "Set transcription.engine = \"transcribe\" in {}",
+                Config::config_path().display()
+            ),
+            Err(e) => eprintln!(
+                "(could not write config: {e}). Set transcription.engine = \"transcribe\" manually in {}",
+                Config::config_path().display()
+            ),
+        }
+    } else {
+        #[cfg(feature = "engine-transcribe")]
+        eprintln!(
+            "Note: the transcribe plugin library ({}) is not installed beside this binary yet, so \
+             your active engine in {} was left unchanged.\n\
+             Install the matching `minutes-transcribe-plugin-*` archive beside `minutes`, then \
+             set `transcription.engine = \"transcribe\"` or re-run `minutes setup --transcribe`.",
+            minutes_core::transcribe_plugin::plugin_file_name(),
+            Config::config_path().display()
+        );
+    }
+
+    if minutes_core::transcribe::resolve_model_path_by_name(&config.transcription.model, config)
+        .is_err()
+    {
+        eprintln!(
+            "Note: Whisper fallback model '{}' is not installed yet. Run `minutes setup` so \
+             Whisper fallback is ready if transcribe.cpp cannot decode a clip.",
+            config.transcription.model
         );
     }
     Ok(())
@@ -20719,11 +20796,16 @@ fn health_json_report(
         .filter(|item| item.state == "attention")
         .count();
     let resolution = minutes_core::transcribe::transcription_engine_resolution(config);
+    let reported_model = if resolution.engine == "transcribe" {
+        config.transcription.transcribe_model.as_str()
+    } else {
+        config.transcription.model.as_str()
+    };
     serde_json::json!({
         "engine": config.transcription.engine,
         "effective_engine": resolution.engine,
         "reason": resolution.reason,
-        "model": config.transcription.model,
+        "model": reported_model,
         "all_ready": attention_count == 0,
         "attention_count": attention_count,
         "items": items,

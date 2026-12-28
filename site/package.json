@@ -12,14 +12,14 @@
   "dependencies": {
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
-    "@remotion/player": "4.0.550",
-    "@types/three": "^0.187.0",
+    "@remotion/player": "4.0.551",
+    "@types/three": "^0.188.0",
     "geist": "^1.10.0",
     "next": "^16.5.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.550",
-    "three": "^0.187.0"
+    "remotion": "4.0.551",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

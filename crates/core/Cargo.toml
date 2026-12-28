@@ -129,7 +129,7 @@ mach2 = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.14.0"
-pocketstation = { version = "=1.1.20", default-features = false, features = ["native-capture"], optional = true }
+pocketstation = { version = "=1.1.21", default-features = false, features = ["native-capture"], optional = true }
 # sherpa-rs moved to crates/sherpa-plugin (#685).
 
 # Native hotkey (CGEventTap) uses raw FFI — no extra crate deps needed.
@@ -140,7 +140,7 @@ windows-sys = { version = "0.59", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 # The version that cpal uses, for the one audio call that cpal lacks: the default
 # communications device. windows-sys has no COM interfaces.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com"] }
-pocketstation = { version = "=1.1.20", default-features = false, features = ["native-capture"], optional = true }
+pocketstation = { version = "=1.1.21", default-features = false, features = ["native-capture"], optional = true }
 # Dynamic on Windows, as before the macOS static fix (CI builds this gate on
 # all three platforms; static archives are only wired up for macOS).
 # sherpa-rs moved to crates/sherpa-plugin (#685).

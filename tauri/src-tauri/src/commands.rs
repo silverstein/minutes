@@ -17898,6 +17898,10 @@ mod tests {
         // #295; the arm accepts auto/on/off for power users but the resolved
         // state (not a toggle) is what Settings displays.
         ("transcription", "parakeet_sidecar_enabled"),
+        // RFC 0010 Phase 1: validated setters ready for the desktop Settings HTML
+        // UI follow-up (beads minutes-y5ao); users can edit config.toml today.
+        ("transcription", "transcribe_model"),
+        ("transcription", "transcribe_backend"),
     ];
 
     /// CI guard — every `("section", "key")` arm in `cmd_set_setting` must be

@@ -518,6 +518,9 @@
     let stopCuePlayed = false;
     let partialText = '';
     let partialDebounce = null;
+    let streamingSessionGen = null;
+    let streamingUtteranceId = null;
+    let streamingRevision = -1;
     let silenceTimeout = null;
     let silenceStartTime = null;
     let activeCaptureStyle = null;
@@ -760,6 +763,9 @@
         sessionStarted = false;
         stopCuePlayed = false;
         terminalCuePlayed = false;
+        streamingSessionGen = null;
+        streamingUtteranceId = null;
+        streamingRevision = -1;
         lastAnnouncement = '';
         Object.values(cues).forEach((cue) => cue.pause());
       }
@@ -846,6 +852,9 @@
           timer.style.display = '';
           showExpanded(false);
           partialText = '';
+          streamingSessionGen = null;
+          streamingUtteranceId = null;
+          streamingRevision = -1;
           setTextContent('...', true);
           if (!startTime) startTimer();
           break;
@@ -1119,8 +1128,37 @@
       }, 150);
     });
 
+    // Listen for revision-gated committed/tentative updates from transcribe.cpp streaming
+    listen('dictation:streaming-partial', (e) => {
+      const p = e.payload;
+      if (!p || !Number.isFinite(p.revision)) return;
+      if (p.sessionGen !== streamingSessionGen || p.utteranceId !== streamingUtteranceId) {
+        streamingSessionGen = p.sessionGen;
+        streamingUtteranceId = p.utteranceId;
+        streamingRevision = p.revision;
+      } else if (p.revision <= streamingRevision) {
+        return;
+      } else {
+        streamingRevision = p.revision;
+      }
+      const committed = typeof p.committed === 'string' ? p.committed : '';
+      const tentative = typeof p.tentative === 'string' ? p.tentative : '';
+      const needsSpace = committed.length > 0 && tentative.length > 0 && !/\s$/.test(committed) && !/^\s/.test(tentative);
+      const combined = needsSpace ? `${committed} ${tentative}` : `${committed}${tentative}`;
+      if (!combined) return;
+      partialText = combined;
+      if (partialDebounce) return;
+      partialDebounce = setTimeout(() => {
+        partialDebounce = null;
+        setTextContent(partialText, false);
+      }, 150);
+    });
+
     // Listen for final result text
     listen('dictation:result', (e) => {
+      streamingSessionGen = null;
+      streamingUtteranceId = null;
+      streamingRevision = -1;
       const text = e.payload;
       if (text) {
         setTextContent(text, false);

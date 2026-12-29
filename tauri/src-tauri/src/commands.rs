@@ -14710,6 +14710,12 @@ pub fn cmd_get_settings() -> serde_json::Value {
             "backend": config.dictation.backend,
             "sherpa_available": minutes_core::dictation::sherpa_dictation_available(&config),
             "sherpa_in_build": cfg!(feature = "engine-sherpa"),
+            "transcribe_model": config.dictation.transcribe_model,
+            "transcribe_stream_preset": config.dictation.transcribe_stream_preset,
+            "transcribe_in_build": cfg!(feature = "engine-transcribe"),
+            "transcribe_plugin_present": minutes_core::dictation_transcribe::transcribe_plugin_present(),
+            "transcribe_model_installed": minutes_core::dictation_transcribe::configured_dictation_model_installed(&config),
+            "transcribe_available": minutes_core::dictation_transcribe::transcribe_dictation_ready(&config),
             "auto_uses_parakeet": minutes_core::dictation::auto_dictation_uses_parakeet(&config),
             "model": config.dictation.model,
             "destination": config.dictation.destination,
@@ -15282,10 +15288,18 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
 
         // Dictation
         ("dictation", "backend") => {
-            if !["auto", "whisper", "sherpa", "apple-speech", "parakeet"].contains(&value.as_str())
+            if ![
+                "auto",
+                "whisper",
+                "sherpa",
+                "transcribe",
+                "apple-speech",
+                "parakeet",
+            ]
+            .contains(&value.as_str())
             {
                 return Err(format!(
-                    "unknown dictation backend '{}'. Valid: auto, whisper, sherpa, apple-speech, parakeet",
+                    "unknown dictation backend '{}'. Valid: auto, whisper, sherpa, transcribe, apple-speech, parakeet",
                     value
                 ));
             }
@@ -15298,6 +15312,22 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
                     "This build of Minutes doesn't include Parakeet v3."
                 }
                 .into());
+            }
+            if value == "transcribe"
+                && !minutes_core::dictation_transcribe::transcribe_dictation_ready(&config)
+            {
+                return Err(if !cfg!(feature = "engine-transcribe") {
+                    "This build of Minutes doesn't include transcribe.cpp streaming dictation."
+                        .into()
+                } else if !minutes_core::dictation_transcribe::transcribe_plugin_present() {
+                    "The transcribe.cpp plugin library is missing beside this app, so streaming dictation cannot start yet.".into()
+                } else if let Err(reason) =
+                    minutes_core::dictation_transcribe::resolve_dictation_transcribe_plan(&config)
+                {
+                    format!("Parakeet Unified EN streaming dictation cannot be selected: {reason}")
+                } else {
+                    "Parakeet Unified EN is not installed yet. Install it below or run `minutes setup --transcribe-dictation`.".into()
+                });
             }
             config.dictation.backend = value.clone();
             // A choice made here is deliberate; the one-time move from the old
@@ -15319,6 +15349,47 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
                 // this thread: release waits for any decode holding the recognizer.
                 std::thread::spawn(minutes_core::dictation::release_sherpa_dictation_recognizer);
             }
+            if value == "transcribe" {
+                let preload_config = config.clone();
+                std::thread::spawn(move || {
+                    minutes_core::dictation_transcribe::preload_dictation_transcribe_worker(
+                        &preload_config,
+                    );
+                });
+            } else {
+                std::thread::spawn(
+                    minutes_core::dictation_transcribe::shutdown_persistent_transcribe_worker,
+                );
+            }
+        }
+        ("dictation", "transcribe_model") => {
+            if minutes_core::transcribe_engine::catalog_model_for_dictation(&value).is_none() {
+                return Err(format!(
+                    "model '{}' is not eligible for dictation. Use a verified dictation model such as '{}'.",
+                    value,
+                    minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID
+                ));
+            }
+            config.dictation.transcribe_model = value.clone();
+            std::thread::spawn(
+                minutes_core::dictation_transcribe::shutdown_persistent_transcribe_worker,
+            );
+        }
+        ("dictation", "transcribe_stream_preset") => {
+            let model = minutes_core::transcribe_engine::catalog_model_for_dictation(
+                &config.dictation.transcribe_model,
+            )
+            .or_else(|| {
+                minutes_core::transcribe_engine::catalog_model_for_dictation(
+                    minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID,
+                )
+            })
+            .ok_or_else(|| "default dictation streaming model missing from catalog".to_string())?;
+            minutes_core::transcribe_engine::resolve_stream_preset(model, Some(&value))?;
+            config.dictation.transcribe_stream_preset = value.clone();
+            std::thread::spawn(
+                minutes_core::dictation_transcribe::shutdown_persistent_transcribe_worker,
+            );
         }
         ("dictation", "model") => {
             config.dictation.model = value.clone();
@@ -19855,6 +19926,85 @@ mod tests {
                 cmd_set_setting("dictation".into(), "backend".into(), "laser".into()).unwrap_err();
 
             assert!(error.contains("unknown dictation backend"));
+        });
+    }
+
+    #[test]
+    fn desktop_settings_reject_transcribe_dictation_without_model_or_plugin() {
+        with_temp_home(|_| {
+            let error = cmd_set_setting("dictation".into(), "backend".into(), "transcribe".into())
+                .unwrap_err();
+            if cfg!(feature = "engine-transcribe") {
+                assert!(
+                    error.contains("plugin library is missing")
+                        || error.contains("not installed yet"),
+                    "unexpected error: {error}"
+                );
+            } else {
+                assert!(
+                    error.contains("doesn't include transcribe.cpp"),
+                    "unexpected error: {error}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn desktop_settings_validate_transcribe_stream_preset_and_reject_70_1_0() {
+        with_temp_home(|_| {
+            let err_excluded = cmd_set_setting(
+                "dictation".into(),
+                "transcribe_stream_preset".into(),
+                "70-1-0".into(),
+            )
+            .unwrap_err();
+            assert!(
+                err_excluded.contains("70-1-0") || err_excluded.contains("unknown"),
+                "unexpected error: {err_excluded}"
+            );
+
+            let err_bogus = cmd_set_setting(
+                "dictation".into(),
+                "transcribe_stream_preset".into(),
+                "999-9-9".into(),
+            )
+            .unwrap_err();
+            assert!(!err_bogus.is_empty());
+
+            for preset in ["70-1-1", "70-2-2", "70-2-4", "70-7-7", "70-13-13"] {
+                cmd_set_setting(
+                    "dictation".into(),
+                    "transcribe_stream_preset".into(),
+                    preset.into(),
+                )
+                .unwrap();
+                assert_eq!(Config::load().dictation.transcribe_stream_preset, preset);
+            }
+        });
+    }
+
+    #[test]
+    fn desktop_settings_validate_dictation_transcribe_model() {
+        with_temp_home(|_| {
+            let err = cmd_set_setting(
+                "dictation".into(),
+                "transcribe_model".into(),
+                "not-a-real-model".into(),
+            )
+            .unwrap_err();
+            assert!(err.contains("not eligible for dictation"), "{err}");
+
+            // Parakeet Unified EN is explicitly eligible for dictation.
+            cmd_set_setting(
+                "dictation".into(),
+                "transcribe_model".into(),
+                minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID.into(),
+            )
+            .unwrap();
+            assert_eq!(
+                Config::load().dictation.transcribe_model,
+                minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID
+            );
         });
     }
 

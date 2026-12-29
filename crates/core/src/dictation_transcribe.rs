@@ -360,6 +360,53 @@ pub fn read_recovery_wav_bounded(
     Ok((total_samples as f64) / 16_000.0)
 }
 
+/// Whether the dynamic `minutes_transcribe` plugin library is available beside
+/// this binary (always `false` when compiled without `engine-transcribe`).
+pub fn transcribe_plugin_present() -> bool {
+    #[cfg(feature = "engine-transcribe")]
+    {
+        crate::transcribe_plugin::plugin_available()
+    }
+    #[cfg(not(feature = "engine-transcribe"))]
+    {
+        false
+    }
+}
+
+/// Filesystem-only check for whether the configured dictation GGUF model (or
+/// eligible language fallback) is installed with its required license/notice
+/// files and completion marker.
+pub fn configured_dictation_model_installed(config: &Config) -> bool {
+    let model = transcribe_engine::catalog_model_for_dictation(&config.dictation.transcribe_model)
+        .unwrap_or_else(|| {
+            transcribe_engine::catalog_model_for_dictation(
+                transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID,
+            )
+            .expect("default dictation stream model must exist in catalog")
+        });
+    if transcribe_engine::model_fits_language(model, config.transcription.language.as_deref()) {
+        return transcribe_engine::model_installed_fast(config, model);
+    }
+    transcribe_engine::catalog_model_for_dictation(DEFAULT_TRANSCRIBE_MODEL_ID)
+        .filter(|fb| {
+            transcribe_engine::model_fits_language(fb, config.transcription.language.as_deref())
+        })
+        .map(|fb| transcribe_engine::model_installed_fast(config, fb))
+        .unwrap_or(false)
+}
+
+/// Whether `dictation.backend = "transcribe"` is compiled in, has a valid
+/// plan/plugin, and has its verified model present on disk.
+pub fn transcribe_dictation_ready(config: &Config) -> bool {
+    if !cfg!(feature = "engine-transcribe") || !transcribe_plugin_present() {
+        return false;
+    }
+    let Ok(plan) = resolve_dictation_transcribe_plan(config) else {
+        return false;
+    };
+    transcribe_engine::model_installed_fast(config, plan.catalog)
+}
+
 /// Immediately retire the global persistent dictation transcribe worker (if
 /// running) and invalidate any in-flight preload. Safe to call unconditionally
 /// on builds without `engine-transcribe`.
@@ -1130,5 +1177,55 @@ mod tests {
             (MAX_INFERENCE_QUEUE_CHUNKS + 20) * chunk.len()
         );
         drop(rx);
+    }
+
+    #[test]
+    fn failure_diagnostics_never_leak_dictation_sentinel_text() {
+        const SENTINEL: &str = "TOP_SECRET_DICTATION_SENTINEL_94821";
+        let outcome: UtteranceOutcome<String> =
+            UtteranceOutcome::RecoverableFailure("streaming finalize rejected: truncated".into());
+        let mut sc = SessionCompleteness::new();
+        sc.record_outcome(&outcome);
+        let diag = format!("{outcome:?} {:?}", sc.unresolved_failures());
+        assert!(!diag.contains(SENTINEL));
+
+        // Even when an error occurs while a caller holds sentinel transcript
+        // text, the session completeness record carries only the failure reason.
+        let complete = UtteranceOutcome::Complete(SENTINEL.to_string());
+        let mut sc2 = SessionCompleteness::new();
+        sc2.record_outcome(&complete);
+        let failures_diag = format!("{:?}", sc2.unresolved_failures());
+        assert!(!failures_diag.contains(SENTINEL));
+
+        #[cfg(feature = "engine-transcribe")]
+        {
+            let update = crate::transcribe_plugin::PluginStreamUpdate {
+                schema_version: 1,
+                revision: 1,
+                state: "failed".into(),
+                committed_text: SENTINEL.into(),
+                tentative_text: SENTINEL.into(),
+                full_text: SENTINEL.into(),
+                committed_changed: false,
+                tentative_changed: false,
+                is_final: true,
+                was_aborted: true,
+                truncated: true,
+                input_received_ms: 1000,
+                audio_committed_ms: 0,
+                buffered_ms: 1000,
+                error_kind: Some("internal".into()),
+            };
+            assert!(!update.is_acceptable_final(false));
+            let formatted = format!(
+                "streaming finalize rejected: state={} is_final={} aborted={} truncated={} err={:?}",
+                update.state,
+                update.is_final,
+                update.was_aborted,
+                update.truncated,
+                update.error_kind
+            );
+            assert!(!formatted.contains(SENTINEL));
+        }
     }
 }

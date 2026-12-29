@@ -881,7 +881,7 @@ enum Commands {
         model: Option<String>,
 
         /// Install --model without changing any saved model or engine selection
-        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "transcribe", "demo"])]
+        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "transcribe", "transcribe_dictation", "demo"])]
         download_only: bool,
 
         /// Download only the Silero VAD model(s) into the configured model directory; takes precedence over --model
@@ -913,12 +913,16 @@ enum Commands {
         sherpa: bool,
 
         /// Download and select a verified model for the sherpa engine (~672 MB)
-        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "transcribe", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "transcribe", "transcribe_dictation", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         sherpa_model: Option<String>,
 
         /// Download the verified Parakeet v3 Q8_0 GGUF model for `engine = "transcribe"` (~740 MB, CC BY 4.0)
-        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe_dictation", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         transcribe: bool,
+
+        /// Download the verified Parakeet Unified EN Q8_0 GGUF model for opt-in streaming dictation (~697 MiB, NVIDIA Open Model License)
+        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        transcribe_dictation: bool,
 
         /// Install the bundled 5-meeting fixture corpus for demoing search, graph, and MCP flows
         #[arg(long)]
@@ -2671,6 +2675,7 @@ fn main() -> Result<()> {
             sherpa,
             sherpa_model,
             transcribe,
+            transcribe_dictation,
             demo,
         } => {
             if vad {
@@ -2681,6 +2686,8 @@ fn main() -> Result<()> {
                 cmd_setup_parakeet(&parakeet_model)
             } else if transcribe {
                 cmd_setup_transcribe(&config)
+            } else if transcribe_dictation {
+                cmd_setup_transcribe_dictation(&config)
             } else if sherpa_model.is_some() {
                 cmd_setup_orukeet(&config)
             } else if sherpa {
@@ -10030,6 +10037,82 @@ fn cmd_setup_transcribe(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Update ONLY dictation settings for `transcribe` streaming dictation.
+/// Never mutates `transcription.engine` or `transcription.transcribe_model`
+/// so meeting transcription stays isolated (RFC 0011, Astra P1-12).
+fn apply_dictation_transcribe_setup(cfg: &mut Config, model_id: &str) {
+    cfg.dictation.backend = "transcribe".to_string();
+    cfg.dictation.transcribe_model = model_id.to_string();
+    cfg.dictation.auto_engine_migrated = true;
+}
+
+fn cmd_setup_transcribe_dictation(config: &Config) -> Result<()> {
+    if !cfg!(feature = "engine-transcribe") {
+        anyhow::bail!(
+            "This build of Minutes was compiled without `engine-transcribe`, so it cannot run \
+             transcribe.cpp streaming dictation models. Nothing was downloaded and your config was \
+             not changed.\n\n\
+             Build with `--features engine-transcribe` (plus `crates/transcribe-plugin`) or install \
+             a release archive that includes the transcribe plugin."
+        );
+    }
+
+    let model = minutes_core::transcribe_engine::catalog_model_for_dictation(
+        &config.dictation.transcribe_model,
+    )
+    .filter(|m| m.allow_streaming_dictation)
+    .or_else(|| {
+        minutes_core::transcribe_engine::catalog_model_for_dictation(
+            minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID,
+        )
+    })
+    .ok_or_else(|| anyhow::anyhow!("default streaming dictation model missing from catalog"))?;
+
+    let dir = minutes_core::transcribe_engine::model_generation_dir(config, model);
+    eprintln!(
+        "Installing {} ({}, ~{} MiB)",
+        model.display_name,
+        model.license_id,
+        model.weights.bytes / (1024 * 1024)
+    );
+    eprintln!("  Licensed by NVIDIA Corporation under the NVIDIA Open Model License");
+    eprintln!("  Dir: {}", dir.display());
+    let weights_path = minutes_core::transcribe_engine::install_catalog_model(config, model)
+        .map_err(|e| anyhow::anyhow!("transcribe dictation model install failed: {e}"))?;
+    eprintln!(
+        "\nVerified streaming dictation GGUF model ready at {}",
+        weights_path.display()
+    );
+
+    if minutes_core::dictation_transcribe::transcribe_plugin_present() {
+        let mut cfg = Config::load();
+        apply_dictation_transcribe_setup(&mut cfg, model.id);
+        match cfg.save() {
+            Ok(()) => eprintln!(
+                "Set dictation.backend = \"transcribe\" and dictation.transcribe_model = \"{}\" in {} (meeting transcription settings unchanged).",
+                model.id,
+                Config::config_path().display()
+            ),
+            Err(e) => eprintln!(
+                "(could not write config: {e}). Set dictation.backend = \"transcribe\" and dictation.transcribe_model = \"{}\" manually in {}",
+                model.id,
+                Config::config_path().display()
+            ),
+        }
+    } else {
+        #[cfg(feature = "engine-transcribe")]
+        eprintln!(
+            "Note: the transcribe plugin library ({}) is not installed beside this binary yet, so \
+             your active dictation backend in {} was left unchanged.\n\
+             Install the matching `minutes-transcribe-plugin-*` archive beside `minutes`, then \
+             re-run `minutes setup --transcribe-dictation`.",
+            minutes_core::transcribe_plugin::plugin_file_name(),
+            Config::config_path().display()
+        );
+    }
+    Ok(())
+}
+
 /// Absolute ceiling for any model download, used when the server declares no
 /// length. Deliberately far above the largest thing we fetch, which is a
 /// multi-gigabyte whisper model: the point is to bound a runaway response, not
@@ -11102,6 +11185,32 @@ mod tests {
         assert!(!setup_selects_model(true, false, true));
         assert!(!setup_selects_model(true, true, false));
         assert!(!setup_selects_model(false, false, false));
+    }
+
+    #[test]
+    fn dictation_transcribe_setup_preserves_meeting_transcription_settings() {
+        let mut cfg = Config::default();
+        cfg.transcription.engine = "whisper".to_string();
+        cfg.transcription.transcribe_model = "parakeet-tdt-0.6b-v3-q8_0".to_string();
+        cfg.dictation.backend = "auto".to_string();
+        cfg.dictation.auto_engine_migrated = false;
+
+        apply_dictation_transcribe_setup(
+            &mut cfg,
+            minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID,
+        );
+
+        assert_eq!(cfg.dictation.backend, "transcribe");
+        assert_eq!(
+            cfg.dictation.transcribe_model,
+            minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID
+        );
+        assert!(cfg.dictation.auto_engine_migrated);
+        assert_eq!(cfg.transcription.engine, "whisper");
+        assert_eq!(
+            cfg.transcription.transcribe_model,
+            "parakeet-tdt-0.6b-v3-q8_0"
+        );
     }
 
     #[test]

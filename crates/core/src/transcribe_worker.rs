@@ -228,6 +228,40 @@ enum WorkerResponse {
 }
 
 #[cfg(feature = "engine-transcribe")]
+impl WorkerResponse {
+    /// Bounded, transcript-free diagnostic label for protocol errors (Astra P2-12).
+    fn diagnostic_summary(&self) -> String {
+        match self {
+            Self::ProbeOk { .. } => "ProbeOk".into(),
+            Self::Pong { req_id } => format!("Pong(req_id={req_id})"),
+            Self::ModelLoaded { model_id, .. } => format!("ModelLoaded(model_id={model_id})"),
+            Self::RunOk { envelope } => format!("RunOk(status={})", envelope.status),
+            Self::StreamStarted { req_id, stream_id } => {
+                format!("StreamStarted(req_id={req_id}, stream_id={stream_id})")
+            }
+            Self::StreamUpdate {
+                req_id,
+                stream_id,
+                update,
+            } => format!(
+                "StreamUpdate(req_id={req_id}, stream_id={stream_id}, state={}, rev={})",
+                update.state, update.revision
+            ),
+            Self::StreamResetOk { req_id, stream_id } => {
+                format!("StreamResetOk(req_id={req_id}, stream_id={stream_id})")
+            }
+            Self::Ok => "Ok".into(),
+            Self::Error { .. } => "Error".into(),
+        }
+    }
+}
+
+#[cfg(feature = "engine-transcribe")]
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(feature = "engine-transcribe")]
 fn write_frame(writer: &mut impl Write, header_json: &[u8], payload: &[u8]) -> io::Result<()> {
     let hlen = u32::try_from(header_json.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "header too large"))?;
@@ -823,6 +857,7 @@ pub struct SupervisedTranscribeWorker {
     cancelled: Arc<AtomicBool>,
     next_op_id: u64,
     next_req_id: u64,
+    expected_plugin_sha256: Option<String>,
     verified_plugin_sha256: Option<String>,
     dead: bool,
 }
@@ -958,6 +993,7 @@ impl SupervisedTranscribeWorker {
             cancelled: Arc::new(AtomicBool::new(false)),
             next_op_id: 1,
             next_req_id: 1,
+            expected_plugin_sha256: cfg.plugin_sha256.clone(),
             verified_plugin_sha256: None,
             dead: false,
         })
@@ -1158,7 +1194,8 @@ impl SupervisedTranscribeWorker {
             WorkerResponse::ProbeOk { probe } => Ok(probe),
             WorkerResponse::Error { message } => Err(TranscribeWorkerError::EngineError(message)),
             other => Err(TranscribeWorkerError::WorkerCrashed(format!(
-                "unexpected probe response: {other:?}"
+                "unexpected probe response: {}",
+                other.diagnostic_summary()
             ))),
         }
     }
@@ -1177,7 +1214,8 @@ impl SupervisedTranscribeWorker {
             other => {
                 self.kill_and_reap();
                 Err(TranscribeWorkerError::WorkerCrashed(format!(
-                    "unexpected ping response: {other:?}"
+                    "unexpected ping response: {}",
+                    other.diagnostic_summary()
                 )))
             }
         }
@@ -1188,21 +1226,44 @@ impl SupervisedTranscribeWorker {
         request: crate::transcribe_plugin::PluginModelLoadRequest,
         deadline: Duration,
     ) -> Result<u64, TranscribeWorkerError> {
+        let expected_model_sha = request.model_sha256.clone();
         match self.send_and_wait(&WorkerRequest::LoadModel { request }, &[], deadline)? {
             WorkerResponse::ModelLoaded {
                 model_id,
                 verified_plugin_sha256,
-                ..
+                verified_model_sha256,
             } => {
-                if !verified_plugin_sha256.is_empty() {
-                    self.verified_plugin_sha256 = Some(verified_plugin_sha256);
+                if !is_sha256_hex(&verified_plugin_sha256) {
+                    self.kill_and_reap();
+                    return Err(TranscribeWorkerError::WorkerCrashed(
+                        "model_loaded missing valid verified_plugin_sha256".into(),
+                    ));
                 }
+                if let Some(expected) = self.expected_plugin_sha256.as_deref() {
+                    if !verified_plugin_sha256.eq_ignore_ascii_case(expected) {
+                        self.kill_and_reap();
+                        return Err(TranscribeWorkerError::WorkerCrashed(
+                            "model_loaded verified_plugin_sha256 mismatch".into(),
+                        ));
+                    }
+                }
+                if !verified_model_sha256.eq_ignore_ascii_case(&expected_model_sha) {
+                    self.kill_and_reap();
+                    return Err(TranscribeWorkerError::WorkerCrashed(
+                        "model_loaded verified_model_sha256 mismatch".into(),
+                    ));
+                }
+                self.verified_plugin_sha256 = Some(verified_plugin_sha256);
                 Ok(model_id)
             }
             WorkerResponse::Error { message } => Err(TranscribeWorkerError::EngineError(message)),
-            other => Err(TranscribeWorkerError::WorkerCrashed(format!(
-                "unexpected load response: {other:?}"
-            ))),
+            other => {
+                self.kill_and_reap();
+                Err(TranscribeWorkerError::WorkerCrashed(format!(
+                    "unexpected load response: {}",
+                    other.diagnostic_summary()
+                )))
+            }
         }
     }
 
@@ -1241,7 +1302,8 @@ impl SupervisedTranscribeWorker {
             other => {
                 self.kill_and_reap();
                 Err(TranscribeWorkerError::WorkerCrashed(format!(
-                    "unexpected stream_begin response: {other:?}"
+                    "unexpected stream_begin response: {}",
+                    other.diagnostic_summary()
                 )))
             }
         }
@@ -1297,7 +1359,8 @@ impl SupervisedTranscribeWorker {
             other => {
                 self.kill_and_reap();
                 Err(TranscribeWorkerError::WorkerCrashed(format!(
-                    "unexpected stream_feed response: {other:?}"
+                    "unexpected stream_feed response: {}",
+                    other.diagnostic_summary()
                 )))
             }
         }
@@ -1333,7 +1396,8 @@ impl SupervisedTranscribeWorker {
             other => {
                 self.kill_and_reap();
                 Err(TranscribeWorkerError::WorkerCrashed(format!(
-                    "unexpected stream_finalize response: {other:?}"
+                    "unexpected stream_finalize response: {}",
+                    other.diagnostic_summary()
                 )))
             }
         }
@@ -1367,7 +1431,8 @@ impl SupervisedTranscribeWorker {
             other => {
                 self.kill_and_reap();
                 Err(TranscribeWorkerError::WorkerCrashed(format!(
-                    "unexpected stream_reset response: {other:?}"
+                    "unexpected stream_reset response: {}",
+                    other.diagnostic_summary()
                 )))
             }
         }
@@ -1422,7 +1487,8 @@ impl SupervisedTranscribeWorker {
             }
             WorkerResponse::Error { message } => Err(TranscribeWorkerError::EngineError(message)),
             other => Err(TranscribeWorkerError::WorkerCrashed(format!(
-                "unexpected run response: {other:?}"
+                "unexpected run response: {}",
+                other.diagnostic_summary()
             ))),
         }
     }
@@ -1436,7 +1502,8 @@ impl SupervisedTranscribeWorker {
             WorkerResponse::Ok => Ok(()),
             WorkerResponse::Error { message } => Err(TranscribeWorkerError::EngineError(message)),
             other => Err(TranscribeWorkerError::WorkerCrashed(format!(
-                "unexpected unload response: {other:?}"
+                "unexpected unload response: {}",
+                other.diagnostic_summary()
             ))),
         }
     }
@@ -1616,7 +1683,7 @@ enum SupervisorState {
         gen: u64,
     },
     Ready {
-        entry: WarmWorkerEntry,
+        entry: Box<WarmWorkerEntry>,
     },
     Leased {
         key: PersistentWorkerKey,
@@ -1694,9 +1761,15 @@ impl PersistentTranscribeSupervisor {
         let to_retire = match std::mem::replace(&mut guard.state, SupervisorState::Empty) {
             SupervisorState::Empty => None,
             SupervisorState::Ready { entry } => Some(entry.worker),
-            SupervisorState::Loading { gen, .. } => {
-                // Single-flight: keep existing generation? Restore and refuse duplicate.
-                guard.state = SupervisorState::Loading { key, gen };
+            SupervisorState::Loading {
+                key: existing_key,
+                gen,
+            } => {
+                // Preserve the owning load's key and generation (Astra P1-4).
+                guard.state = SupervisorState::Loading {
+                    key: existing_key,
+                    gen,
+                };
                 return Err(TranscribeWorkerError::EngineError(
                     "persistent worker preload already in progress".into(),
                 ));
@@ -1753,13 +1826,13 @@ impl PersistentTranscribeSupervisor {
         let epoch = guard.timer_epoch;
         let ttl = guard.idle_ttl;
         guard.state = SupervisorState::Ready {
-            entry: WarmWorkerEntry {
+            entry: Box::new(WarmWorkerEntry {
                 key,
                 gen,
                 model_id,
                 last_used: Instant::now(),
                 worker,
-            },
+            }),
         };
         cv.notify_all();
         drop(guard);
@@ -1808,6 +1881,63 @@ impl PersistentTranscribeSupervisor {
         Ok(Some((entry.gen, entry.model_id, entry.worker)))
     }
 
+    /// Wait up to `timeout` while another same-key load or lease finishes,
+    /// returning a warm lease as soon as one becomes `Ready`.
+    pub fn wait_and_acquire_ready_lease(
+        &self,
+        key: &PersistentWorkerKey,
+        timeout: Duration,
+    ) -> Result<Option<(u64, u64, SupervisedTranscribeWorker)>, TranscribeWorkerError> {
+        authorize_trust_boundary(key.trust_boundary)?;
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match &guard.state {
+                SupervisorState::Ready { entry } if &entry.key == key && !entry.worker.dead => {
+                    let SupervisorState::Ready { entry } =
+                        std::mem::replace(&mut guard.state, SupervisorState::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    guard.timer_epoch = guard.timer_epoch.saturating_add(1);
+                    guard.state = SupervisorState::Leased {
+                        key: entry.key,
+                        gen: entry.gen,
+                        retire_on_return: false,
+                    };
+                    cv.notify_all();
+                    return Ok(Some((entry.gen, entry.model_id, entry.worker)));
+                }
+                SupervisorState::Ready { .. } | SupervisorState::Empty => {
+                    return Ok(None);
+                }
+                SupervisorState::Loading { .. }
+                | SupervisorState::Leased { .. }
+                | SupervisorState::Retiring { .. } => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard = next;
+                }
+            }
+        }
+    }
+
+    /// Clear a `Leased` slot if its owner lost the worker unexpectedly.
+    pub fn release_lost_lease(&self, gen: u64) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&guard.state, SupervisorState::Leased { gen: cur, .. } if *cur == gen) {
+            guard.state = SupervisorState::Empty;
+            cv.notify_all();
+        }
+    }
+
     /// Return a leased worker back to `Ready` (or retire it outside the lock
     /// if it died or `retire_all()` was called while leased).
     pub fn return_lease(
@@ -1835,13 +1965,13 @@ impl PersistentTranscribeSupervisor {
                         let epoch = guard.timer_epoch;
                         let ttl = guard.idle_ttl;
                         guard.state = SupervisorState::Ready {
-                            entry: WarmWorkerEntry {
+                            entry: Box::new(WarmWorkerEntry {
                                 key,
                                 gen,
                                 model_id,
                                 last_used: Instant::now(),
                                 worker,
-                            },
+                            }),
                         };
                         cv.notify_all();
                         drop(guard);
@@ -1897,6 +2027,23 @@ impl PersistentTranscribeSupervisor {
         }
     }
 
+    /// RAII guard guaranteeing a leased worker is always returned or cleared
+    /// even if thread spawn fails or the caller unwinds (Astra P2-13).
+    #[cfg(feature = "engine-transcribe")]
+    pub fn wrap_lease(
+        &'static self,
+        gen: u64,
+        key: PersistentWorkerKey,
+        model_id: u64,
+        worker: SupervisedTranscribeWorker,
+    ) -> SupervisedWorkerLease {
+        SupervisedWorkerLease {
+            supervisor: self,
+            inner: Some((gen, key, model_id, worker)),
+        }
+    }
+
+    #[cfg(feature = "engine-transcribe")]
     fn spawn_idle_timer(&self, expected_gen: u64, expected_epoch: u64, ttl: Duration) {
         let inner = Arc::clone(&self.inner);
         let _ = std::thread::Builder::new()
@@ -1946,6 +2093,35 @@ impl PersistentTranscribeSupervisor {
                     }
                 }
             });
+    }
+}
+
+#[cfg(feature = "engine-transcribe")]
+pub struct SupervisedWorkerLease {
+    supervisor: &'static PersistentTranscribeSupervisor,
+    inner: Option<(u64, PersistentWorkerKey, u64, SupervisedTranscribeWorker)>,
+}
+
+#[cfg(feature = "engine-transcribe")]
+impl SupervisedWorkerLease {
+    pub fn parts_mut(&mut self) -> (u64, &mut SupervisedTranscribeWorker) {
+        let (_, _, model_id, worker) = self.inner.as_mut().expect("lease active until drop");
+        (*model_id, worker)
+    }
+
+    pub fn release(mut self) {
+        if let Some((gen, key, model_id, worker)) = self.inner.take() {
+            self.supervisor.return_lease(gen, key, model_id, worker);
+        }
+    }
+}
+
+#[cfg(feature = "engine-transcribe")]
+impl Drop for SupervisedWorkerLease {
+    fn drop(&mut self) {
+        if let Some((gen, key, model_id, worker)) = self.inner.take() {
+            self.supervisor.return_lease(gen, key, model_id, worker);
+        }
     }
 }
 
@@ -2057,6 +2233,119 @@ mod tests {
 
         // Calling abort_load for the stale generation is a harmless no-op.
         sup.abort_load(gen);
+        assert_eq!(sup.state_label(), "empty");
+    }
+
+    #[cfg(feature = "engine-transcribe")]
+    #[test]
+    fn begin_load_rejection_preserves_original_loading_key() {
+        let sup = PersistentTranscribeSupervisor::new(Duration::from_secs(60));
+        let key_a = PersistentWorkerKey {
+            canonical_plugin_path: PathBuf::from("/opt/liba.dylib"),
+            expected_plugin_sha256: Some("a".repeat(64)),
+            model_id: "model-a".into(),
+            model_sha256: "1".repeat(64),
+            allowed_backends: "cpu".into(),
+            trust_boundary: AudioTrustBoundary::Standard,
+        };
+        let key_b = PersistentWorkerKey {
+            canonical_plugin_path: PathBuf::from("/opt/libb.dylib"),
+            expected_plugin_sha256: Some("b".repeat(64)),
+            model_id: "model-b".into(),
+            model_sha256: "2".repeat(64),
+            allowed_backends: "cpu".into(),
+            trust_boundary: AudioTrustBoundary::Standard,
+        };
+        let (gen_a, _) = sup.begin_load(key_a.clone()).unwrap();
+        assert!(sup.begin_load(key_b).is_err());
+
+        // Supervisor must still hold key_a under gen_a so A can finish or abort cleanly.
+        let (lock, _) = &*sup.inner;
+        let guard = lock.lock().unwrap();
+        assert!(matches!(
+            &guard.state,
+            SupervisorState::Loading { key, gen } if key == &key_a && *gen == gen_a
+        ));
+        drop(guard);
+
+        sup.abort_load(gen_a);
+        assert_eq!(sup.state_label(), "empty");
+    }
+
+    #[cfg(feature = "engine-transcribe")]
+    #[test]
+    fn worker_response_diagnostic_summary_redacts_transcript_sentinels() {
+        const SENTINEL: &str = "PRIVATE_DICTATION_SENTINEL_73912";
+        let run_resp = WorkerResponse::RunOk {
+            envelope: crate::transcribe_plugin::TranscribeRunEnvelope {
+                schema_version: 1,
+                status: "ok".into(),
+                was_truncated: false,
+                model_id: "m".into(),
+                model_sha256: "0".repeat(64),
+                backend_used: "cpu".into(),
+                detected_language: None,
+                timestamp_granularity: "none".into(),
+                text: SENTINEL.into(),
+                segments: Vec::new(),
+                timings_ms: crate::transcribe_plugin::TranscribeTimings {
+                    load: 0.0,
+                    mel: 0.0,
+                    encode: 0.0,
+                    decode: 0.0,
+                },
+            },
+        };
+        let stream_resp = WorkerResponse::StreamUpdate {
+            req_id: 7,
+            stream_id: 3,
+            update: crate::transcribe_plugin::PluginStreamUpdate {
+                schema_version: 1,
+                revision: 2,
+                state: "active".into(),
+                committed_text: SENTINEL.into(),
+                tentative_text: SENTINEL.into(),
+                full_text: SENTINEL.into(),
+                committed_changed: true,
+                tentative_changed: true,
+                is_final: false,
+                was_aborted: false,
+                truncated: false,
+                input_received_ms: 500,
+                audio_committed_ms: 200,
+                buffered_ms: 300,
+                error_kind: None,
+            },
+        };
+        assert!(!run_resp.diagnostic_summary().contains(SENTINEL));
+        assert!(!stream_resp.diagnostic_summary().contains(SENTINEL));
+        assert!(stream_resp.diagnostic_summary().contains("req_id=7"));
+        assert!(stream_resp.diagnostic_summary().contains("stream_id=3"));
+    }
+
+    #[cfg(feature = "engine-transcribe")]
+    #[test]
+    fn release_lost_lease_clears_leased_slot() {
+        let sup = PersistentTranscribeSupervisor::new(Duration::from_secs(60));
+        let key = PersistentWorkerKey {
+            canonical_plugin_path: PathBuf::from("/opt/lib.dylib"),
+            expected_plugin_sha256: Some("a".repeat(64)),
+            model_id: "m".into(),
+            model_sha256: "1".repeat(64),
+            allowed_backends: "cpu".into(),
+            trust_boundary: AudioTrustBoundary::Standard,
+        };
+        {
+            let (lock, _) = &*sup.inner;
+            let mut guard = lock.lock().unwrap();
+            guard.state = SupervisorState::Leased {
+                key,
+                gen: 42,
+                retire_on_return: false,
+            };
+        }
+        assert_eq!(sup.state_label(), "leased");
+        sup.release_lost_lease(42);
         assert_eq!(sup.state_label(), "empty");
     }
 

@@ -21113,7 +21113,11 @@ fn cmd_dictate(stdout: bool, note_only: bool, config: &Config) -> Result<()> {
                         eprintln!("[minutes] Captured text");
                     }
                 }
-                DictationEvent::Error => eprintln!("[minutes] Transcription failed — audio saved"),
+                DictationEvent::Error => {
+                    eprintln!(
+                        "[minutes] Transcription failed (no recovery audio saved in CLI mode)"
+                    )
+                }
                 event @ DictationEvent::ModelMissing { .. } => {
                     if let Some(message) = dictation_model_missing_message(&event) {
                         eprintln!("[minutes] {message}");

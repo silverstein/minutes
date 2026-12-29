@@ -14587,6 +14587,40 @@ pub fn cmd_get_settings() -> serde_json::Value {
     let auto_engine = minutes_core::transcribe::auto_transcription_engine_resolution(&config);
     let sherpa_selectable =
         auto_engine.engine == "sherpa" || batch_readiness.resolved_backend == "sherpa";
+    let selected_dictation_transcribe_model =
+        minutes_core::dictation_transcribe::resolve_dictation_transcribe_plan(&config)
+            .map(|p| p.catalog.id.to_string())
+            .unwrap_or_else(|_| config.dictation.transcribe_model.clone());
+    let dictation_settings = serde_json::json!({
+        "backend": config.dictation.backend,
+        "sherpa_available": minutes_core::dictation::sherpa_dictation_available(&config),
+        "sherpa_in_build": cfg!(feature = "engine-sherpa"),
+        "transcribe_model": config.dictation.transcribe_model,
+        "transcribe_selected_model": selected_dictation_transcribe_model,
+        "transcribe_stream_preset": config.dictation.transcribe_stream_preset,
+        "transcribe_in_build": cfg!(feature = "engine-transcribe"),
+        "transcribe_plugin_present": minutes_core::dictation_transcribe::transcribe_plugin_present(),
+        "transcribe_model_installed": minutes_core::dictation_transcribe::configured_dictation_model_installed(&config),
+        "transcribe_available": minutes_core::dictation_transcribe::transcribe_dictation_ready(&config),
+        "auto_uses_parakeet": minutes_core::dictation::auto_dictation_uses_parakeet(&config),
+        "model": config.dictation.model,
+        "destination": config.dictation.destination,
+        "accumulate": config.dictation.accumulate,
+        "daily_note_log": config.dictation.daily_note_log,
+        "cleanup_engine": config.dictation.cleanup_engine,
+        "voice_commands_enabled": config.dictation.voice_commands_enabled,
+        "voice_snippets": config.dictation.voice_snippets,
+        "history_policy": config.dictation.history_policy,
+        "insert_capability": crate::text_insertion::current_insertion_capability().as_str(),
+        "active_app_insertion_supported": crate::text_insertion::can_insert_into_apps(),
+        "auto_paste": config.dictation.auto_paste,
+        "silence_timeout_ms": config.dictation.silence_timeout_ms,
+        "max_utterance_secs": config.dictation.max_utterance_secs,
+        "shortcut_enabled": config.dictation.shortcut_enabled,
+        "shortcut": config.dictation.shortcut,
+        "hotkey_enabled": config.dictation.hotkey_enabled,
+        "hotkey_keycode": config.dictation.hotkey_keycode,
+    });
 
     serde_json::json!({
         "config_path": path.display().to_string(),
@@ -14706,35 +14740,7 @@ pub fn cmd_get_settings() -> serde_json::Value {
             "stop_when_call_ends": config.call_detection.stop_when_call_ends,
             "call_end_stop_countdown_secs": config.call_detection.call_end_stop_countdown_secs,
         },
-        "dictation": {
-            "backend": config.dictation.backend,
-            "sherpa_available": minutes_core::dictation::sherpa_dictation_available(&config),
-            "sherpa_in_build": cfg!(feature = "engine-sherpa"),
-            "transcribe_model": config.dictation.transcribe_model,
-            "transcribe_stream_preset": config.dictation.transcribe_stream_preset,
-            "transcribe_in_build": cfg!(feature = "engine-transcribe"),
-            "transcribe_plugin_present": minutes_core::dictation_transcribe::transcribe_plugin_present(),
-            "transcribe_model_installed": minutes_core::dictation_transcribe::configured_dictation_model_installed(&config),
-            "transcribe_available": minutes_core::dictation_transcribe::transcribe_dictation_ready(&config),
-            "auto_uses_parakeet": minutes_core::dictation::auto_dictation_uses_parakeet(&config),
-            "model": config.dictation.model,
-            "destination": config.dictation.destination,
-            "accumulate": config.dictation.accumulate,
-            "daily_note_log": config.dictation.daily_note_log,
-            "cleanup_engine": config.dictation.cleanup_engine,
-            "voice_commands_enabled": config.dictation.voice_commands_enabled,
-            "voice_snippets": config.dictation.voice_snippets,
-            "history_policy": config.dictation.history_policy,
-            "insert_capability": crate::text_insertion::current_insertion_capability().as_str(),
-            "active_app_insertion_supported": crate::text_insertion::can_insert_into_apps(),
-            "auto_paste": config.dictation.auto_paste,
-            "silence_timeout_ms": config.dictation.silence_timeout_ms,
-            "max_utterance_secs": config.dictation.max_utterance_secs,
-            "shortcut_enabled": config.dictation.shortcut_enabled,
-            "shortcut": config.dictation.shortcut,
-            "hotkey_enabled": config.dictation.hotkey_enabled,
-            "hotkey_keycode": config.dictation.hotkey_keycode,
-        },
+        "dictation": dictation_settings,
         "live_transcript": {
             "backend": config.standalone_live_backend_setting(),
             "resolved_backend": live_readiness.resolved_backend,
@@ -15030,9 +15036,12 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
             config.transcription.engine = value.clone();
         }
         ("transcription", "transcribe_model") => {
-            if minutes_core::transcribe_engine::catalog_model(&value).is_none() {
+            if minutes_core::transcribe_engine::catalog_model(&value)
+                .filter(|m| m.allow_meeting)
+                .is_none()
+            {
                 return Err(format!(
-                    "unknown transcribe_model '{}'; expected a verified catalog model such as '{}'",
+                    "model '{}' is not eligible for meeting transcription; expected a meeting catalog model such as '{}'",
                     value,
                     minutes_core::transcribe_engine::DEFAULT_TRANSCRIBE_MODEL_ID
                 ));
@@ -20009,6 +20018,32 @@ mod tests {
     }
 
     #[test]
+    fn desktop_settings_meeting_transcribe_model_rejects_dictation_only_unified_en() {
+        with_temp_home(|_| {
+            cmd_set_setting(
+                "transcription".into(),
+                "transcribe_model".into(),
+                minutes_core::transcribe_engine::DEFAULT_TRANSCRIBE_MODEL_ID.into(),
+            )
+            .unwrap();
+            let err = cmd_set_setting(
+                "transcription".into(),
+                "transcribe_model".into(),
+                minutes_core::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID.into(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("not eligible for meeting transcription"),
+                "{err}"
+            );
+            assert_eq!(
+                Config::load().transcription.transcribe_model,
+                minutes_core::transcribe_engine::DEFAULT_TRANSCRIBE_MODEL_ID
+            );
+        });
+    }
+
+    #[test]
     fn desktop_settings_normalize_decorated_recording_device_name() {
         with_temp_home(|_| {
             cmd_set_setting(
@@ -24678,14 +24713,18 @@ struct DictationActiveGuard {
 }
 impl Drop for DictationActiveGuard {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::SeqCst);
+        // Reset session control flags BEFORE releasing `dictation_active` so a
+        // new session can never inherit a stale cancel/stop flag while never
+        // erasing an Escape pressed after `dictation_active` turns true (Astra P0-3).
         if let Some(state) = self.app.try_state::<AppState>() {
-            state.dictation_cancel_flag.store(false, Ordering::Relaxed);
+            state.dictation_stop_flag.store(false, Ordering::SeqCst);
+            state.dictation_cancel_flag.store(false, Ordering::SeqCst);
             match state.dictation_capture_style.lock() {
                 Ok(mut style) => *style = None,
                 Err(poisoned) => *poisoned.into_inner() = None,
             }
         }
+        self.active.store(false, Ordering::SeqCst);
         crate::sync_tray_state(&self.app);
     }
 }
@@ -26112,8 +26151,9 @@ fn start_dictation_session(
         Err(poisoned) => *poisoned.into_inner() = capture_style,
     }
     publish_dictation_overlay_state(app, "starting");
-    state.dictation_stop_flag.store(false, Ordering::Relaxed);
-    state.dictation_cancel_flag.store(false, Ordering::Relaxed);
+    // Do NOT clear `dictation_cancel_flag` here: `DictationActiveGuard::drop`
+    // clears both flags before releasing `dictation_active`, so clearing here
+    // would race with and erase an Escape pressed during setup (Astra P0-3).
     if let Ok(mut released_at) = state.dictation_release_started_at.lock() {
         *released_at = None;
     }
@@ -26126,6 +26166,7 @@ fn start_dictation_session(
     let cancel_flag = Arc::clone(&state.dictation_cancel_flag);
     let final_output_emitted = Arc::new(AtomicBool::new(false));
     let model_missing_emitted = Arc::new(AtomicBool::new(false));
+    let session_cancelled = Arc::new(AtomicBool::new(false));
     let recovery_audio_path = Arc::new(Mutex::new(None::<PathBuf>));
     let dictation_target_context_for_thread = dictation_target_context.clone();
     let latency_trace_for_thread = Arc::clone(&latency_trace);
@@ -26177,6 +26218,8 @@ fn start_dictation_session(
         let config_for_results = config.clone();
         let final_output_for_results = Arc::clone(&final_output_emitted);
         let model_missing_for_events = Arc::clone(&model_missing_emitted);
+        let session_cancelled_for_events = Arc::clone(&session_cancelled);
+        let cancel_flag_for_cleanup = Arc::clone(&cancel_flag);
         let dictation_target_context_for_results = dictation_target_context_for_thread.clone();
         let latency_trace_for_events = Arc::clone(&latency_trace_for_thread);
         let latency_trace_for_results = Arc::clone(&latency_trace_for_thread);
@@ -26219,6 +26262,9 @@ fn start_dictation_session(
                     DictationEvent::Cancelled => "cancelled",
                     DictationEvent::Yielded => "yielded",
                 };
+                if matches!(&event, DictationEvent::Cancelled) {
+                    session_cancelled_for_events.store(true, Ordering::SeqCst);
+                }
                 if let DictationEvent::ModelMissing {
                     model,
                     expected_path,
@@ -26430,7 +26476,14 @@ fn start_dictation_session(
             .map(|path| path.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
             .filter(|path| path.exists());
-        let recoverable_record = if !final_output_emitted.load(Ordering::Relaxed) {
+        let was_cancelled = session_cancelled.load(Ordering::SeqCst)
+            || cancel_flag_for_cleanup.load(Ordering::SeqCst);
+        let recoverable_record = if was_cancelled && !final_output_emitted.load(Ordering::Relaxed) {
+            if let Some(path) = recovery_path {
+                let _ = std::fs::remove_file(path);
+            }
+            None
+        } else if !final_output_emitted.load(Ordering::Relaxed) {
             recovery_path.and_then(|path| {
                 record_recoverable_dictation_audio(
                     path,

@@ -13,7 +13,7 @@
 //!   cause use-after-free.
 //! - Every `extern "C"` entry point wraps its entire body in `catch_unwind`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -155,6 +155,11 @@ struct StreamHandle {
     join: Option<JoinHandle<()>>,
 }
 
+struct StreamSlot {
+    cancel: CancelToken,
+    inner: Mutex<StreamHandle>,
+}
+
 impl StreamHandle {
     fn shutdown_and_join(&mut self) {
         self.cancel.cancel();
@@ -234,9 +239,12 @@ struct ModelSlot {
     state: Mutex<ModelState>,
 }
 
+const MAX_EARLY_CANCELS: usize = 64;
+
 struct OpRegistry {
     max_seen_op_id: u64,
     active: HashMap<u64, CancelToken>,
+    early_cancels: VecDeque<u64>,
 }
 
 impl OpRegistry {
@@ -244,6 +252,7 @@ impl OpRegistry {
         Self {
             max_seen_op_id: 0,
             active: HashMap::new(),
+            early_cancels: VecDeque::new(),
         }
     }
 
@@ -258,6 +267,11 @@ impl OpRegistry {
             ));
         }
         self.max_seen_op_id = op_id;
+        // Reconcile any early cancellation atomically before exposing the op (Astra P2-14).
+        if let Some(pos) = self.early_cancels.iter().position(|&id| id == op_id) {
+            self.early_cancels.remove(pos);
+            token.cancel();
+        }
         self.active.insert(op_id, token);
         Ok(())
     }
@@ -266,11 +280,17 @@ impl OpRegistry {
         self.active.remove(&op_id);
     }
 
-    fn cancel(&self, op_id: u64) -> bool {
+    fn cancel(&mut self, op_id: u64) -> bool {
         if let Some(token) = self.active.get(&op_id) {
             token.cancel();
             true
         } else {
+            if op_id > self.max_seen_op_id && !self.early_cancels.contains(&op_id) {
+                if self.early_cancels.len() >= MAX_EARLY_CANCELS {
+                    self.early_cancels.pop_front();
+                }
+                self.early_cancels.push_back(op_id);
+            }
             false
         }
     }
@@ -281,7 +301,7 @@ struct Engine {
     next_stream_id: AtomicU64,
     models: Mutex<HashMap<u64, Arc<ModelSlot>>>,
     ops: Mutex<OpRegistry>,
-    streams: Mutex<HashMap<u64, Arc<Mutex<StreamHandle>>>>,
+    streams: Mutex<HashMap<u64, Arc<StreamSlot>>>,
 }
 
 impl Engine {
@@ -298,17 +318,21 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Drain and join every stream actor BEFORE dropping models so no actor
-        // thread can ever outlive `Engine` (RFC 0011, Astra P1-1).
-        let handles: Vec<Arc<Mutex<StreamHandle>>> = self
+        // Signal cancellation across all streams first so active feeds wake
+        // up immediately, then lock and join each actor before dropping models.
+        let slots: Vec<Arc<StreamSlot>> = self
             .streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain()
-            .map(|(_, h)| h)
+            .map(|(_, s)| s)
             .collect();
-        for handle in handles {
-            let mut locked = handle
+        for slot in &slots {
+            slot.cancel.cancel();
+        }
+        for slot in slots {
+            let mut locked = slot
+                .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             locked.shutdown_and_join();
@@ -922,7 +946,7 @@ pub unsafe extern "C" fn minutes_transcribe_cancel_op(engine: *mut c_void, op_id
             return -1;
         }
         let eng = unsafe { &*engine.cast::<Engine>() };
-        let ops = eng
+        let mut ops = eng
             .ops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1613,19 +1637,22 @@ pub unsafe extern "C" fn minutes_transcribe_stream_begin(
             return Err("stream_id counter overflowed".to_string());
         }
 
-        let handle = Arc::new(Mutex::new(StreamHandle {
-            op_id,
-            cancel,
-            max_audio_samples,
-            total_samples: 0,
-            terminal: false,
-            tx: Some(cmd_tx),
-            join: Some(join),
-        }));
+        let slot = Arc::new(StreamSlot {
+            cancel: cancel.clone(),
+            inner: Mutex::new(StreamHandle {
+                op_id,
+                cancel,
+                max_audio_samples,
+                total_samples: 0,
+                terminal: false,
+                tx: Some(cmd_tx),
+                join: Some(join),
+            }),
+        });
         eng.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(stream_id, handle);
+            .insert(stream_id, slot);
         Ok(stream_id)
     }));
 
@@ -1682,7 +1709,7 @@ pub unsafe extern "C" fn minutes_transcribe_stream_feed(
         validate_pcm_slice(pcm, MAX_STREAM_FEED_SAMPLES, "n_samples")?;
 
         let eng = unsafe { &*engine.cast::<Engine>() };
-        let handle = eng
+        let slot = eng
             .streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1691,7 +1718,8 @@ pub unsafe extern "C" fn minutes_transcribe_stream_feed(
             .ok_or_else(|| format!("unknown or closed stream_id: {stream_id}"))?;
 
         let (env, terminal) = {
-            let mut locked = handle
+            let mut locked = slot
+                .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if locked.terminal {
@@ -1779,7 +1807,7 @@ pub unsafe extern "C" fn minutes_transcribe_stream_finalize(
         }
 
         let eng = unsafe { &*engine.cast::<Engine>() };
-        let handle = eng
+        let slot = eng
             .streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1787,7 +1815,8 @@ pub unsafe extern "C" fn minutes_transcribe_stream_finalize(
             .ok_or_else(|| format!("unknown or closed stream_id: {stream_id}"))?;
 
         let env = {
-            let mut locked = handle
+            let mut locked = slot
+                .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if locked.terminal {
@@ -1849,15 +1878,19 @@ pub unsafe extern "C" fn minutes_transcribe_stream_reset(
             return -1;
         }
         let eng = unsafe { &*engine.cast::<Engine>() };
-        let handle = eng
+        let slot = eng
             .streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&stream_id);
-        let Some(handle) = handle else {
+        let Some(slot) = slot else {
             return 1;
         };
-        let mut locked = handle
+        // Signal cancellation OUTSIDE `slot.inner` so a concurrent in-flight
+        // `stream_feed` holding the mutex is interrupted immediately (Astra P1-5).
+        slot.cancel.cancel();
+        let mut locked = slot
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = locked.op_id;
@@ -2005,6 +2038,38 @@ mod tests {
         assert!(reg.admit(9, CancelToken::new()).is_err());
         // Strictly higher op_id is accepted.
         assert!(reg.admit(11, CancelToken::new()).is_ok());
+
+        // Early cancellation arriving before admit marks the token cancelled atomically.
+        assert!(!reg.cancel(15));
+        let t15 = CancelToken::new();
+        assert!(!t15.is_cancelled());
+        reg.admit(15, t15.clone()).unwrap();
+        assert!(t15.is_cancelled());
+    }
+
+    #[test]
+    fn stream_slot_cancel_does_not_block_on_held_inner_mutex() {
+        let cancel = CancelToken::new();
+        let slot = Arc::new(StreamSlot {
+            cancel: cancel.clone(),
+            inner: Mutex::new(StreamHandle {
+                op_id: 1,
+                cancel,
+                max_audio_samples: 16_000,
+                total_samples: 0,
+                terminal: false,
+                tx: None,
+                join: None,
+            }),
+        });
+        let held = slot.inner.lock().unwrap();
+        let slot_for_thread = Arc::clone(&slot);
+        let j = std::thread::spawn(move || {
+            slot_for_thread.cancel.cancel();
+        });
+        j.join().unwrap();
+        assert!(held.cancel.is_cancelled());
+        drop(held);
     }
 
     #[test]

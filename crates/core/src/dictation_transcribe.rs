@@ -325,36 +325,49 @@ pub fn read_recovery_wav_bounded(
         )));
     }
 
+    let min_tail = if max_chunk_samples >= 32_000 {
+        8_000
+    } else {
+        0
+    };
+    let flush_threshold = max_chunk_samples.saturating_add(min_tail);
     let mut buf = Vec::with_capacity(max_chunk_samples.min(64 * 1024));
     let mut total_samples: u64 = 0;
+
+    let mut push_sample = |v: f32| -> Result<(), MinutesError> {
+        buf.push(v);
+        total_samples = total_samples.saturating_add(1);
+        if buf.len() >= flush_threshold {
+            // Keep `min_tail` samples buffered so EOF never strands a tiny tail
+            // shorter than the minimum decode window (Astra P1-10).
+            let emit_len = max_chunk_samples;
+            on_chunk(&buf[..emit_len])?;
+            buf.drain(..emit_len);
+        }
+        Ok(())
+    };
 
     match spec.sample_format {
         hound::SampleFormat::Float => {
             for sample in reader.samples::<f32>() {
                 let v = sample.map_err(|e| invalid(e.to_string()))?;
-                buf.push(v);
-                total_samples = total_samples.saturating_add(1);
-                if buf.len() >= max_chunk_samples {
-                    on_chunk(&buf)?;
-                    buf.clear();
-                }
+                push_sample(v)?;
             }
         }
         hound::SampleFormat::Int => {
             let scale = (1_i64 << (spec.bits_per_sample.clamp(1, 32) - 1)) as f32;
             for sample in reader.samples::<i32>() {
                 let v = sample.map_err(|e| invalid(e.to_string()))?;
-                buf.push(v as f32 / scale);
-                total_samples = total_samples.saturating_add(1);
-                if buf.len() >= max_chunk_samples {
-                    on_chunk(&buf)?;
-                    buf.clear();
-                }
+                push_sample(v as f32 / scale)?;
             }
         }
     }
 
-    if !buf.is_empty() {
+    if buf.len() > max_chunk_samples {
+        let mid = buf.len() / 2;
+        on_chunk(&buf[..mid])?;
+        on_chunk(&buf[mid..])?;
+    } else if !buf.is_empty() {
         on_chunk(&buf)?;
     }
     Ok((total_samples as f64) / 16_000.0)
@@ -458,10 +471,18 @@ fn worker_key_for_plan(
     crate::transcribe_worker::TranscribeWorkerError,
 > {
     crate::transcribe_worker::authorize_trust_boundary(trust_boundary)?;
-    let spawn_cfg =
+    let mut spawn_cfg =
         crate::transcribe_worker::spawn_config_for_boundary(plan.backend, trust_boundary)?;
     let canonical_plugin_path = std::fs::canonicalize(&spawn_cfg.plugin_path)
         .unwrap_or_else(|_| spawn_cfg.plugin_path.clone());
+    // Bind the warm cache key AND worker spawn verification to the plugin's
+    // actual SHA-256 digest so in-place replacement invalidates the warm
+    // worker immediately (Astra P2-15).
+    if spawn_cfg.plugin_sha256.is_none() {
+        let digest = transcribe_engine::sha256_file(&canonical_plugin_path)
+            .map_err(crate::transcribe_worker::TranscribeWorkerError::PluginUnavailable)?;
+        spawn_cfg.plugin_sha256 = Some(digest);
+    }
     let weights_path = transcribe_engine::model_weights_path(config, plan.catalog);
     let key = crate::transcribe_worker::PersistentWorkerKey {
         canonical_plugin_path,
@@ -530,30 +551,25 @@ fn acquire_or_spawn_lease(
     plan: &DictationTranscribePlan,
     config: &Config,
     trust_boundary: crate::transcribe_worker::AudioTrustBoundary,
-    latch: &mut crate::transcribe_worker::SessionCrashLatch,
 ) -> Result<
-    (
-        crate::transcribe_worker::PersistentWorkerKey,
-        u64,
-        u64,
-        crate::transcribe_worker::SupervisedTranscribeWorker,
-    ),
+    crate::transcribe_worker::SupervisedWorkerLease,
     crate::transcribe_worker::TranscribeWorkerError,
 > {
     use crate::transcribe_worker::TranscribeWorkerError;
     use std::time::Duration;
 
-    if !latch.allows_worker() {
-        return Err(TranscribeWorkerError::WorkerCrashed(
-            "transcribe worker crash latch tripped for this session".into(),
-        ));
-    }
-
     let (key, spawn_cfg, weights_path) = worker_key_for_plan(plan, config, trust_boundary)?;
     let sup = global_dictation_supervisor();
 
     if let Some((gen, model_id, worker)) = sup.acquire_ready_lease(&key)? {
-        return Ok((key, gen, model_id, worker));
+        return Ok(sup.wrap_lease(gen, key, model_id, worker));
+    }
+
+    // Wait briefly if another utterance is finishing its load/lease on the warm worker.
+    if let Some((gen, model_id, worker)) =
+        sup.wait_and_acquire_ready_lease(&key, Duration::from_secs(5))?
+    {
+        return Ok(sup.wrap_lease(gen, key, model_id, worker));
     }
 
     let (gen, to_retire) = sup.begin_load(key.clone())?;
@@ -565,7 +581,6 @@ fn acquire_or_spawn_lease(
         Ok(w) => w,
         Err(e) => {
             sup.abort_load(gen);
-            latch.record_error(&e);
             return Err(e);
         }
     };
@@ -581,7 +596,6 @@ fn acquire_or_spawn_lease(
         Err(e) => {
             sup.abort_load(gen);
             worker.shutdown_with_grace(crate::transcribe_worker::DEFAULT_SHUTDOWN_GRACE);
-            latch.record_error(&e);
             return Err(e);
         }
     };
@@ -593,7 +607,7 @@ fn acquire_or_spawn_lease(
         ));
     }
     match sup.acquire_ready_lease(&key)? {
-        Some((g, m, w)) => Ok((key, g, m, w)),
+        Some((g, m, w)) => Ok(sup.wrap_lease(g, key, m, w)),
         None => Err(TranscribeWorkerError::Cancelled(
             "worker evicted before lease acquisition".into(),
         )),
@@ -633,29 +647,32 @@ pub struct StreamingUtterancePump {
             crate::transcribe_worker::TranscribeWorkerError,
         >,
     >,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel_slot:
         std::sync::Arc<std::sync::Mutex<Option<crate::transcribe_worker::OperationCancelHandle>>>,
-    saturated: bool,
+    queue_saturated: bool,
+    pump_disconnected: bool,
     resolved_model_id: String,
 }
 
 #[cfg(feature = "engine-transcribe")]
 impl StreamingUtterancePump {
-    /// Start a streaming utterance on a leased persistent worker.
-    /// Runs `StreamBegin`, `StreamFeed`, and `StreamFinalize` on a dedicated
-    /// thread so the capture loop never blocks.
+    /// Start a streaming utterance asynchronously on a dedicated pump thread.
+    ///
+    /// Returns immediately without spawning the worker or loading the model on
+    /// the capture thread (Astra P0-1). All worker loading, `StreamBegin`,
+    /// `StreamFeed`, and `StreamFinalize` work happens inside the pump thread
+    /// under an RAII [`crate::transcribe_worker::SupervisedWorkerLease`] (Astra P2-13).
     pub fn start(
         plan: DictationTranscribePlan,
         config: Config,
         text_mode: DictationTextMode,
         trust_boundary: crate::transcribe_worker::AudioTrustBoundary,
-        latch: &mut crate::transcribe_worker::SessionCrashLatch,
     ) -> Result<Self, crate::transcribe_worker::TranscribeWorkerError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
-        let (key, gen, model_id, mut worker) =
-            acquire_or_spawn_lease(&plan, &config, trust_boundary, latch)?;
         let resolved_model_id = plan.catalog.id.to_string();
         let vocab = build_recognition_vocabulary(&config, text_mode);
         let max_audio_samples = config
@@ -671,13 +688,15 @@ impl StreamingUtterancePump {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<PumpMsg>(MAX_INFERENCE_QUEUE_CHUNKS);
         let (preview_tx, preview_rx) = mpsc::sync_channel::<StreamingPreview>(1);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_worker = Arc::clone(&cancel_flag);
         let cancel_slot: Arc<Mutex<Option<crate::transcribe_worker::OperationCancelHandle>>> =
             Arc::new(Mutex::new(None));
         let cancel_slot_worker = Arc::clone(&cancel_slot);
 
         let stream_opts = crate::transcribe_plugin::PluginStreamOptions {
             preset: Some(preset_name),
-            language: plan.native_language_hint,
+            language: plan.native_language_hint.clone(),
             threads: None,
             commit_policy: Some("auto".into()),
             max_audio_samples: Some(max_audio_samples),
@@ -687,8 +706,34 @@ impl StreamingUtterancePump {
         let join = std::thread::Builder::new()
             .name("minutes-dictation-stream-pump".into())
             .spawn(move || {
+                if cancel_flag_worker.load(Ordering::SeqCst) {
+                    let _ = result_tx.send(Err(
+                        crate::transcribe_worker::TranscribeWorkerError::Cancelled(
+                            "stream cancelled before worker lease acquisition".into(),
+                        ),
+                    ));
+                    return;
+                }
+
+                // Lease acquisition (including cold load/hash) runs off the capture thread (P0-1).
+                let mut lease = match acquire_or_spawn_lease(&plan, &config, trust_boundary) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        let _ = result_tx.send(Err(err));
+                        return;
+                    }
+                };
+                if cancel_flag_worker.load(Ordering::SeqCst) {
+                    let _ = result_tx.send(Err(
+                        crate::transcribe_worker::TranscribeWorkerError::Cancelled(
+                            "stream cancelled during worker load".into(),
+                        ),
+                    ));
+                    return;
+                }
+
+                let (model_id, worker) = lease.parts_mut();
                 let Some((op_id, cancel_handle)) = worker.next_op_cancel_handle() else {
-                    global_dictation_supervisor().return_lease(gen, key, model_id, worker);
                     let _ = result_tx.send(Err(
                         crate::transcribe_worker::TranscribeWorkerError::WorkerCrashed(
                             "worker stdin closed before stream_begin".into(),
@@ -698,13 +743,21 @@ impl StreamingUtterancePump {
                 };
                 *cancel_slot_worker.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(cancel_handle.clone());
+                if cancel_flag_worker.load(Ordering::SeqCst) {
+                    cancel_handle.cancel();
+                    let _ = result_tx.send(Err(
+                        crate::transcribe_worker::TranscribeWorkerError::Cancelled(
+                            "stream cancelled before stream_begin".into(),
+                        ),
+                    ));
+                    return;
+                }
 
                 let stream_id =
                     match worker.stream_begin(model_id, op_id, stream_opts, Duration::from_secs(5))
                     {
                         Ok(id) => id,
                         Err(err) => {
-                            global_dictation_supervisor().return_lease(gen, key, model_id, worker);
                             let _ = result_tx.send(Err(err));
                             return;
                         }
@@ -716,7 +769,9 @@ impl StreamingUtterancePump {
                 while let Ok(msg) = cmd_rx.recv() {
                     match msg {
                         PumpMsg::Feed(pcm) => {
-                            if cancel_handle.is_cancelled() {
+                            if cancel_flag_worker.load(Ordering::SeqCst)
+                                || cancel_handle.is_cancelled()
+                            {
                                 break;
                             }
                             match worker.stream_feed(stream_id, &pcm, Duration::from_secs(2)) {
@@ -742,7 +797,9 @@ impl StreamingUtterancePump {
                             }
                         }
                         PumpMsg::Finalize => {
-                            if cancel_handle.is_cancelled() {
+                            if cancel_flag_worker.load(Ordering::SeqCst)
+                                || cancel_handle.is_cancelled()
+                            {
                                 break;
                             }
                             let res = worker.stream_finalize(stream_id, Duration::from_secs(10));
@@ -751,6 +808,7 @@ impl StreamingUtterancePump {
                             break;
                         }
                         PumpMsg::Cancel => {
+                            cancel_flag_worker.store(true, Ordering::SeqCst);
                             cancel_handle.cancel();
                             break;
                         }
@@ -766,8 +824,7 @@ impl StreamingUtterancePump {
                     });
                     let _ = result_tx.send(Err(err));
                 }
-
-                global_dictation_supervisor().return_lease(gen, key, model_id, worker);
+                // `lease` drops here, returning or retiring the worker unconditionally.
             })
             .map_err(|e| {
                 crate::transcribe_worker::TranscribeWorkerError::SpawnFailed(format!(
@@ -780,8 +837,10 @@ impl StreamingUtterancePump {
             preview_rx,
             join: Some(join),
             result_rx,
+            cancel_flag,
             cancel_slot,
-            saturated: false,
+            queue_saturated: false,
+            pump_disconnected: false,
             resolved_model_id,
         })
     }
@@ -791,14 +850,14 @@ impl StreamingUtterancePump {
     }
 
     pub fn is_saturated(&self) -> bool {
-        self.saturated
+        self.queue_saturated
     }
 
-    /// Nonblocking chunk submission. Returns `false` if the bounded inference
-    /// queue is full or closed (marking the utterance saturated so finalize
-    /// falls back cleanly to retained `UtteranceAudio`).
+    /// Nonblocking chunk submission. Distinguishes bounded queue saturation
+    /// (`TrySendError::Full`) from pump exit/crash (`TrySendError::Disconnected`)
+    /// so worker crashes never bypass `SessionCrashLatch` (Astra P0-1, P1-6).
     pub fn try_push_chunk(&mut self, pcm: Vec<f32>) -> bool {
-        if self.saturated {
+        if self.queue_saturated || self.pump_disconnected {
             return false;
         }
         let Some(tx) = self.cmd_tx.as_ref() else {
@@ -807,11 +866,11 @@ impl StreamingUtterancePump {
         match tx.try_send(PumpMsg::Feed(pcm)) {
             Ok(()) => true,
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                self.saturated = true;
+                self.queue_saturated = true;
                 false
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                self.saturated = true;
+                self.pump_disconnected = true;
                 false
             }
         }
@@ -828,14 +887,7 @@ impl StreamingUtterancePump {
 
     /// Signal immediate cooperative cancellation and drop the pump handle.
     pub fn cancel(mut self) {
-        if let Some(handle) = self
-            .cancel_slot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            handle.cancel();
-        }
+        self.signal_cancel();
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.try_send(PumpMsg::Cancel);
         }
@@ -844,9 +896,22 @@ impl StreamingUtterancePump {
         }
     }
 
-    /// Finalize the streaming utterance. If the bounded queue saturated mid-
-    /// utterance, resets the stream and returns `Err(TimedOut(...))` so the
-    /// caller recovers cleanly from complete `UtteranceAudio` (Astra P0-1).
+    fn signal_cancel(&self) {
+        self.cancel_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self
+            .cancel_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            handle.cancel();
+        }
+    }
+
+    /// Finalize the streaming utterance, always collecting the terminal pump
+    /// error when the pump disconnected so crashes are recorded on `latch`
+    /// exactly once (Astra P0-1, P1-6).
     pub fn finalize(
         mut self,
         session_cancelled: bool,
@@ -857,21 +922,40 @@ impl StreamingUtterancePump {
     > {
         use crate::transcribe_worker::TranscribeWorkerError;
 
-        if self.saturated || session_cancelled {
-            let was_saturated = self.saturated;
+        if session_cancelled {
             self.cancel();
-            return Err(if was_saturated {
-                TranscribeWorkerError::TimedOut(
-                    "streaming inference queue saturated; recovering from complete audio".into(),
-                )
-            } else {
-                TranscribeWorkerError::Cancelled("session cancelled before finalize".into())
-            });
+            return Err(TranscribeWorkerError::Cancelled(
+                "session cancelled before finalize".into(),
+            ));
         }
 
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(PumpMsg::Finalize);
+        if self.queue_saturated {
+            self.signal_cancel();
+            if let Some(tx) = self.cmd_tx.take() {
+                let _ = tx.try_send(PumpMsg::Cancel);
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            if let Ok(Err(real_err)) = self.result_rx.try_recv() {
+                latch.record_error(&real_err);
+                if !matches!(real_err, TranscribeWorkerError::Cancelled(_)) {
+                    return Err(real_err);
+                }
+            }
+            return Err(TranscribeWorkerError::TimedOut(
+                "streaming inference queue saturated; recovering from complete audio".into(),
+            ));
         }
+
+        if !self.pump_disconnected {
+            if let Some(tx) = self.cmd_tx.take() {
+                let _ = tx.send(PumpMsg::Finalize);
+            }
+        } else {
+            self.cmd_tx.take();
+        }
+
         let outcome = self.result_rx.recv().unwrap_or_else(|_| {
             Err(TranscribeWorkerError::WorkerCrashed(
                 "stream pump exited before reporting final result".into(),
@@ -906,14 +990,7 @@ impl StreamingUtterancePump {
 #[cfg(feature = "engine-transcribe")]
 impl Drop for StreamingUtterancePump {
     fn drop(&mut self) {
-        if let Some(handle) = self
-            .cancel_slot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            handle.cancel();
-        }
+        self.signal_cancel();
         self.cmd_tx.take();
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -938,8 +1015,8 @@ pub fn decode_utterance_with_transcribe_offline(
     }
     let plan = resolve_dictation_transcribe_plan(config)
         .map_err(crate::transcribe_worker::TranscribeWorkerError::EngineError)?;
-    let (key, gen, model_id, mut worker) =
-        acquire_or_spawn_lease(&plan, config, trust_boundary, latch)?;
+    let mut lease = acquire_or_spawn_lease(&plan, config, trust_boundary)?;
+    let (model_id, worker) = lease.parts_mut();
     let vocab = build_recognition_vocabulary(config, text_mode);
     let mut parts = Vec::new();
     let mut last_err = None;
@@ -966,7 +1043,7 @@ pub fn decode_utterance_with_transcribe_offline(
         }
     }
 
-    global_dictation_supervisor().return_lease(gen, key, model_id, worker);
+    lease.release();
     if let Some(err) = last_err {
         return Err(err);
     }
@@ -997,14 +1074,13 @@ pub fn decode_recovery_wav_with_transcribe(
 
     let plan = resolve_dictation_transcribe_plan(config)
         .map_err(|e| MinutesError::from(TranscribeError::TranscriptionFailed(e)))?;
-    let mut latch = crate::transcribe_worker::SessionCrashLatch::default();
-    let (key, gen, model_id, mut worker) =
-        acquire_or_spawn_lease(&plan, config, trust_boundary, &mut latch)
-            .map_err(|e| MinutesError::from(TranscribeError::TranscriptionFailed(e.to_string())))?;
+    let mut lease = acquire_or_spawn_lease(&plan, config, trust_boundary)
+        .map_err(|e| MinutesError::from(TranscribeError::TranscriptionFailed(e.to_string())))?;
+    let (model_id, worker) = lease.parts_mut();
     let vocab = build_recognition_vocabulary(config, text_mode);
     let mut parts = Vec::new();
     let res = read_recovery_wav_bounded(audio_path, OFFLINE_CHUNK_MAX_SAMPLES, |chunk| {
-        if chunk.len() < 8_000 {
+        if chunk.len() < 1_600 {
             return Ok(());
         }
         let opts = crate::transcribe_plugin::PluginRunOptions {
@@ -1022,7 +1098,7 @@ pub fn decode_recovery_wav_with_transcribe(
         }
         Ok(())
     });
-    global_dictation_supervisor().return_lease(gen, key, model_id, worker);
+    lease.release();
     let duration_secs = res?;
     if parts.is_empty() {
         Ok(None)
@@ -1227,5 +1303,100 @@ mod tests {
             );
             assert!(!formatted.contains(SENTINEL));
         }
+    }
+
+    #[test]
+    fn read_recovery_wav_rebalances_short_tails_at_60s_boundaries() {
+        for secs in [60.1_f64, 60.4, 120.1] {
+            let tmp = tempfile::tempdir().unwrap();
+            let wav_path = tmp.path().join("long.wav");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let total = (secs * 16_000.0).round() as usize;
+            let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+            for i in 0..total {
+                writer.write_sample((i % 500) as i16).unwrap();
+            }
+            writer.finalize().unwrap();
+
+            let mut chunk_lens = Vec::new();
+            let dur = read_recovery_wav_bounded(&wav_path, OFFLINE_CHUNK_MAX_SAMPLES, |chunk| {
+                chunk_lens.push(chunk.len());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                chunk_lens.iter().sum::<usize>(),
+                total,
+                "dropped samples for {secs}s"
+            );
+            assert!(
+                chunk_lens
+                    .iter()
+                    .all(|&n| (8_000..=OFFLINE_CHUNK_MAX_SAMPLES).contains(&n)),
+                "unexpected chunk lengths {chunk_lens:?} for {secs}s"
+            );
+            assert!((dur - secs).abs() < 1e-3);
+        }
+    }
+
+    #[cfg(feature = "engine-transcribe")]
+    #[test]
+    fn disconnected_pump_preserves_worker_crash_and_trips_crash_latch() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let make_crashed_pump = || {
+            let (cmd_tx, cmd_rx) = mpsc::sync_channel::<PumpMsg>(4);
+            let (_preview_tx, preview_rx) = mpsc::sync_channel::<StreamingPreview>(1);
+            let (result_tx, result_rx) = mpsc::sync_channel(1);
+            drop(cmd_rx);
+            result_tx
+                .send(Err(
+                    crate::transcribe_worker::TranscribeWorkerError::WorkerCrashed(
+                        "segfault".into(),
+                    ),
+                ))
+                .unwrap();
+            StreamingUtterancePump {
+                cmd_tx: Some(cmd_tx),
+                preview_rx,
+                join: None,
+                result_rx,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                cancel_slot: Arc::new(Mutex::new(None)),
+                queue_saturated: false,
+                pump_disconnected: false,
+                resolved_model_id: "test".into(),
+            }
+        };
+
+        let mut latch = crate::transcribe_worker::SessionCrashLatch::default();
+        assert!(latch.allows_worker());
+
+        let mut pump1 = make_crashed_pump();
+        assert!(!pump1.try_push_chunk(vec![0.0; 1600]));
+        assert!(!pump1.is_saturated());
+        assert!(pump1.pump_disconnected);
+        let err1 = pump1.finalize(false, &mut latch).unwrap_err();
+        assert!(matches!(
+            err1,
+            crate::transcribe_worker::TranscribeWorkerError::WorkerCrashed(_)
+        ));
+        // Default latch allows one restart before tripping.
+        assert!(latch.allows_worker());
+
+        let mut pump2 = make_crashed_pump();
+        assert!(!pump2.try_push_chunk(vec![0.0; 1600]));
+        let err2 = pump2.finalize(false, &mut latch).unwrap_err();
+        assert!(matches!(
+            err2,
+            crate::transcribe_worker::TranscribeWorkerError::WorkerCrashed(_)
+        ));
+        assert!(!latch.allows_worker());
     }
 }

@@ -73,8 +73,41 @@ pub async fn cmd_install_dictation_transcribe_model(
     );
 
     let config = Config::load();
+    let app_for_progress = app.clone();
+    let model_id_for_progress = model.id;
+    let display_name_for_progress = model.display_name;
     let install_result = tauri::async_runtime::spawn_blocking(move || {
-        minutes_core::transcribe_engine::install_catalog_model(&config, model)
+        let mut last_emit = std::time::Instant::now();
+        let mut last_done: u64 = 0;
+        minutes_core::transcribe_engine::install_catalog_model_with_progress(
+            &config,
+            model,
+            &mut |done, total| {
+                let complete = total > 0 && done >= total;
+                let bytes_step = done.saturating_sub(last_done) >= 2 * 1024 * 1024;
+                let time_step = last_emit.elapsed() >= std::time::Duration::from_millis(200);
+                if complete || last_done == 0 || bytes_step || time_step {
+                    last_done = done;
+                    last_emit = std::time::Instant::now();
+                    let percent = done
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100);
+                    let _ = app_for_progress.emit(
+                        INSTALL_EVENT,
+                        serde_json::json!({
+                            "state": "downloading",
+                            "model_id": model_id_for_progress,
+                            "display_name": display_name_for_progress,
+                            "done_bytes": done,
+                            "total_bytes": total,
+                            "percent": percent,
+                        }),
+                    );
+                }
+            },
+        )
     })
     .await
     .map_err(|e| format!("dictation model installer task failed: {e}"))?;

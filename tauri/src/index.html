@@ -17950,6 +17950,13 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           btn.disabled = true;
           btn.textContent = 'Installing...';
           status.textContent = 'Downloading and verifying Parakeet Unified EN...';
+        } else if (p.state === 'downloading') {
+          btn.disabled = true;
+          const doneMiB = Number.isFinite(p.done_bytes) ? (p.done_bytes / (1024 * 1024)).toFixed(1) : '0.0';
+          const totalMiB = Number.isFinite(p.total_bytes) && p.total_bytes > 0 ? (p.total_bytes / (1024 * 1024)).toFixed(1) : '?';
+          const pct = Number.isFinite(p.percent) ? p.percent : 0;
+          btn.textContent = `Downloading ${pct}%`;
+          status.textContent = `Downloading Parakeet Unified EN: ${doneMiB} / ${totalMiB} MiB (${pct}%)`;
         } else if (p.state === 'installed' && latestSettings?.dictation) {
           latestSettings.dictation.transcribe_model_installed = true;
           latestSettings.dictation.transcribe_plugin_present = p.plugin_present === true;

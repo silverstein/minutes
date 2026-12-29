@@ -956,7 +956,8 @@ mod tests {
             &mut |done, total| seen.push((done, total)),
         )
         .unwrap();
-        let expected_total = (weights_bytes.len() + license_bytes.len() + notice_bytes.len()) as u64;
+        let expected_total =
+            (weights_bytes.len() + license_bytes.len() + notice_bytes.len()) as u64;
         assert!(seen
             .iter()
             .any(|&(d, t)| d > 0 && d <= t && t == expected_total));

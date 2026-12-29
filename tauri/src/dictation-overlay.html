@@ -518,9 +518,10 @@
     let stopCuePlayed = false;
     let partialText = '';
     let partialDebounce = null;
-    let streamingSessionGen = null;
-    let streamingUtteranceId = null;
+    let streamingSessionGen = -1;
+    let streamingUtteranceId = -1;
     let streamingRevision = -1;
+    let streamingResultClosed = false;
     let silenceTimeout = null;
     let silenceStartTime = null;
     let activeCaptureStyle = null;
@@ -763,11 +764,17 @@
         sessionStarted = false;
         stopCuePlayed = false;
         terminalCuePlayed = false;
-        streamingSessionGen = null;
-        streamingUtteranceId = null;
+        streamingSessionGen = -1;
+        streamingUtteranceId = -1;
         streamingRevision = -1;
+        streamingResultClosed = false;
+        if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
         lastAnnouncement = '';
         Object.values(cues).forEach((cue) => cue.pause());
+      }
+      if (stateChanged && isTerminalState(state)) {
+        streamingResultClosed = true;
+        if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
       }
       if (!isTerminalState(state)) {
         cancelDismissTimer();
@@ -852,9 +859,11 @@
           timer.style.display = '';
           showExpanded(false);
           partialText = '';
-          streamingSessionGen = null;
-          streamingUtteranceId = null;
+          streamingSessionGen = -1;
+          streamingUtteranceId = -1;
           streamingRevision = -1;
+          streamingResultClosed = false;
+          if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
           setTextContent('...', true);
           if (!startTime) startTimer();
           break;
@@ -1131,16 +1140,18 @@
     // Listen for revision-gated committed/tentative updates from transcribe.cpp streaming
     listen('dictation:streaming-partial', (e) => {
       const p = e.payload;
-      if (!p || !Number.isFinite(p.revision)) return;
-      if (p.sessionGen !== streamingSessionGen || p.utteranceId !== streamingUtteranceId) {
-        streamingSessionGen = p.sessionGen;
-        streamingUtteranceId = p.utteranceId;
-        streamingRevision = p.revision;
-      } else if (p.revision <= streamingRevision) {
-        return;
-      } else {
-        streamingRevision = p.revision;
-      }
+      if (streamingResultClosed) return;
+      if (!p || !Number.isFinite(p.sessionGen) || !Number.isFinite(p.utteranceId) || !Number.isFinite(p.revision)) return;
+      const isNewer = p.sessionGen > streamingSessionGen
+        || (p.sessionGen === streamingSessionGen && p.utteranceId > streamingUtteranceId)
+        || (p.sessionGen === streamingSessionGen && p.utteranceId === streamingUtteranceId && p.revision > streamingRevision);
+      if (!isNewer) return;
+      streamingSessionGen = p.sessionGen;
+      streamingUtteranceId = p.utteranceId;
+      streamingRevision = p.revision;
+      const snapGen = streamingSessionGen;
+      const snapUtt = streamingUtteranceId;
+      const snapRev = streamingRevision;
       const committed = typeof p.committed === 'string' ? p.committed : '';
       const tentative = typeof p.tentative === 'string' ? p.tentative : '';
       const needsSpace = committed.length > 0 && tentative.length > 0 && !/\s$/.test(committed) && !/^\s/.test(tentative);
@@ -1150,15 +1161,16 @@
       if (partialDebounce) return;
       partialDebounce = setTimeout(() => {
         partialDebounce = null;
+        if (streamingResultClosed) return;
+        if (snapGen !== streamingSessionGen || snapUtt !== streamingUtteranceId || snapRev > streamingRevision) return;
         setTextContent(partialText, false);
       }, 150);
     });
 
     // Listen for final result text
     listen('dictation:result', (e) => {
-      streamingSessionGen = null;
-      streamingUtteranceId = null;
-      streamingRevision = -1;
+      streamingResultClosed = true;
+      if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
       const text = e.payload;
       if (text) {
         setTextContent(text, false);

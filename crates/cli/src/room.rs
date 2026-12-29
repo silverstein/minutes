@@ -1397,6 +1397,16 @@ fn run_scoped_room(
             "  Writable:  {} (notes.md, artifacts/, corrections/)",
             room.writable_dir.display()
         );
+        if let Some(agent_program) = agent_argv.as_ref().and_then(|v| v.first()) {
+            if let Some(hint) = minutes_core::scoped_room::missing_provider_auth_hint(
+                agent_program,
+                args.allow_network,
+                !args.allow_env.is_empty(),
+                |name| std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+            ) {
+                eprintln!("  Auth:      {hint}");
+            }
+        }
         let before_digest = room.writable_digest();
         let status = room.run_plan(&plan)?;
         let changed = room.writable_digest() != before_digest;

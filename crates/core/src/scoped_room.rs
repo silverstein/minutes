@@ -904,6 +904,46 @@ const BASE_INHERITED_ENV: [&str; 10] = [
     "SHELL",
 ];
 
+/// Credential environment variables recognized for a supported agent's provider.
+fn agent_provider_credential_env(agent_program: &str) -> &'static [&'static str] {
+    let name = Path::new(agent_program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    match name {
+        "claude" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        "opencode" | "pi" => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Explain why a networked Scoped Room will start a supported agent unauthenticated
+/// when none of its recognized provider credential variables are set in the host
+/// environment (ambient `$HOME` and Keychain are intentionally blocked).
+pub fn missing_provider_auth_hint(
+    agent_program: &str,
+    allow_network: bool,
+    has_custom_allow_env: bool,
+    env_present: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if !allow_network || has_custom_allow_env {
+        return None;
+    }
+    let vars = agent_provider_credential_env(agent_program);
+    if vars.is_empty() || vars.iter().any(|name| env_present(name)) {
+        return None;
+    }
+    Some(format!(
+        "isolated $HOME (no {} set; sign-in stays inside this room only, or drop --scoped to use your existing login)",
+        vars.join("/")
+    ))
+}
+
 /// Variables a supported agent needs to reach its own model provider. Unknown
 /// commands get none.
 fn agent_provider_env(agent_program: &str) -> &'static [&'static str] {
@@ -2891,6 +2931,29 @@ mod tests {
         );
 
         room.cleanup().unwrap();
+    }
+
+    #[test]
+    fn missing_provider_auth_hint_explains_isolated_home_when_no_key_is_set() {
+        let claude_hint = missing_provider_auth_hint("claude", true, false, |_| false)
+            .expect("claude with network and no env key should get a hint");
+        assert!(claude_hint.contains("ANTHROPIC_API_KEY"));
+        assert!(claude_hint.contains("drop --scoped"));
+
+        assert!(
+            missing_provider_auth_hint("/opt/tools/claude", true, false, |name| {
+                name == "ANTHROPIC_API_KEY"
+            })
+            .is_none()
+        );
+        assert!(missing_provider_auth_hint("claude", false, false, |_| false).is_none());
+        assert!(missing_provider_auth_hint("claude", true, true, |_| false).is_none());
+
+        let codex_hint = missing_provider_auth_hint("codex", true, false, |_| false)
+            .expect("codex with network and no env key should get a hint");
+        assert!(codex_hint.contains("OPENAI_API_KEY/CODEX_API_KEY"));
+
+        assert!(missing_provider_auth_hint("/bin/zsh", true, false, |_| false).is_none());
     }
 
     #[test]

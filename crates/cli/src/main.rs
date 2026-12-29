@@ -20989,6 +20989,13 @@ fn cmd_dictate(stdout: bool, note_only: bool, config: &Config) -> Result<()> {
                     // Clear line and show partial text (streaming preview)
                     eprint!("\r\x1b[K[minutes] {}", text);
                 }
+                DictationEvent::StreamingPartial {
+                    committed,
+                    tentative,
+                    ..
+                } => {
+                    eprint!("\r\x1b[K[minutes] {}{}", committed, tentative);
+                }
                 DictationEvent::AudioLevel(_) => {}
                 DictationEvent::SilenceCountdown { .. } => {} // CLI doesn't show countdown
                 DictationEvent::Success => {

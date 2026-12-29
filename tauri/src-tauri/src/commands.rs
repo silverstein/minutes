@@ -25565,7 +25565,7 @@ fn mark_dictation_latency_event(
         DictationEvent::Processing => {
             trace.speech_ended_at.get_or_insert(now);
         }
-        DictationEvent::PartialText(_) => {
+        DictationEvent::PartialText(_) | DictationEvent::StreamingPartial { .. } => {
             trace.first_partial_at.get_or_insert(now);
         }
         DictationEvent::Success => {
@@ -26060,6 +26060,7 @@ fn start_dictation_session(
                     // the preceding listening/accumulating event. Keep the
                     // replay snapshot on that durable state instead.
                     DictationEvent::PartialText(_) => "",
+                    DictationEvent::StreamingPartial { .. } => "",
                     DictationEvent::AudioLevel(_) => "",
                     DictationEvent::SilenceCountdown { .. } => "",
                     DictationEvent::Success => "success",
@@ -26116,6 +26117,28 @@ fn start_dictation_session(
 
                 if let DictationEvent::PartialText(text) = &event {
                     app_for_events.emit("dictation:partial", text.as_str()).ok();
+                }
+
+                if let DictationEvent::StreamingPartial {
+                    session_gen,
+                    utterance_id,
+                    committed,
+                    tentative,
+                    revision,
+                } = &event
+                {
+                    app_for_events
+                        .emit(
+                            "dictation:streaming-partial",
+                            serde_json::json!({
+                                "sessionGen": session_gen,
+                                "utteranceId": utterance_id,
+                                "committed": committed,
+                                "tentative": tentative,
+                                "revision": revision,
+                            }),
+                        )
+                        .ok();
                 }
 
                 if let DictationEvent::AudioLevel(level) = &event {

@@ -1180,7 +1180,9 @@ fn parse_stream_preset(spec: Option<&str>) -> Result<ParakeetBufferedStreamOptio
 fn parse_commit_policy(spec: Option<&str>) -> Result<CommitPolicy, String> {
     match spec.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("auto") => Ok(CommitPolicy::Auto),
-        Some(other) => Err(format!("unsupported commit_policy '{other}'; expected 'auto'")),
+        Some(other) => Err(format!(
+            "unsupported commit_policy '{other}'; expected 'auto'"
+        )),
     }
 }
 
@@ -1442,85 +1444,81 @@ pub unsafe extern "C" fn minutes_transcribe_stream_begin(
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
-                        StreamCmd::Feed { pcm, reply } => {
-                            match stream.feed(&pcm) {
-                                Ok(update) => {
-                                    last_update = update;
+                        StreamCmd::Feed { pcm, reply } => match stream.feed(&pcm) {
+                            Ok(update) => {
+                                last_update = update;
+                                let text = stream.text();
+                                let st = stream.state();
+                                let aborted = stream.was_aborted();
+                                let last_err = stream.last_status();
+                                let terminal =
+                                    matches!(st, StreamState::Failed | StreamState::Finished);
+                                let err_kind =
+                                    stream_error_kind(st, aborted, false, last_err.as_ref());
+                                let env = StreamEnvelope {
+                                    schema_version: 1,
+                                    revision: update.revision,
+                                    state: stream_state_str(st),
+                                    committed_text: text.committed,
+                                    tentative_text: text.tentative,
+                                    full_text: text.full,
+                                    committed_changed: update.committed_changed,
+                                    tentative_changed: update.tentative_changed,
+                                    is_final: update.is_final,
+                                    was_aborted: aborted,
+                                    truncated: false,
+                                    input_received_ms: update.input_received_ms,
+                                    audio_committed_ms: update.audio_committed_ms,
+                                    buffered_ms: update.buffered_ms,
+                                    error_kind: err_kind,
+                                };
+                                let _ = reply.send(Ok((env, terminal)));
+                                if terminal {
+                                    drop(stream);
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let st = stream.state();
+                                let aborted = stream.was_aborted();
+                                let last_err = stream.last_status();
+                                let terminal = st == StreamState::Failed || aborted;
+                                if terminal {
                                     let text = stream.text();
-                                    let st = stream.state();
-                                    let aborted = stream.was_aborted();
-                                    let last_err = stream.last_status();
-                                    let terminal = matches!(
+                                    let err_kind = stream_error_kind(
                                         st,
-                                        StreamState::Failed | StreamState::Finished
+                                        aborted,
+                                        false,
+                                        last_err.as_ref().or(Some(&e)),
                                     );
-                                    let err_kind =
-                                        stream_error_kind(st, aborted, false, last_err.as_ref());
                                     let env = StreamEnvelope {
                                         schema_version: 1,
-                                        revision: update.revision,
+                                        revision: last_update.revision,
                                         state: stream_state_str(st),
                                         committed_text: text.committed,
                                         tentative_text: text.tentative,
                                         full_text: text.full,
-                                        committed_changed: update.committed_changed,
-                                        tentative_changed: update.tentative_changed,
-                                        is_final: update.is_final,
+                                        committed_changed: false,
+                                        tentative_changed: false,
+                                        is_final: false,
                                         was_aborted: aborted,
-                                        truncated: false,
-                                        input_received_ms: update.input_received_ms,
-                                        audio_committed_ms: update.audio_committed_ms,
-                                        buffered_ms: update.buffered_ms,
+                                        truncated: matches!(
+                                            e,
+                                            Error::OutputTruncated { .. }
+                                                | Error::OutputRepetition { .. }
+                                        ),
+                                        input_received_ms: last_update.input_received_ms,
+                                        audio_committed_ms: last_update.audio_committed_ms,
+                                        buffered_ms: last_update.buffered_ms,
                                         error_kind: err_kind,
                                     };
-                                    let _ = reply.send(Ok((env, terminal)));
-                                    if terminal {
-                                        drop(stream);
-                                        return;
-                                    }
+                                    let _ = reply.send(Ok((env, true)));
+                                    drop(stream);
+                                    return;
                                 }
-                                Err(e) => {
-                                    let st = stream.state();
-                                    let aborted = stream.was_aborted();
-                                    let last_err = stream.last_status();
-                                    let terminal = st == StreamState::Failed || aborted;
-                                    if terminal {
-                                        let text = stream.text();
-                                        let err_kind = stream_error_kind(
-                                            st,
-                                            aborted,
-                                            false,
-                                            last_err.as_ref().or(Some(&e)),
-                                        );
-                                        let env = StreamEnvelope {
-                                            schema_version: 1,
-                                            revision: last_update.revision,
-                                            state: stream_state_str(st),
-                                            committed_text: text.committed,
-                                            tentative_text: text.tentative,
-                                            full_text: text.full,
-                                            committed_changed: false,
-                                            tentative_changed: false,
-                                            is_final: false,
-                                            was_aborted: aborted,
-                                            truncated: matches!(
-                                                e,
-                                                Error::OutputTruncated { .. }
-                                                    | Error::OutputRepetition { .. }
-                                            ),
-                                            input_received_ms: last_update.input_received_ms,
-                                            audio_committed_ms: last_update.audio_committed_ms,
-                                            buffered_ms: last_update.buffered_ms,
-                                            error_kind: err_kind,
-                                        };
-                                        let _ = reply.send(Ok((env, true)));
-                                        drop(stream);
-                                        return;
-                                    }
-                                    let _ = reply.send(Err(format!("stream_feed failed: {e}")));
-                                }
+                                let _ = reply.send(Err(format!("stream_feed failed: {e}")));
                             }
-                        }
+                        },
                         StreamCmd::Finalize { reply } => {
                             let fin_res = stream.finalize();
                             let text = stream.text();
@@ -1736,8 +1734,8 @@ pub unsafe extern "C" fn minutes_transcribe_stream_feed(
                 .remove(&stream_id);
         }
 
-        let json =
-            serde_json::to_string(&env).map_err(|e| format!("stream JSON serialize failed: {e}"))?;
+        let json = serde_json::to_string(&env)
+            .map_err(|e| format!("stream JSON serialize failed: {e}"))?;
         into_c_string(json)
     }));
 
@@ -1812,8 +1810,8 @@ pub unsafe extern "C" fn minutes_transcribe_stream_finalize(
             outcome??
         };
 
-        let json =
-            serde_json::to_string(&env).map_err(|e| format!("stream JSON serialize failed: {e}"))?;
+        let json = serde_json::to_string(&env)
+            .map_err(|e| format!("stream JSON serialize failed: {e}"))?;
         into_c_string(json)
     }));
 
@@ -2081,7 +2079,9 @@ mod tests {
             assert!(out.is_null());
 
             // Reject finalizing unknown stream.
-            assert!(minutes_transcribe_stream_finalize(eng, 1, err.as_mut_ptr(), err.len()).is_null());
+            assert!(
+                minutes_transcribe_stream_finalize(eng, 1, err.as_mut_ptr(), err.len()).is_null()
+            );
 
             minutes_transcribe_engine_destroy(eng);
         }

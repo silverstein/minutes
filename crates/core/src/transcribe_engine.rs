@@ -299,9 +299,11 @@ fn ensure_file_atomic(
     dir: &Path,
     spec: &CatalogFile,
     fetch: &mut impl FnMut(&str, u64) -> Result<Box<dyn Read>, String>,
+    on_progress: &mut dyn FnMut(u64),
 ) -> Result<PathBuf, String> {
     let dest = dir.join(spec.filename);
     if verify_file(&dest, spec)? {
+        on_progress(spec.bytes);
         return Ok(dest);
     }
 
@@ -331,6 +333,7 @@ fn ensure_file_atomic(
             .map_err(|e| format!("write {}: {e}", spec.filename))?;
         hasher.update(&buf[..n]);
         copied += n as u64;
+        on_progress(copied);
     }
 
     // Check for extra trailing byte beyond exact expected length.
@@ -375,7 +378,18 @@ fn ensure_file_atomic(
 pub fn install_catalog_model_with_fetch(
     config: &Config,
     model: &CatalogModel,
+    fetch: impl FnMut(&str, u64) -> Result<Box<dyn Read>, String>,
+) -> Result<PathBuf, String> {
+    install_catalog_model_with_fetch_and_progress(config, model, fetch, &mut |_, _| {})
+}
+
+/// Install a curated catalog model using an injected fetcher, reporting
+/// cumulative `(done, total)` bytes across weights and license files.
+pub fn install_catalog_model_with_fetch_and_progress(
+    config: &Config,
+    model: &CatalogModel,
     mut fetch: impl FnMut(&str, u64) -> Result<Box<dyn Read>, String>,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     let dir = model_generation_dir(config, model);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -387,8 +401,14 @@ pub fn install_catalog_model_with_fetch(
         .lock_exclusive()
         .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
 
-    let weights_path = ensure_file_atomic(&dir, &model.weights, &mut fetch)?;
-    ensure_file_atomic(&dir, &model.license_file, &mut fetch)?;
+    let total_bytes = model.weights.bytes + model.license_file.bytes;
+    on_progress(0, total_bytes);
+    let weights_path = ensure_file_atomic(&dir, &model.weights, &mut fetch, &mut |done| {
+        on_progress(done, total_bytes);
+    })?;
+    ensure_file_atomic(&dir, &model.license_file, &mut fetch, &mut |done| {
+        on_progress(model.weights.bytes + done, total_bytes);
+    })?;
 
     // Write attribution notice atomically.
     let notice_path = dir.join("ATTRIBUTION.txt");
@@ -408,32 +428,47 @@ pub fn install_catalog_model_with_fetch(
 /// Download and verify a curated catalog model from its pinned immutable
 /// Hugging Face commit over HTTPS.
 pub fn install_catalog_model(config: &Config, model: &CatalogModel) -> Result<PathBuf, String> {
+    install_catalog_model_with_progress(config, model, &mut |_, _| {})
+}
+
+/// Download and verify a curated catalog model over HTTPS while reporting
+/// cumulative `(done, total)` bytes across weights and license files.
+pub fn install_catalog_model_with_progress(
+    config: &Config,
+    model: &CatalogModel,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
         .build()
         .new_agent();
 
-    install_catalog_model_with_fetch(config, model, |filename, expected_bytes| {
-        let url = model.file_url(filename);
-        let resp = agent
-            .get(&url)
-            .call()
-            .map_err(|e| format!("download {url}: {e}"))?;
-        if let Some(cl) = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            if cl != expected_bytes {
-                return Err(format!(
-                    "{filename} Content-Length mismatch: server advertised {cl} bytes, expected {expected_bytes}"
-                ));
+    install_catalog_model_with_fetch_and_progress(
+        config,
+        model,
+        |filename, expected_bytes| {
+            let url = model.file_url(filename);
+            let resp = agent
+                .get(&url)
+                .call()
+                .map_err(|e| format!("download {url}: {e}"))?;
+            if let Some(cl) = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if cl != expected_bytes {
+                    return Err(format!(
+                        "{filename} Content-Length mismatch: server advertised {cl} bytes, expected {expected_bytes}"
+                    ));
+                }
             }
-        }
-        Ok(Box::new(resp.into_body().into_reader()))
-    })
+            Ok(Box::new(resp.into_body().into_reader()))
+        },
+        on_progress,
+    )
 }
 
 #[cfg(test)]
@@ -517,15 +552,26 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("size mismatch"), "unexpected err: {err}");
 
-        // Valid install succeeds, passes strict verify, and writes ATTRIBUTION.txt.
-        let path = install_catalog_model_with_fetch(&config, &test_model, |name, _| {
-            if name == "model.gguf" {
-                Ok(Box::new(&weights_bytes[..]))
-            } else {
-                Ok(Box::new(&license_bytes[..]))
-            }
-        })
+        // Valid install succeeds, passes strict verify, reports progress, and writes ATTRIBUTION.txt.
+        let mut seen = Vec::new();
+        let path = install_catalog_model_with_fetch_and_progress(
+            &config,
+            &test_model,
+            |name, _| {
+                if name == "model.gguf" {
+                    Ok(Box::new(&weights_bytes[..]))
+                } else {
+                    Ok(Box::new(&license_bytes[..]))
+                }
+            },
+            &mut |done, total| seen.push((done, total)),
+        )
         .unwrap();
+        let expected_total = (weights_bytes.len() + license_bytes.len()) as u64;
+        assert!(seen
+            .iter()
+            .any(|&(d, t)| d > 0 && d <= t && t == expected_total));
+        assert_eq!(seen.last().copied(), Some((expected_total, expected_total)));
         assert!(path.is_file());
         assert!(model_installed_fast(&config, &test_model));
         assert!(verify_installed_model_strict(&config, &test_model).unwrap());

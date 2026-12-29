@@ -896,6 +896,30 @@ fn batch_transcription_readiness_view(config: &Config) -> SurfaceReadinessView {
         };
     }
 
+    if minutes_core::transcribe::transcription_engine_resolution(config).engine == "transcribe" {
+        let model_id = config.transcription.transcribe_model.clone();
+        let backend = config.transcription.transcribe_backend.clone();
+        let weights_hint = minutes_core::transcribe_engine::configured_catalog_model(config)
+            .map(|m| {
+                minutes_core::transcribe_engine::model_weights_path(config, m)
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| model_id.clone());
+        return SurfaceReadinessView {
+            configured_backend: config.transcription.engine.clone(),
+            resolved_backend: "transcribe".into(),
+            ready: true,
+            model_name: model_id,
+            detail: format!(
+                "Batch and recording transcription use Parakeet v3 via transcribe.cpp (backend: {}), installed at {}. Whisper answers if transcribe.cpp fails on a recording.",
+                backend, weights_hint
+            ),
+            next_action: "none".into(),
+            fallback_order: vec!["transcribe".into(), "whisper".into()],
+        };
+    }
+
     SurfaceReadinessView {
         configured_backend: config.transcription.engine.clone(),
         resolved_backend: "whisper".into(),
@@ -1120,6 +1144,15 @@ fn mark_model_ready_for_surface(
             let model_dir = minutes_core::sherpa_engine::model_dir(config);
             if minutes_core::sherpa_engine::model_files_present(&model_dir) {
                 mark_activation_model_ready(activation_progress, &model_dir);
+            }
+        }
+        "transcribe" => {
+            if let Some(model) = minutes_core::transcribe_engine::configured_catalog_model(config) {
+                if minutes_core::transcribe_engine::model_installed_fast(config, model) {
+                    let weights =
+                        minutes_core::transcribe_engine::model_weights_path(config, model);
+                    mark_activation_model_ready(activation_progress, &weights);
+                }
             }
         }
         _ => {}
@@ -14575,6 +14608,12 @@ pub fn cmd_get_settings() -> serde_json::Value {
             "sherpa_in_build": cfg!(feature = "engine-sherpa"),
             "transcribe_selectable": minutes_core::transcribe::transcribe_selectable(&config),
             "transcribe_in_build": cfg!(feature = "engine-transcribe"),
+            "transcribe_plugin_present": minutes_core::transcribe::transcribe_plugin_present(),
+            "transcribe_model_installed": minutes_core::transcribe_engine::configured_catalog_model(&config)
+                .map(|m| minutes_core::transcribe_engine::model_installed_fast(&config, m))
+                .unwrap_or(false),
+            "transcribe_metal_supported": cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            "transcribe_unavailable_reason": minutes_core::transcribe::transcribe_unavailable_reason(&config),
             "transcribe_model": config.transcription.transcribe_model,
             "transcribe_backend": config.transcription.transcribe_backend,
             "model": config.transcription.model,
@@ -17898,10 +17937,6 @@ mod tests {
         // #295; the arm accepts auto/on/off for power users but the resolved
         // state (not a toggle) is what Settings displays.
         ("transcription", "parakeet_sidecar_enabled"),
-        // RFC 0010 Phase 1: validated setters ready for the desktop Settings HTML
-        // UI follow-up (beads minutes-y5ao); users can edit config.toml today.
-        ("transcription", "transcribe_model"),
-        ("transcription", "transcribe_backend"),
     ];
 
     /// CI guard — every `("section", "key")` arm in `cmd_set_setting` must be
@@ -20009,6 +20044,33 @@ mod tests {
         assert_eq!(readiness.configured_backend, "sherpa");
         assert_eq!(readiness.resolved_backend, "whisper");
         assert_eq!(readiness.next_action, "download-model");
+    }
+
+    #[test]
+    fn uninstalled_transcribe_reports_its_whisper_fallback() {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.transcription.engine = "transcribe".into();
+        config.transcription.model_path = dir.path().to_path_buf();
+
+        let readiness = batch_transcription_readiness_view(&config);
+
+        assert_eq!(readiness.configured_backend, "transcribe");
+        assert_eq!(readiness.resolved_backend, "whisper");
+        assert_eq!(readiness.next_action, "download-model");
+    }
+
+    #[test]
+    fn settings_engine_select_offers_transcribe_and_wires_controls() {
+        let html = include_str!("../../src/index.html");
+        assert!(html.contains(
+            r#"<option value="transcribe" disabled>Parakeet v3 (transcribe.cpp): unavailable</option>"#
+        ));
+        assert!(html.contains(r#"id="settings-transcribe-section""#));
+        assert!(html.contains(r#"id="settings-transcribe-model""#));
+        assert!(html.contains(r#"id="settings-transcribe-backend""#));
+        assert!(html.contains(r#"id="btn-settings-transcribe-install""#));
+        assert!(html.contains("case 'transcribe': return 'Parakeet v3 (transcribe.cpp)';"));
     }
 
     #[test]

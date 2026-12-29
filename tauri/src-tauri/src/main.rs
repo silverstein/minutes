@@ -40,6 +40,7 @@ mod secret_store;
 mod semantic_commands;
 mod shortcut_manager;
 mod text_insertion;
+mod transcribe_install_commands;
 mod tray_schedule;
 mod voice_enroll_commands;
 mod voice_settings;
@@ -3813,6 +3814,8 @@ fn main() {
             parakeet_install_commands::cmd_parakeet_install_status,
             parakeet_install_commands::cmd_dismiss_parakeet_invite,
             parakeet_install_commands::cmd_install_parakeet,
+            transcribe_install_commands::cmd_transcribe_install_status,
+            transcribe_install_commands::cmd_install_transcribe,
             semantic_commands::cmd_semantic_status,
             semantic_commands::cmd_semantic_set_enabled,
             semantic_commands::cmd_semantic_search,

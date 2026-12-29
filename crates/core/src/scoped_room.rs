@@ -2783,6 +2783,28 @@ mod tests {
     }
 
     #[test]
+    fn validate_macos_tty_path_accepts_only_dev_ttys_digits() {
+        assert_eq!(
+            validate_macos_tty_path(Path::new("/dev/ttys018")).as_deref(),
+            Some("/dev/ttys018")
+        );
+        for invalid in [
+            "/etc/passwd",
+            "/dev/tty",
+            "/dev/ttys",
+            "/dev/ttys1a",
+            "/dev/ttys0/../null",
+            "/dev/ttys0\") (allow default",
+        ] {
+            assert!(
+                validate_macos_tty_path(Path::new(invalid)).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn seatbelt_profile_allows_file_ioctl_only_for_validated_controlling_tty() {
         let fx = fixture();
         let room = plain_room(&fx, "tty-ioctl", false);

@@ -4365,6 +4365,8 @@
     }
 
     #settings-remote-transcription[hidden] { display: none; }
+    #settings-transcribe-section[hidden], #settings-transcribe-install[hidden] { display: none; }
+    #settings-transcribe-section .settings-field + .about-controls-copy { margin-top: 10px; }
 
     .about-controls-copy {
       font-size: var(--text-xs);
@@ -8988,6 +8990,7 @@
               <option value="whisper">Whisper — broad language support, built-in</option>
               <option value="openai-compatible">OpenAI-compatible — remote, batch only (opt in)</option>
               <option value="sherpa" disabled>Parakeet v3 — unavailable</option>
+              <option value="transcribe" disabled>Parakeet v3 (transcribe.cpp): unavailable</option>
               <option value="parakeet" disabled>Parakeet — unavailable</option>
               <option value="apple-speech" disabled>Apple Speech — unavailable, using Whisper</option>
             </select>
@@ -8995,6 +8998,10 @@
             <div class="about-controls-meta" id="settings-parakeet-install" hidden>
               <button class="btn btn-secondary btn-sm" id="btn-settings-parakeet-install">Install Parakeet v3</button>
               <span id="settings-parakeet-install-status"></span>
+            </div>
+            <div class="about-controls-meta" id="settings-transcribe-install" hidden>
+              <button class="btn btn-secondary btn-sm" id="btn-settings-transcribe-install">Install Parakeet v3 GGUF</button>
+              <span id="settings-transcribe-install-status"></span>
             </div>
           </div>
         </div>
@@ -9009,6 +9016,21 @@
             <label for="settings-transcription-upload-limit">Upload limit in bytes (default 25000000)</label>
             <input id="settings-transcription-upload-limit" class="settings-field" type="number" min="1024" max="100000000">
             <div class="about-controls-meta">Requires a normal-sensitivity capture policy or a matching Markdown record in your meetings folder before upload. Unclassified recordings are refused. Audio and stems remain on disk if a request fails.</div>
+          </div>
+        </div>
+        <div class="about-controls" id="settings-transcribe-section" hidden>
+          <div class="about-controls-group">
+            <div class="about-controls-copy">transcribe.cpp GGUF model</div>
+            <select id="settings-transcribe-model" class="settings-field">
+              <option value="parakeet-tdt-0.6b-v3-q8_0">Parakeet TDT 0.6B v3 Q8_0 (705 MiB, CC-BY-4.0)</option>
+            </select>
+            <div class="about-controls-copy">Compute backend</div>
+            <select id="settings-transcribe-backend" class="settings-field">
+              <option value="auto">Auto (best available)</option>
+              <option value="metal">Metal (Apple Silicon)</option>
+              <option value="cpu">CPU</option>
+            </select>
+            <div class="about-controls-meta" id="settings-transcribe-status"></div>
           </div>
         </div>
         <div class="about-controls" id="settings-whisper-section">
@@ -10720,6 +10742,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         case 'apple-speech': return 'Apple Speech';
         case 'parakeet': return 'Parakeet';
         case 'sherpa': return 'Parakeet v3';
+        case 'transcribe': return 'Parakeet v3 (transcribe.cpp)';
         case 'whisper': return 'Whisper';
         case 'inherit': return 'your main transcription engine';
         default: return backend || 'Whisper';
@@ -16107,12 +16130,19 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       const liveMentionsParakeet = liveBackend === 'parakeet' || liveFallbackOrder.includes('parakeet');
       const parakeetSelectable = s.transcription.parakeet_selectable === true;
       const sherpaSelectable = s.transcription.sherpa_selectable === true;
+      const transcribeSelectable = s.transcription.transcribe_selectable === true;
+      const transcribeInBuild = s.transcription.transcribe_in_build === true;
+      const transcribePluginPresent = s.transcription.transcribe_plugin_present === true;
+      const transcribeModelInstalled = s.transcription.transcribe_model_installed === true;
+      const transcribeMetalSupported = s.transcription.transcribe_metal_supported === true;
+      const transcribeUnavailableReason = s.transcription.transcribe_unavailable_reason || '';
       const parakeetUnavailableReason = s.transcription.parakeet_unavailable_reason || '';
       const parakeetStatus = s.transcription.parakeet_status || null;
       const appleSpeechStatus = s.transcription.apple_speech_status || null;
       const engineSelect = document.getElementById('settings-transcription-engine');
       const autoOpt = engineSelect.querySelector('option[value="auto"]');
       const sherpaOpt = settingsSelectOption(engineSelect, 'sherpa');
+      const transcribeOpt = settingsSelectOption(engineSelect, 'transcribe');
       const parakeetOpt = settingsSelectOption(engineSelect, 'parakeet');
       const engineAppleOpt = engineSelect.querySelector('option[value="apple-speech"]');
       const engineDetail = document.getElementById('settings-transcription-engine-detail');
@@ -16132,7 +16162,16 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         sherpaOpt.textContent = sherpaSelectable
           ? 'Parakeet v3 — built-in, fast on Apple Silicon'
           : 'Parakeet v3 — unavailable, using Whisper';
-        setSettingsOptionPresent(engineSelect, sherpaOpt, sherpaSelectable || eng === 'sherpa', [parakeetOpt, engineAppleOpt]);
+        setSettingsOptionPresent(engineSelect, sherpaOpt, sherpaSelectable || eng === 'sherpa', [transcribeOpt, parakeetOpt, engineAppleOpt]);
+      }
+      if (transcribeOpt) {
+        transcribeOpt.disabled = !transcribeSelectable;
+        transcribeOpt.textContent = transcribeSelectable
+          ? (transcribeMetalSupported
+            ? 'Parakeet v3 (transcribe.cpp): Metal / local GGUF'
+            : 'Parakeet v3 (transcribe.cpp): local GGUF')
+          : 'Parakeet v3 (transcribe.cpp): unavailable, using Whisper';
+        setSettingsOptionPresent(engineSelect, transcribeOpt, transcribeSelectable || transcribePluginPresent || eng === 'transcribe', [parakeetOpt, engineAppleOpt]);
       }
       if (parakeetOpt) {
         // The parakeet.cpp subprocess engine is retired. Show it only to a
@@ -16149,18 +16188,56 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
           ? `Parakeet is ${parakeetUnavailableReason || 'unavailable'}; this retained preference resolves to Whisper for batch, recording, and recording-sidecar transcription.`
           : (eng === 'apple-speech'
             ? 'Apple Speech cannot accept sealed audio yet; this retained preference resolves to Whisper for batch, recording, and recording-sidecar transcription.'
-            : (resolvedBatchEngine === 'sherpa'
-              ? 'Parakeet v3 runs on this Mac for batch, recording, and recording-sidecar transcription. Whisper takes over if Parakeet fails on a recording.'
-              : (eng === 'sherpa'
-                ? (s.transcription?.sherpa_in_build === false
-                  ? "This build of Minutes doesn't include Parakeet v3; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription."
-                  : 'Parakeet v3 is not installed here; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription.')
-                : 'The main engine controls batch, recording, and recording-sidecar transcription. Standalone live transcript has its own backend setting under Capture.')));
+            : (resolvedBatchEngine === 'transcribe'
+              ? 'Parakeet v3 runs via the isolated transcribe.cpp worker for batch and recording transcription. Whisper takes over if transcribe.cpp fails on a recording.'
+              : (eng === 'transcribe'
+                ? (transcribeInBuild === false
+                  ? 'This build of Minutes was compiled without engine-transcribe; this preference resolves to Whisper.'
+                  : `${transcribeUnavailableReason || 'transcribe.cpp is unavailable'}; this preference resolves to Whisper.`)
+                : (resolvedBatchEngine === 'sherpa'
+                  ? 'Parakeet v3 runs on this Mac for batch, recording, and recording-sidecar transcription. Whisper takes over if Parakeet fails on a recording.'
+                  : (eng === 'sherpa'
+                    ? (s.transcription?.sherpa_in_build === false
+                      ? "This build of Minutes doesn't include Parakeet v3; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription."
+                      : 'Parakeet v3 is not installed here; this preference resolves to Whisper for batch, recording, and recording-sidecar transcription.')
+                    : 'The main engine controls batch, recording, and recording-sidecar transcription. Standalone live transcript has its own backend setting under Capture.')))));
       }
       const remoteTranscription = resolvedBatchEngine === 'openai-compatible';
       if (remoteTranscription && engineDetail) engineDetail.textContent = s.transcription.remote_notice;
       document.getElementById('settings-remote-transcription').hidden = !remoteTranscription;
+      const transcribeSection = document.getElementById('settings-transcribe-section');
+      const showTranscribeSection = !remoteTranscription && (eng === 'transcribe' || resolvedBatchEngine === 'transcribe' || (transcribeInBuild && transcribePluginPresent));
+      if (transcribeSection) {
+        transcribeSection.hidden = !showTranscribeSection;
+        const modelSelect = document.getElementById('settings-transcribe-model');
+        if (modelSelect && s.transcription.transcribe_model) {
+          modelSelect.value = s.transcription.transcribe_model;
+        }
+        const backendSelect = document.getElementById('settings-transcribe-backend');
+        if (backendSelect) {
+          const metalOpt = backendSelect.querySelector('option[value="metal"]');
+          if (metalOpt) metalOpt.disabled = !transcribeMetalSupported;
+          const savedBackend = s.transcription.transcribe_backend || 'auto';
+          backendSelect.dataset.saved = savedBackend;
+          backendSelect.value = savedBackend;
+        }
+        const transcribeStatusEl = document.getElementById('settings-transcribe-status');
+        if (transcribeStatusEl) {
+          if (!transcribeInBuild) {
+            transcribeStatusEl.textContent = 'This build was compiled without engine-transcribe.';
+          } else if (!transcribePluginPresent) {
+            transcribeStatusEl.textContent = 'Plugin library missing beside this app. Install the matching minutes-transcribe-plugin archive to enable.';
+          } else if (transcribeModelInstalled) {
+            transcribeStatusEl.textContent = transcribeMetalSupported
+              ? 'Verified GGUF model installed. Metal acceleration available on this Mac.'
+              : 'Verified GGUF model installed (CPU backend).';
+          } else {
+            transcribeStatusEl.textContent = 'Plugin ready. Download the verified GGUF model above (or run minutes setup --transcribe).';
+          }
+        }
+      }
       refreshParakeetInstall();
+      if (typeof refreshTranscribeInstall === 'function') refreshTranscribeInstall();
       if (engineAppleOpt) {
         engineAppleOpt.disabled = true;
         engineAppleOpt.textContent = eng === 'apple-speech'
@@ -16205,7 +16282,10 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       // its own model resolution; do not advertise this as a live selector.
       document.getElementById('settings-whisper-section').classList.toggle('is-hidden', remoteTranscription);
       document.getElementById('settings-whisper-model-label').textContent = batchUsesWhisper
-        ? 'Whisper model' : 'Whisper model (used if Parakeet fails)';
+        ? 'Whisper model'
+        : (resolvedBatchEngine === 'transcribe'
+          ? 'Whisper model (used if transcribe.cpp fails)'
+          : 'Whisper model (used if Parakeet fails)');
       document.getElementById('settings-parakeet-section').classList.toggle('is-hidden', !(eng === 'parakeet' || liveMentionsParakeet));
       if (initial) document.getElementById('settings-parakeet-model').value = s.transcription.parakeet_model || 'tdt-ctc-110m';
       renderParakeetSettingsStatus(parakeetStatus, parakeetSelectable, parakeetUnavailableReason);
@@ -17056,6 +17136,28 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       await invoke('cmd_set_setting', { section: 'transcription', key: 'parakeet_model', value: e.target.value });
       await checkSetup();
       await loadSettings();
+    });
+    document.getElementById('settings-transcribe-model')?.addEventListener('change', async (e) => {
+      try {
+        await invoke('cmd_set_setting', { section: 'transcription', key: 'transcribe_model', value: e.target.value });
+        await checkSetup();
+        await loadSettings();
+      } catch (error) {
+        showActionToast('Could not save transcribe.cpp model: ' + error, { tone: 'error' });
+      }
+    });
+    document.getElementById('settings-transcribe-backend')?.addEventListener('change', async (e) => {
+      const select = e.target;
+      const previous = select.dataset.saved || 'auto';
+      try {
+        await invoke('cmd_set_setting', { section: 'transcription', key: 'transcribe_backend', value: select.value });
+        select.dataset.saved = select.value;
+        await checkSetup();
+        await loadSettings();
+      } catch (error) {
+        select.value = previous;
+        showActionToast('Could not save transcribe.cpp backend: ' + error, { tone: 'error' });
+      }
     });
     document.getElementById('settings-whisper-model').addEventListener('change', async (e) => {
       await invoke('cmd_set_setting', { section: 'transcription', key: 'model', value: e.target.value });
@@ -20974,6 +21076,66 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       parakeetBanner?.classList.remove('active');
     });
     maybeShowParakeetInvite();
+
+    // ── transcribe.cpp GGUF model install in Settings (RFC 0010 Phase 1.4b) ──
+    const settingsTranscribeRow = document.getElementById('settings-transcribe-install');
+    const settingsTranscribeButton = document.getElementById('btn-settings-transcribe-install');
+    const settingsTranscribeStatus = document.getElementById('settings-transcribe-install-status');
+    let transcribeLastPhase = 'idle';
+    let transcribePollTimer = null;
+
+    function renderTranscribeInstall(status) {
+      const downloading = status.phase === 'downloading';
+      const done = status.phase === 'done';
+      const failed = status.phase === 'error';
+      const size = formatBytes(status.downloadBytes);
+      const progressText = status.total > 0
+        ? `${formatBytes(status.done) || '0 B'} of ${formatBytes(status.total)}`
+        : '';
+
+      if (settingsTranscribeRow) settingsTranscribeRow.hidden = !(status.offered || downloading || done || failed);
+      if (settingsTranscribeButton) {
+        settingsTranscribeButton.hidden = downloading || done;
+        settingsTranscribeButton.textContent = failed ? 'Retry GGUF install' : `Install Parakeet v3 GGUF (${size})`;
+      }
+      if (settingsTranscribeStatus) {
+        settingsTranscribeStatus.textContent = downloading ? `Downloading ${progressText}`
+          : done ? 'Installed. Parakeet v3 (transcribe.cpp) is ready.'
+            : failed ? (status.error || 'The download failed.')
+              : status.modelInstalled ? '' : `${status.licenseId || 'CC-BY-4.0'} verified download.`;
+      }
+    }
+
+    async function refreshTranscribeInstall() {
+      let status;
+      try {
+        status = await invoke('cmd_transcribe_install_status');
+      } catch (e) {
+        console.error('[transcribe-install]', e);
+        return;
+      }
+      clearTimeout(transcribePollTimer);
+      renderTranscribeInstall(status);
+      const finished = transcribeLastPhase === 'downloading' && status.phase !== 'downloading';
+      transcribeLastPhase = status.phase;
+      if (status.phase === 'downloading') {
+        transcribePollTimer = setTimeout(refreshTranscribeInstall, 500);
+      } else if (finished) {
+        await checkSetup();
+        await loadSettings();
+      }
+    }
+
+    async function startTranscribeInstall() {
+      try {
+        await invoke('cmd_install_transcribe');
+      } catch (e) {
+        showActionToast('Could not start transcribe.cpp download: ' + e, { tone: 'error' });
+      }
+      await refreshTranscribeInstall();
+    }
+
+    settingsTranscribeButton?.addEventListener('click', startTranscribeInstall);
 
     // ══════════════════════════════════════════════════════════════
     // ── Bundled CLI setup ──

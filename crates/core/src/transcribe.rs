@@ -2213,17 +2213,29 @@ pub fn transcribe_selectable(config: &Config) -> bool {
 }
 
 #[cfg(feature = "engine-transcribe")]
-pub(crate) fn transcribe_plugin_present() -> bool {
+pub fn transcribe_plugin_present() -> bool {
     crate::transcribe_plugin::plugin_available()
 }
 
 #[cfg(not(feature = "engine-transcribe"))]
-pub(crate) fn transcribe_plugin_present() -> bool {
+pub fn transcribe_plugin_present() -> bool {
     false
 }
 
+/// Whether the desktop Settings UI should offer the one-click GGUF model
+/// installer for `engine = "transcribe"`.
+pub fn transcribe_install_offered(config: &Config) -> bool {
+    if !cfg!(feature = "engine-transcribe") || !transcribe_plugin_present() {
+        return false;
+    }
+    let Some(model) = crate::transcribe_engine::configured_catalog_model(config) else {
+        return false;
+    };
+    !crate::transcribe_engine::model_installed_fast(config, model)
+}
+
 /// Stable user-facing reason why `engine = "transcribe"` is unavailable.
-pub(crate) fn transcribe_unavailable_reason(config: &Config) -> &'static str {
+pub fn transcribe_unavailable_reason(config: &Config) -> &'static str {
     if !cfg!(feature = "engine-transcribe") {
         "whisper: configured transcribe engine not compiled"
     } else if !transcribe_plugin_present() {

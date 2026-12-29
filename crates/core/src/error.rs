@@ -91,6 +91,9 @@ pub enum TranscribeError {
     #[error("transcription failed: {0}")]
     TranscriptionFailed(String),
 
+    #[error("transcription cancelled: {0}")]
+    Cancelled(String),
+
     #[error("compressed audio decoder unavailable: {0}")]
     CompressedDecoderUnavailable(String),
 

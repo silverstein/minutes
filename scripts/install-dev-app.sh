@@ -214,6 +214,17 @@ if [[ ",$MINUTES_BUILD_FEATURES," == *,engine-sherpa,* ]]; then
     chmod 755 "$BUILD_APP/Contents/MacOS/$lib"
   done
 fi
+if [[ ",$MINUTES_BUILD_FEATURES," == *,engine-transcribe,* ]]; then
+  (cd crates/transcribe-plugin && MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked)
+  cp -f "crates/transcribe-plugin/target/release/libminutes_transcribe.dylib" \
+    "$BUILD_APP/Contents/MacOS/libminutes_transcribe.dylib"
+  chmod 755 "$BUILD_APP/Contents/MacOS/libminutes_transcribe.dylib"
+  if [[ -f "crates/transcribe-plugin/target/release/default.metallib" ]]; then
+    mkdir -p "$BUILD_APP/Contents/Resources/transcribe"
+    cp -f "crates/transcribe-plugin/target/release/default.metallib" \
+      "$BUILD_APP/Contents/Resources/transcribe/default.metallib"
+  fi
+fi
 # Semantic search worker: its own process with a pinned llama.cpp, found by
 # the app beside its own binary. Signed below with the other nested binaries.
 (cd crates/embed-worker && cargo build --release --locked)

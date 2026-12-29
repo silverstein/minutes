@@ -49,4 +49,5 @@ exec docker run --rm \
   --env GGML_AVX512_BF16 --env GGML_SSE42 --env GGML_BMI2 \
   --env GGML_FMA --env GGML_F16C --env GGML_AVX_VNNI \
   --env GGML_AMX_TILE --env GGML_AMX_INT8 --env GGML_AMX_BF16 \
+  --env TRANSCRIBE_CMAKE_ARGS --env CMAKE_ARGS \
   "$image" "$@"

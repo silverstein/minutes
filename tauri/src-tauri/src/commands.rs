@@ -14573,6 +14573,10 @@ pub fn cmd_get_settings() -> serde_json::Value {
             "auto_engine_reason": auto_engine.reason,
             "sherpa_selectable": sherpa_selectable,
             "sherpa_in_build": cfg!(feature = "engine-sherpa"),
+            "transcribe_selectable": minutes_core::transcribe::transcribe_selectable(&config),
+            "transcribe_in_build": cfg!(feature = "engine-transcribe"),
+            "transcribe_model": config.transcription.transcribe_model,
+            "transcribe_backend": config.transcription.transcribe_backend,
             "model": config.transcription.model,
             "downloaded_models": downloaded_models,
             "language": config.transcription.language,
@@ -14946,11 +14950,18 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
             reject_unselectable_apple_speech(&value, "transcription engine")?;
             // Settings offers Auto and Parakeet v3 (sherpa); this list predated
             // them, so choosing either failed and Whisper could not be left.
-            if !["auto", "whisper", "sherpa", "parakeet", "openai-compatible"]
-                .contains(&value.as_str())
+            if ![
+                "auto",
+                "whisper",
+                "sherpa",
+                "transcribe",
+                "parakeet",
+                "openai-compatible",
+            ]
+            .contains(&value.as_str())
             {
                 return Err(format!(
-                    "unknown transcription engine '{}'. Valid: auto, whisper, sherpa, parakeet, openai-compatible",
+                    "unknown transcription engine '{}'. Valid: auto, whisper, sherpa, transcribe, parakeet, openai-compatible",
                     value
                 ));
             }
@@ -14963,7 +14974,30 @@ pub fn cmd_set_setting(section: String, key: String, value: String) -> Result<St
                 }
                 .into());
             }
+            if value == "transcribe" && !minutes_core::transcribe::transcribe_selectable(&config) {
+                return Err(if cfg!(feature = "engine-transcribe") {
+                    "transcribe.cpp Parakeet v3 GGUF is not ready yet. Ensure the transcribe plugin is installed and run `minutes setup --transcribe`."
+                } else {
+                    "This build of Minutes was compiled without `engine-transcribe`."
+                }
+                .into());
+            }
             config.transcription.engine = value.clone();
+        }
+        ("transcription", "transcribe_model") => {
+            if minutes_core::transcribe_engine::catalog_model(&value).is_none() {
+                return Err(format!(
+                    "unknown transcribe_model '{}'; expected a verified catalog model such as '{}'",
+                    value,
+                    minutes_core::transcribe_engine::DEFAULT_TRANSCRIBE_MODEL_ID
+                ));
+            }
+            config.transcription.transcribe_model = value.trim().to_string();
+        }
+        ("transcription", "transcribe_backend") => {
+            let normalized =
+                minutes_core::transcribe_engine::backend_supported_on_this_platform(&value)?;
+            config.transcription.transcribe_backend = normalized.to_string();
         }
         ("transcription", "openai_compatible_base_url") => {
             // A new port or path can also select a different provider.
@@ -17864,6 +17898,10 @@ mod tests {
         // #295; the arm accepts auto/on/off for power users but the resolved
         // state (not a toggle) is what Settings displays.
         ("transcription", "parakeet_sidecar_enabled"),
+        // RFC 0010 Phase 1: validated setters ready for the desktop Settings HTML
+        // UI follow-up (beads minutes-y5ao); users can edit config.toml today.
+        ("transcription", "transcribe_model"),
+        ("transcription", "transcribe_backend"),
     ];
 
     /// CI guard — every `("section", "key")` arm in `cmd_set_setting` must be

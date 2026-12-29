@@ -3,7 +3,7 @@
 > Generated file. Do not edit by hand.
 > Source: manifest.json + crates/mcp/src/index.ts
 > Regenerate: node scripts/generate_llms_txt.mjs
-> Last generated: 2026-12-22
+> Last generated: 2026-12-27
 
 Minutes exposes 39 tools, 12 resources, and 6 prompt templates through the MCP server.
 

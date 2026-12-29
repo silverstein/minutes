@@ -296,6 +296,12 @@ pub(crate) fn merge_sources(
         final_words,
         cross_source_echo_suppressed,
         sherpa_fell_back_to_whisper: a.sherpa_fell_back_to_whisper || b.sherpa_fell_back_to_whisper,
+        transcribe_fell_back_to_whisper: a.transcribe_fell_back_to_whisper
+            || b.transcribe_fell_back_to_whisper,
+        engine_provenance: crate::transcribe::merge_engine_provenance(
+            a.engine_provenance,
+            b.engine_provenance,
+        ),
         silero_found_no_speech: a.silero_found_no_speech && b.silero_found_no_speech,
         prompt_echo_dropped: a.prompt_echo_dropped + b.prompt_echo_dropped,
     };

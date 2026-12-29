@@ -2205,6 +2205,9 @@ fn main() {
     if let Some(code) = minutes_core::audio_decode_worker::maybe_run_audio_decode_worker() {
         std::process::exit(code);
     }
+    if let Some(code) = minutes_core::transcribe_worker::maybe_run_transcribe_worker() {
+        std::process::exit(code);
+    }
     // Tauri runs its event loop on the thread that calls `run`: this one.
     let _ = EVENT_LOOP_THREAD.set(std::thread::current().id());
     let app_context: tauri::Context<tauri::Wry> = tauri::generate_context!();

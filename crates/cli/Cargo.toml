@@ -33,6 +33,10 @@ parakeet = ["whisper", "minutes-core/parakeet"]
 # `minutes setup --sherpa` works without this feature (path helpers are ungated);
 # this feature compiles the actual engine so `engine = "sherpa"` transcribes.
 engine-sherpa = ["minutes-core/engine-sherpa"]
+# Opt-in cross-platform transcribe.cpp speech engine (RFC 0010, off by default).
+# Explicitly enables CLI's local `whisper` feature alongside core's fallback
+# because downstream core features do not activate CLI's own cfg(feature = "whisper").
+engine-transcribe = ["minutes-core/engine-transcribe", "whisper"]
 pocketstation-capture = ["minutes-core/pocketstation-capture"]
 # Streaming Silero VAD via ort. Pulls minutes-core's vad-ort. Also
 # wires the setup-time download for silero-vad-v6.2.0.onnx.

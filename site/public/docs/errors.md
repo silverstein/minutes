@@ -2,11 +2,11 @@
 
 > Generated file. Do not edit by hand.
 > Source: crates/core thiserror definitions
-> Last generated: 2026-12-22
+> Last generated: 2026-12-27
 
 This is the generated public catalog of stable Minutes core errors. It intentionally favors actionable, user-facing errors over generic wrapper variants.
 
-- Visible actionable errors: 73
+- Visible actionable errors: 74
 - Hidden low-signal wrappers: 17
 
 # CaptureError
@@ -210,6 +210,18 @@ Exact message:
 Source: `crates/core/src/error.rs`
 
 Reference URL: https://useminutes.app/docs/errors#error-transcribeerror-transcriptionfailed
+
+<a id="error-transcribeerror-cancelled"></a>
+
+## `TranscribeError::Cancelled`
+
+Exact message:
+
+> transcription cancelled: {0}
+
+Source: `crates/core/src/error.rs`
+
+Reference URL: https://useminutes.app/docs/errors#error-transcribeerror-cancelled
 
 <a id="error-transcribeerror-compresseddecoderunavailable"></a>
 

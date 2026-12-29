@@ -71,6 +71,11 @@ impl CaptureCheckpoint {
             || crate::sensitive::is_active()
             || crate::transcribe::sherpa_uses_native_vad(config)
             || crate::transcribe::effective_batch_engine(config) == "openai-compatible"
+            || config
+                .transcription
+                .engine
+                .eq_ignore_ascii_case("transcribe")
+            || crate::transcribe::effective_batch_engine(config) == "transcribe"
         {
             return None;
         }
@@ -561,6 +566,8 @@ mod tests {
             lines: vec!["[0:00] fixture".into()],
             segments: Vec::new(),
             sherpa_fell_back_to_whisper: false,
+            transcribe_fell_back_to_whisper: false,
+            engine_provenance: None,
         }
     }
 

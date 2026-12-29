@@ -240,9 +240,9 @@ fn detect_summary_coverage_warning(
 /// itself carries the record and stays greppable after the fact (#633).
 fn detect_engine_fallback_warning(
     config: &Config,
-    sherpa_fell_back_to_whisper: bool,
+    filter_stats: &crate::transcribe::FilterStats,
 ) -> Option<ProcessingWarning> {
-    if sherpa_fell_back_to_whisper {
+    if filter_stats.sherpa_fell_back_to_whisper {
         let model = whisper_model_suffix(config);
         return Some(ProcessingWarning {
             retry_at: None,
@@ -251,6 +251,24 @@ fn detect_engine_fallback_warning(
             timeout_secs: None,
             message: Some(format!(
                 "Sherpa could not complete transcription. Whisper transcribed some or all of the audio{model}."
+            )),
+        });
+    }
+    if filter_stats.transcribe_fell_back_to_whisper {
+        let model = whisper_model_suffix(config);
+        let detail = filter_stats
+            .engine_provenance
+            .as_ref()
+            .and_then(|p| p.fallback_reason.as_deref())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        return Some(ProcessingWarning {
+            retry_at: None,
+            step: "transcribe".to_string(),
+            reason: "engine_fallback".to_string(),
+            timeout_secs: None,
+            message: Some(format!(
+                "transcribe.cpp could not complete transcription{detail}. Whisper transcribed some or all of the audio{model}."
             )),
         });
     }
@@ -285,6 +303,8 @@ fn detect_engine_fallback_warning_with(
         apple_speech_unavailable_reason()
     } else if requested.eq_ignore_ascii_case("sherpa") {
         crate::transcribe::sherpa_unavailable_reason(config)
+    } else if requested.eq_ignore_ascii_case("transcribe") {
+        crate::transcribe::transcribe_unavailable_reason(config)
     } else if requested.eq_ignore_ascii_case("auto") {
         // `auto` is a resolution strategy, not an engine that can be absent, so
         // "it is unavailable in this build" asserted something untrue and
@@ -5597,12 +5617,9 @@ fn write_transcript_artifact_with_authority(
         recording_health: context.recording_health.clone(),
         speaker_mapping: None,
         summarization: None,
-        processing_warnings: detect_engine_fallback_warning(
-            config,
-            filter_stats.sherpa_fell_back_to_whisper,
-        )
-        .into_iter()
-        .collect(),
+        processing_warnings: detect_engine_fallback_warning(config, &filter_stats)
+            .into_iter()
+            .collect(),
         template: context.template.as_ref().map(|t| t.slug().to_string()),
         filter_diagnosis: if status == Some(OutputStatus::NoSpeech) {
             // Prefer the all-noise-suppression diagnosis when it fired; it
@@ -7031,9 +7048,7 @@ where
     if let Some(warning) = collapse_warning {
         summarization_warnings.push(warning);
     }
-    if let Some(warning) =
-        detect_engine_fallback_warning(config, filter_stats.sherpa_fell_back_to_whisper)
-    {
+    if let Some(warning) = detect_engine_fallback_warning(config, &filter_stats) {
         summarization_warnings.push(warning);
     }
     if let Some(warning) = detect_silent_remote_stem_warning(
@@ -10512,7 +10527,11 @@ exit 1
     fn engine_fallback_warning_absent_when_requested_engine_runs() {
         let mut config = Config::default();
         config.transcription.engine = "whisper".into();
-        assert!(detect_engine_fallback_warning(&config, false).is_none());
+        assert!(detect_engine_fallback_warning(
+            &config,
+            &crate::transcribe::FilterStats::default()
+        )
+        .is_none());
     }
 
     #[test]
@@ -10529,8 +10548,9 @@ exit 1
         // what runs here regardless of build features.
         let mut config = Config::default();
         config.transcription.engine = "sherpa".into();
-        let warning = detect_engine_fallback_warning(&config, false)
-            .expect("an unavailable sherpa selection must be recorded");
+        let warning =
+            detect_engine_fallback_warning(&config, &crate::transcribe::FilterStats::default())
+                .expect("an unavailable sherpa selection must be recorded");
         assert_eq!(warning.step, "transcribe");
         assert_eq!(warning.reason, "engine_fallback");
         let message = warning.message.as_ref().unwrap();
@@ -10552,10 +10572,11 @@ exit 1
         let mut config = Config::default();
         config.transcription.engine = "parakeet".into();
         config.transcription.model = "large-v3".into();
-        let message = detect_engine_fallback_warning(&config, false)
-            .expect("a substitution must be recorded")
-            .message
-            .expect("the warning carries a message");
+        let message =
+            detect_engine_fallback_warning(&config, &crate::transcribe::FilterStats::default())
+                .expect("a substitution must be recorded")
+                .message
+                .expect("the warning carries a message");
         assert!(
             message.contains("`large-v3`"),
             "names the model that produced the transcript: {message}"
@@ -10570,10 +10591,11 @@ exit 1
         // useful part, which is why auto landed on whisper here.
         let mut config = Config::default();
         config.transcription.engine = "auto".into();
-        let message = detect_engine_fallback_warning(&config, false)
-            .expect("an auto substitution must be recorded")
-            .message
-            .expect("the warning carries a message");
+        let message =
+            detect_engine_fallback_warning(&config, &crate::transcribe::FilterStats::default())
+                .expect("an auto substitution must be recorded")
+                .message
+                .expect("the warning carries a message");
         assert!(
             !message.contains("it is unavailable in this build"),
             "auto is not an engine that can be absent: {message}"
@@ -10617,13 +10639,44 @@ exit 1
         config.transcription.model = "large-v3".into();
         for engine in ["auto", "sherpa"] {
             config.transcription.engine = engine.into();
-            let warning = detect_engine_fallback_warning(&config, true).unwrap();
+            let stats = crate::transcribe::FilterStats {
+                sherpa_fell_back_to_whisper: true,
+                ..Default::default()
+            };
+            let warning = detect_engine_fallback_warning(&config, &stats).unwrap();
             assert_eq!(warning.reason, "engine_fallback");
             let message = warning.message.unwrap();
             assert!(message.contains("Sherpa could not complete"), "{message}");
             assert!(message.contains("Whisper transcribed"), "{message}");
             assert!(message.contains("`large-v3`"), "{message}");
         }
+    }
+
+    #[test]
+    fn engine_fallback_warning_reports_whisper_after_transcribe_dispatch_fails() {
+        let mut config = Config::default();
+        config.transcription.engine = "transcribe".into();
+        config.transcription.model = "large-v3".into();
+        let stats = crate::transcribe::FilterStats {
+            transcribe_fell_back_to_whisper: true,
+            engine_provenance: Some(crate::transcribe::EngineProvenance {
+                requested_engine: "transcribe".into(),
+                actual_engine: "whisper".into(),
+                model_id: Some("large-v3".into()),
+                fallback_reason: Some("worker timed out".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let warning = detect_engine_fallback_warning(&config, &stats).unwrap();
+        assert_eq!(warning.reason, "engine_fallback");
+        let message = warning.message.unwrap();
+        assert!(
+            message.contains("transcribe.cpp could not complete"),
+            "{message}"
+        );
+        assert!(message.contains("worker timed out"), "{message}");
+        assert!(message.contains("`large-v3`"), "{message}");
     }
 
     #[test]
@@ -10674,8 +10727,9 @@ exit 1
         // which engine actually ran (#633).
         let mut config = Config::default();
         config.transcription.engine = "parakeet".into();
-        let warning = detect_engine_fallback_warning(&config, false)
-            .expect("retained parakeet selection must be recorded");
+        let warning =
+            detect_engine_fallback_warning(&config, &crate::transcribe::FilterStats::default())
+                .expect("retained parakeet selection must be recorded");
         assert_eq!(warning.step, "transcribe");
         assert_eq!(warning.reason, "engine_fallback");
         let message = warning.message.as_ref().unwrap();
@@ -10690,8 +10744,9 @@ exit 1
     fn engine_fallback_warning_records_retained_apple_speech_selection() {
         let mut config = Config::default();
         config.transcription.engine = "apple-speech".into();
-        let warning = detect_engine_fallback_warning(&config, false)
-            .expect("retained apple-speech selection must be recorded");
+        let warning =
+            detect_engine_fallback_warning(&config, &crate::transcribe::FilterStats::default())
+                .expect("retained apple-speech selection must be recorded");
         assert_eq!(warning.step, "transcribe");
         assert_eq!(warning.reason, "engine_fallback");
         assert!(warning.message.as_ref().unwrap().contains("`apple-speech`"));

@@ -26,8 +26,23 @@ use serde::{Deserialize, Serialize};
 /// `MINUTES_TRANSCRIBE_ABI_VERSION` in `crates/transcribe-plugin/include/minutes_transcribe.h`.
 pub const EXPECTED_ABI_VERSION: u32 = 1;
 
-/// Maximum PCM samples per call (60 s at 16 kHz mono).
+/// Optional streaming extension C ABI version (RFC 0011 Section 3).
+/// Must match `MINUTES_TRANSCRIBE_STREAM_ABI_VERSION` in
+/// `crates/transcribe-plugin/include/minutes_transcribe.h`.
+pub const EXPECTED_STREAM_ABI_VERSION: u32 = 1;
+
+/// Maximum PCM samples per offline `run_pcm` call (60 s at 16 kHz mono).
 pub const MAX_TRANSCRIBE_SAMPLES: usize = 16_000 * 60;
+
+/// Maximum PCM samples per `stream_feed` call (4 s at 16 kHz mono).
+pub const MAX_STREAM_FEED_SAMPLES: usize = 16_000 * 4;
+
+/// Exact byte ceiling corresponding to `MAX_STREAM_FEED_SAMPLES`
+/// (`64_000 * 4 = 256_000` bytes = `250 KiB`).
+pub const MAX_STREAM_FEED_BYTES: usize = MAX_STREAM_FEED_SAMPLES * std::mem::size_of::<f32>();
+
+/// Hard cumulative audio ceiling per streaming session (180 s at 16 kHz mono).
+pub const MAX_STREAM_TOTAL_SAMPLES: usize = 16_000 * 180;
 
 const ERROR_BUFFER_BYTES: usize = 512;
 
@@ -50,6 +65,20 @@ type RunPcmFn = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> *mut c_char;
+type StreamAbiVersionFn = unsafe extern "C" fn() -> u32;
+type StreamBeginFn =
+    unsafe extern "C" fn(*mut c_void, u64, u64, *const c_char, *mut c_char, usize) -> u64;
+type StreamFeedFn =
+    unsafe extern "C" fn(*mut c_void, u64, *const f32, usize, *mut c_char, usize) -> *mut c_char;
+type StreamFinalizeFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_char, usize) -> *mut c_char;
+type StreamResetFn = unsafe extern "C" fn(*mut c_void, u64) -> i32;
+
+struct StreamPluginApi {
+    stream_begin: StreamBeginFn,
+    stream_feed: StreamFeedFn,
+    stream_finalize: StreamFinalizeFn,
+    stream_reset: StreamResetFn,
+}
 
 struct PluginApi {
     _library: libloading::Library,
@@ -61,6 +90,9 @@ struct PluginApi {
     model_unload: ModelUnloadFn,
     cancel_op: CancelOpFn,
     run_pcm: RunPcmFn,
+    stream_api: Option<StreamPluginApi>,
+    canonical_path: PathBuf,
+    verified_sha256: String,
 }
 
 unsafe impl Send for PluginApi {}
@@ -266,6 +298,8 @@ pub fn metallib_resource_dir(_plugin_path: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeProbe {
     pub abi_version: u32,
+    #[serde(default)]
+    pub stream_abi_version: u32,
     pub plugin_version: String,
     pub transcribe_cpp_version: String,
     pub transcribe_cpp_commit: String,
@@ -342,6 +376,54 @@ pub struct PluginRunOptions {
     pub timestamps: Option<String>,
     #[serde(default)]
     pub vocabulary: Vec<String>,
+}
+
+/// Options passed into `minutes_transcribe_stream_begin` (RFC 0011 Section 3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginStreamOptions {
+    pub preset: Option<String>,
+    pub language: Option<String>,
+    pub threads: Option<i32>,
+    pub commit_policy: Option<String>,
+    pub max_audio_samples: Option<u64>,
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
+}
+
+/// Streaming update envelope (`schema_version = 1`) returned by
+/// `minutes_transcribe_stream_feed` and `minutes_transcribe_stream_finalize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginStreamUpdate {
+    pub schema_version: u32,
+    pub revision: i32,
+    pub state: String,
+    pub committed_text: String,
+    pub tentative_text: String,
+    pub full_text: String,
+    pub committed_changed: bool,
+    pub tentative_changed: bool,
+    pub is_final: bool,
+    pub was_aborted: bool,
+    pub truncated: bool,
+    pub input_received_ms: i64,
+    pub audio_committed_ms: i64,
+    pub buffered_ms: i64,
+    pub error_kind: Option<String>,
+}
+
+impl PluginStreamUpdate {
+    /// Whether this finalized streaming update satisfies the strict RFC 0011
+    /// acceptance predicate (Astra P1-2): never silently deliver truncated,
+    /// aborted, failed, or non-final text as a completed dictation result.
+    pub fn is_acceptable_final(&self, session_cancelled: bool) -> bool {
+        self.schema_version == 1
+            && self.is_final
+            && self.state == "finished"
+            && !self.was_aborted
+            && !self.truncated
+            && self.error_kind.is_none()
+            && !session_cancelled
+    }
 }
 
 fn open_library_isolated(path: &Path) -> Result<libloading::Library, String> {
@@ -504,6 +586,46 @@ pub fn load_plugin(
             .get::<RunPcmFn>(b"minutes_transcribe_run_pcm\0")
             .map_err(|e| format!("missing minutes_transcribe_run_pcm: {e}"))?;
 
+        // Probe optional streaming extension ABI without breaking v1 plugins (Astra P1-4).
+        let stream_api = match library
+            .get::<StreamAbiVersionFn>(b"minutes_transcribe_stream_abi_version\0")
+        {
+            Ok(sym) => {
+                let found_stream_abi = sym();
+                if found_stream_abi == EXPECTED_STREAM_ABI_VERSION {
+                    match (
+                        library.get::<StreamBeginFn>(b"minutes_transcribe_stream_begin\0"),
+                        library.get::<StreamFeedFn>(b"minutes_transcribe_stream_feed\0"),
+                        library.get::<StreamFinalizeFn>(b"minutes_transcribe_stream_finalize\0"),
+                        library.get::<StreamResetFn>(b"minutes_transcribe_stream_reset\0"),
+                    ) {
+                        (Ok(begin), Ok(feed), Ok(finalize), Ok(reset)) => Some(StreamPluginApi {
+                            stream_begin: *begin,
+                            stream_feed: *feed,
+                            stream_finalize: *finalize,
+                            stream_reset: *reset,
+                        }),
+                        _ => {
+                            tracing::warn!(
+                                path = %canonical.display(),
+                                "transcribe plugin advertises stream ABI {found_stream_abi} but is missing one or more streaming symbols; disabling streaming extension"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        path = %canonical.display(),
+                        found_stream_abi,
+                        expected_stream_abi = EXPECTED_STREAM_ABI_VERSION,
+                        "transcribe plugin streaming ABI mismatch; continuing with offline v1 ABI only"
+                    );
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+
         PluginApi {
             _library: library,
             free_string,
@@ -514,6 +636,9 @@ pub fn load_plugin(
             model_unload,
             cancel_op,
             run_pcm,
+            stream_api,
+            canonical_path: canonical.clone(),
+            verified_sha256: actual_sha.clone(),
         }
     };
 
@@ -537,6 +662,21 @@ impl PluginApiHandle {
     fn from_api(api: &'static PluginApi) -> &'static Self {
         // SAFETY: `PluginApiHandle` is `#[repr(transparent)]` over `PluginApi`.
         unsafe { &*(api as *const PluginApi as *const Self) }
+    }
+
+    /// Whether this loaded plugin exposes the compatible streaming extension ABI.
+    pub fn supports_streaming_abi(&self) -> bool {
+        self.api.stream_api.is_some()
+    }
+
+    /// Canonical filesystem path of the loaded plugin binary (Astra P2-4).
+    pub fn canonical_path(&self) -> &Path {
+        &self.api.canonical_path
+    }
+
+    /// Lowercase hex SHA-256 verified before `dlopen` (Astra P2-4).
+    pub fn verified_sha256(&self) -> &str {
+        &self.api.verified_sha256
     }
 
     pub fn probe(&self) -> Result<TranscribeProbe, String> {
@@ -655,6 +795,127 @@ impl PluginEngine {
         validate_envelope(&envelope, (pcm.len() as f64) / 16_000.0)?;
         Ok(envelope)
     }
+
+    /// Begin a streaming dictation session via the optional streaming extension ABI.
+    pub fn stream_begin(
+        &self,
+        model_id: u64,
+        op_id: u64,
+        opts: &PluginStreamOptions,
+    ) -> Result<u64, String> {
+        let stream_api = self.api.stream_api.as_ref().ok_or_else(|| {
+            "loaded transcribe plugin does not support streaming extension ABI v1; rebuild/update libminutes_transcribe".to_string()
+        })?;
+        let json = serde_json::to_string(opts).map_err(|e| e.to_string())?;
+        let c_json = CString::new(json).map_err(|e| e.to_string())?;
+        let mut err = [0 as c_char; ERROR_BUFFER_BYTES];
+        let stream_id = unsafe {
+            (stream_api.stream_begin)(
+                self.raw,
+                model_id,
+                op_id,
+                c_json.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if stream_id == 0 {
+            return Err(format!("stream_begin failed: {}", read_err_buf(&err)));
+        }
+        Ok(stream_id)
+    }
+
+    /// Feed a bounded chunk of 16 kHz mono float32 PCM to an active stream.
+    pub fn stream_feed(&self, stream_id: u64, pcm: &[f32]) -> Result<PluginStreamUpdate, String> {
+        let stream_api = self.api.stream_api.as_ref().ok_or_else(|| {
+            "loaded transcribe plugin does not support streaming extension ABI v1".to_string()
+        })?;
+        if pcm.is_empty() || pcm.len() > MAX_STREAM_FEED_SAMPLES {
+            return Err(format!(
+                "stream_feed PCM length {} out of bounds [1, {MAX_STREAM_FEED_SAMPLES}]",
+                pcm.len()
+            ));
+        }
+        let mut err = [0 as c_char; ERROR_BUFFER_BYTES];
+        let ptr = unsafe {
+            (stream_api.stream_feed)(
+                self.raw,
+                stream_id,
+                pcm.as_ptr(),
+                pcm.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if ptr.is_null() {
+            return Err(format!("stream_feed failed: {}", read_err_buf(&err)));
+        }
+        let raw_json = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map(|s| s.to_string())
+            .map_err(|_| "stream_feed returned non-UTF-8 JSON".to_string());
+        unsafe { (self.api.free_string)(ptr) };
+        let update: PluginStreamUpdate =
+            serde_json::from_str(&raw_json?).map_err(|e| format!("invalid stream JSON: {e}"))?;
+        validate_stream_update(&update)?;
+        Ok(update)
+    }
+
+    /// Finalize an active stream, flush buffered audio, and check truncation.
+    pub fn stream_finalize(&self, stream_id: u64) -> Result<PluginStreamUpdate, String> {
+        let stream_api = self.api.stream_api.as_ref().ok_or_else(|| {
+            "loaded transcribe plugin does not support streaming extension ABI v1".to_string()
+        })?;
+        let mut err = [0 as c_char; ERROR_BUFFER_BYTES];
+        let ptr = unsafe {
+            (stream_api.stream_finalize)(self.raw, stream_id, err.as_mut_ptr(), err.len())
+        };
+        if ptr.is_null() {
+            return Err(format!("stream_finalize failed: {}", read_err_buf(&err)));
+        }
+        let raw_json = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map(|s| s.to_string())
+            .map_err(|_| "stream_finalize returned non-UTF-8 JSON".to_string());
+        unsafe { (self.api.free_string)(ptr) };
+        let update: PluginStreamUpdate =
+            serde_json::from_str(&raw_json?).map_err(|e| format!("invalid stream JSON: {e}"))?;
+        validate_stream_update(&update)?;
+        Ok(update)
+    }
+
+    /// Signal cancellation, retire `stream_id`, and join its actor thread.
+    pub fn stream_reset(&self, stream_id: u64) -> i32 {
+        match self.api.stream_api.as_ref() {
+            Some(stream_api) => unsafe { (stream_api.stream_reset)(self.raw, stream_id) },
+            None => -1,
+        }
+    }
+}
+
+/// Host-side validation of streaming update envelopes (RFC 0011 Section 3.5).
+pub fn validate_stream_update(update: &PluginStreamUpdate) -> Result<(), String> {
+    if update.schema_version != 1 {
+        return Err(format!(
+            "unsupported stream update schema_version {}",
+            update.schema_version
+        ));
+    }
+    if !matches!(
+        update.state.as_str(),
+        "idle" | "active" | "finished" | "failed"
+    ) {
+        return Err(format!("unknown stream state '{}'", update.state));
+    }
+    if let Some(ref kind) = update.error_kind {
+        if !matches!(
+            kind.as_str(),
+            "aborted" | "output_truncated" | "output_repetition" | "failed"
+        ) {
+            return Err(format!("unknown stream error_kind '{kind}'"));
+        }
+    }
+    Ok(())
 }
 
 /// Host-side validation of the versioned plugin result envelope (RFC 0010 Section 4.3).
@@ -768,5 +1029,49 @@ mod tests {
             .model_path
             .join("libminutes_transcribe.dylib");
         assert!(is_in_user_model_dir(&model_dir_plugin));
+    }
+
+    #[test]
+    fn stream_update_bounds_and_acceptance_predicate() {
+        assert_eq!(MAX_STREAM_FEED_SAMPLES, 64_000);
+        assert_eq!(MAX_STREAM_FEED_BYTES, 256_000);
+        assert_eq!(MAX_STREAM_TOTAL_SAMPLES, 16_000 * 180);
+
+        let mut u = PluginStreamUpdate {
+            schema_version: 1,
+            revision: 3,
+            state: "finished".into(),
+            committed_text: "hello ".into(),
+            tentative_text: "world".into(),
+            full_text: "hello world".into(),
+            committed_changed: true,
+            tentative_changed: false,
+            is_final: true,
+            was_aborted: false,
+            truncated: false,
+            input_received_ms: 1000,
+            audio_committed_ms: 1000,
+            buffered_ms: 0,
+            error_kind: None,
+        };
+        assert!(validate_stream_update(&u).is_ok());
+        assert!(u.is_acceptable_final(false));
+        assert!(!u.is_acceptable_final(true));
+
+        u.truncated = true;
+        assert!(!u.is_acceptable_final(false));
+        u.truncated = false;
+
+        u.was_aborted = true;
+        assert!(!u.is_acceptable_final(false));
+        u.was_aborted = false;
+
+        u.error_kind = Some("output_repetition".into());
+        assert!(validate_stream_update(&u).is_ok());
+        assert!(!u.is_acceptable_final(false));
+
+        // Invented "reset" state must be rejected (Astra P1-3 / Nit-2).
+        u.state = "reset".into();
+        assert!(validate_stream_update(&u).is_err());
     }
 }

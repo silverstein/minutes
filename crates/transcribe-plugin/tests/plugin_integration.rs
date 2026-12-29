@@ -83,7 +83,8 @@ fn c_and_cpp_headers_compile_cleanly_with_werror() {
         r#"
 #include "minutes_transcribe.h"
 int main(void) {
-    return (MINUTES_TRANSCRIBE_ABI_VERSION == 1u) ? 0 : 1;
+    return (MINUTES_TRANSCRIBE_ABI_VERSION == 1u &&
+            MINUTES_TRANSCRIBE_STREAM_ABI_VERSION == 1u) ? 0 : 1;
 }
 "#,
     )
@@ -105,6 +106,7 @@ int main(void) {
 #include "minutes_transcribe.h"
 int main() {
     static_assert(MINUTES_TRANSCRIBE_ABI_VERSION == 1u, "ABI version mismatch");
+    static_assert(MINUTES_TRANSCRIBE_STREAM_ABI_VERSION == 1u, "Stream ABI version mismatch");
     return 0;
 }
 "#,

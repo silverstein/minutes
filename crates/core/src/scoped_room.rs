@@ -904,6 +904,46 @@ const BASE_INHERITED_ENV: [&str; 10] = [
     "SHELL",
 ];
 
+/// Credential environment variables recognized for a supported agent's provider.
+fn agent_provider_credential_env(agent_program: &str) -> &'static [&'static str] {
+    let name = Path::new(agent_program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    match name {
+        "claude" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        "opencode" | "pi" => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Explain why a networked Scoped Room will start a supported agent unauthenticated
+/// when none of its recognized provider credential variables are set in the host
+/// environment (ambient `$HOME` and Keychain are intentionally blocked).
+pub fn missing_provider_auth_hint(
+    agent_program: &str,
+    allow_network: bool,
+    has_custom_allow_env: bool,
+    env_present: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if !allow_network || has_custom_allow_env {
+        return None;
+    }
+    let vars = agent_provider_credential_env(agent_program);
+    if vars.is_empty() || vars.iter().any(|name| env_present(name)) {
+        return None;
+    }
+    Some(format!(
+        "isolated $HOME (no {} set; sign-in stays inside this room only, or drop --scoped to use your existing login)",
+        vars.join("/")
+    ))
+}
+
 /// Variables a supported agent needs to reach its own model provider. Unknown
 /// commands get none.
 fn agent_provider_env(agent_program: &str) -> &'static [&'static str] {
@@ -994,6 +1034,40 @@ pub fn detect_isolation_backend() -> Result<IsolationBackend, ScopedRoomError> {
     }
 }
 
+fn validate_macos_tty_path(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let suffix = raw.strip_prefix("/dev/ttys")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn current_controlling_tty() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    for fd in [0, 1, 2] {
+        let mut buf = [0 as libc::c_char; 256];
+        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+        let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) };
+        if rc == 0 {
+            // SAFETY: `ttyname_r` returns 0 only after NUL-terminating `buf`.
+            let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            if let Ok(text) = cstr.to_str() {
+                if let Some(validated) = validate_macos_tty_path(Path::new(text)) {
+                    return Some(PathBuf::from(validated));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_controlling_tty() -> Option<PathBuf> {
+    None
+}
+
 /// Render the deny-default macOS Seatbelt (`.sb`) profile for `room`.
 ///
 /// Every path embedded in the profile is canonicalized and validated against
@@ -1002,11 +1076,24 @@ pub fn render_macos_seatbelt_profile(
     room: &ScopedRoom,
     agent_read_dir: Option<&Path>,
 ) -> Result<String, ScopedRoomError> {
+    render_macos_seatbelt_profile_with_tty(
+        room,
+        agent_read_dir,
+        current_controlling_tty().as_deref(),
+    )
+}
+
+fn render_macos_seatbelt_profile_with_tty(
+    room: &ScopedRoom,
+    agent_read_dir: Option<&Path>,
+    controlling_tty: Option<&Path>,
+) -> Result<String, ScopedRoomError> {
     let root = escape_sbpl_path(&room.root)?;
     let writable = escape_sbpl_path(&room.writable_dir)?;
     let sandbox_home = escape_sbpl_path(&room.sandbox_home)?;
     let sandbox_tmp = escape_sbpl_path(&room.sandbox_tmp)?;
     let denied_private = escape_sbpl_path(&room.denied_private_dir)?;
+    let validated_tty = controlling_tty.and_then(validate_macos_tty_path);
 
     let mut lines = vec![
         "(version 1)".to_string(),
@@ -1071,7 +1158,20 @@ pub fn render_macos_seatbelt_profile(
     lines.push(format!("    (subpath \"{sandbox_tmp}\")"));
     lines.push("    (literal \"/dev/null\")".to_string());
     lines.push("    (literal \"/dev/tty\")".to_string());
+    if let Some(ref tty) = validated_tty {
+        lines.push(format!("    (literal \"{tty}\")"));
+    }
     lines.push("    (literal \"/dev/dtracehelper\")".to_string());
+    lines.push(")".to_string());
+
+    // Allow terminal ioctls (tcsetpgrp/TIOCSPGRP, termios, TIOCGWINSZ) on
+    // `/dev/tty` and this session's own controlling `/dev/ttys<N>` only (never
+    // a wildcard over other terminals). macOS blocks TIOCSTI for non-root.
+    lines.push("(allow file-ioctl".to_string());
+    lines.push("    (literal \"/dev/tty\")".to_string());
+    if let Some(ref tty) = validated_tty {
+        lines.push(format!("    (literal \"{tty}\")"));
+    }
     lines.push(")".to_string());
 
     if room.manifest.allow_network {
@@ -2680,6 +2780,202 @@ mod tests {
             );
             room.cleanup().unwrap();
         }
+    }
+
+    #[test]
+    fn validate_macos_tty_path_accepts_only_dev_ttys_digits() {
+        assert_eq!(
+            validate_macos_tty_path(Path::new("/dev/ttys018")).as_deref(),
+            Some("/dev/ttys018")
+        );
+        for invalid in [
+            "/etc/passwd",
+            "/dev/tty",
+            "/dev/ttys",
+            "/dev/ttys1a",
+            "/dev/ttys0/../null",
+            "/dev/ttys0\") (allow default",
+        ] {
+            assert!(
+                validate_macos_tty_path(Path::new(invalid)).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_profile_allows_file_ioctl_only_for_validated_controlling_tty() {
+        let fx = fixture();
+        let room = plain_room(&fx, "tty-ioctl", false);
+
+        let without_tty = render_macos_seatbelt_profile_with_tty(&room, None, None).unwrap();
+        assert!(
+            without_tty.contains("(allow file-ioctl\n    (literal \"/dev/tty\")\n)"),
+            "expected /dev/tty file-ioctl rule:\n{without_tty}"
+        );
+        assert!(
+            !without_tty.contains("/dev/ttys"),
+            "must not allow wildcard or stray /dev/ttys paths:\n{without_tty}"
+        );
+
+        let with_tty =
+            render_macos_seatbelt_profile_with_tty(&room, None, Some(Path::new("/dev/ttys018")))
+                .unwrap();
+        assert!(
+            with_tty.contains(
+                "(allow file-ioctl\n    (literal \"/dev/tty\")\n    (literal \"/dev/ttys018\")\n)"
+            ),
+            "expected controlling tty in file-ioctl:\n{with_tty}"
+        );
+        assert!(
+            with_tty.contains(
+                "    (literal \"/dev/tty\")\n    (literal \"/dev/ttys018\")\n    (literal \"/dev/dtracehelper\")"
+            ),
+            "expected controlling tty in file-write*:\n{with_tty}"
+        );
+
+        for invalid in [
+            "/etc/passwd",
+            "/dev/ttys",
+            "/dev/ttys1a",
+            "/dev/ttys0/../null",
+            "/dev/ttys0\") (allow default",
+        ] {
+            let rendered =
+                render_macos_seatbelt_profile_with_tty(&room, None, Some(Path::new(invalid)))
+                    .unwrap();
+            assert!(
+                !rendered.contains(invalid),
+                "invalid tty path {invalid:?} must be rejected:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("/dev/ttys"),
+                "invalid tty path {invalid:?} must not emit /dev/ttys:\n{rendered}"
+            );
+        }
+
+        room.cleanup().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_interactive_zsh_sets_tty_pgrp_without_eperm() {
+        use std::ffi::CStr;
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Stdio;
+
+        let fx = fixture();
+        let room = plain_room(&fx, "tty-pgrp", false);
+
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        // SAFETY: `master_fd` and `slave_fd` are valid output pointers.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        // SAFETY: `openpty` returned fresh owned fds on success.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+
+        let mut name_buf = [0 as libc::c_char; 256];
+        // SAFETY: `name_buf` is valid writable storage for `ttyname_r`.
+        let name_rc =
+            unsafe { libc::ttyname_r(slave.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) };
+        assert_eq!(name_rc, 0, "ttyname_r failed");
+        // SAFETY: `ttyname_r` returned 0, so `name_buf` is NUL-terminated.
+        let slave_name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        let profile =
+            render_macos_seatbelt_profile_with_tty(&room, None, Some(Path::new(&slave_name)))
+                .unwrap();
+
+        let stdin_fd = slave.try_clone().unwrap();
+        let stdout_fd = slave.try_clone().unwrap();
+        let stderr_fd = slave;
+        let mut child = crate::engine_process::command("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &profile,
+                "/bin/zsh",
+                "-i",
+                "-c",
+                "stty raw -echo && stty sane && echo SCOPED_TTY_OK; exit",
+            ])
+            .stdin(Stdio::from(stdin_fd))
+            .stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(stderr_fd))
+            .spawn()
+            .unwrap();
+
+        // Read from master until EOF (all slave fds closed on child exit).
+        let mut master_file = std::fs::File::from(master);
+        let mut output = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match master_file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                // macOS PTY master returns EIO once the last slave fd closes.
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
+                Err(err) => panic!("reading PTY master failed: {err}"),
+            }
+        }
+        let status = child.wait().unwrap();
+        let text = String::from_utf8_lossy(&output);
+        let lowered = text.to_ascii_lowercase();
+        assert!(
+            status.success(),
+            "sandboxed zsh failed: {status}; output={text:?}"
+        );
+        assert!(
+            text.contains("SCOPED_TTY_OK"),
+            "missing marker in output={text:?}"
+        );
+        assert!(
+            !lowered.contains("can't set tty pgrp"),
+            "unexpected tty pgrp warning in output={text:?}"
+        );
+        assert!(
+            !lowered.contains("operation not permitted"),
+            "unexpected EPERM in output={text:?}"
+        );
+
+        room.cleanup().unwrap();
+    }
+
+    #[test]
+    fn missing_provider_auth_hint_explains_isolated_home_when_no_key_is_set() {
+        let claude_hint = missing_provider_auth_hint("claude", true, false, |_| false)
+            .expect("claude with network and no env key should get a hint");
+        assert!(claude_hint.contains("ANTHROPIC_API_KEY"));
+        assert!(claude_hint.contains("drop --scoped"));
+
+        assert!(
+            missing_provider_auth_hint("/opt/tools/claude", true, false, |name| {
+                name == "ANTHROPIC_API_KEY"
+            })
+            .is_none()
+        );
+        assert!(missing_provider_auth_hint("claude", false, false, |_| false).is_none());
+        assert!(missing_provider_auth_hint("claude", true, true, |_| false).is_none());
+
+        let codex_hint = missing_provider_auth_hint("codex", true, false, |_| false)
+            .expect("codex with network and no env key should get a hint");
+        assert!(codex_hint.contains("OPENAI_API_KEY/CODEX_API_KEY"));
+
+        assert!(missing_provider_auth_hint("/bin/zsh", true, false, |_| false).is_none());
     }
 
     #[test]

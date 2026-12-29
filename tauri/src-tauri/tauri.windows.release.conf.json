@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": [
+      "resources/assistant-skill-bundle/**/*",
+      "vcruntime140*.dll",
+      "msvcp140*.dll",
+      "minutes_transcribe.dll"
+    ]
+  }
+}

@@ -4,3 +4,5 @@ msvcp140*.dll
 # Records which architecture the staged DLLs above were copied for, so an
 # x86_64 build followed by an aarch64 build re-stages instead of reusing them.
 .msvc-runtime-stage.stamp
+# Staged by Windows desktop release builds for minutes_transcribe.dll; never committed.
+minutes_transcribe.dll

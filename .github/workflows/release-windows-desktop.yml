@@ -93,7 +93,8 @@ jobs:
             target/debug/build/whisper-rs-sys-* \
             target/release/build/whisper-rs-sys-* \
             target/debug/build/knf-rs-sys-* \
-            target/release/build/knf-rs-sys-*
+            target/release/build/knf-rs-sys-* \
+            crates/transcribe-plugin/target/*/build/transcribe-cpp-sys-*
 
       - name: Cache ONNX Runtime binaries
         uses: actions/cache@v6
@@ -109,9 +110,33 @@ jobs:
         shell: bash
         run: .github/scripts/export-x64-cpu-baseline.sh Windows
 
+      - name: Build and verify isolated Windows transcribe plugin
+        shell: pwsh
+        env:
+          TRANSCRIBE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location crates/transcribe-plugin
+          try {
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          } finally {
+            Pop-Location
+          }
+          $dll = 'crates/transcribe-plugin/target/release/minutes_transcribe.dll'
+          if (-not (Test-Path $dll)) { throw "missing $dll" }
+          Copy-Item $dll 'tauri/src-tauri/minutes_transcribe.dll' -Force
+          Push-Location $env:RUNNER_TEMP
+          try {
+            python "$env:GITHUB_WORKSPACE\scripts\verify_transcribe_plugin.py" "$env:GITHUB_WORKSPACE\tauri\src-tauri\minutes_transcribe.dll"
+            if ($LASTEXITCODE -ne 0) { throw "verify_transcribe_plugin.py failed" }
+          } finally {
+            Pop-Location
+          }
+
       - name: Build desktop installer (unsigned)
         working-directory: tauri/src-tauri
-        run: cargo tauri build --features parakeet,engine-transcribe --ci --bundles nsis --no-sign
+        run: cargo tauri build --features parakeet,engine-transcribe --config tauri.windows.release.conf.json --ci --bundles nsis --no-sign
         env:
           CARGO_NET_RETRY: 3
 
@@ -135,6 +160,9 @@ jobs:
           $staged = Get-ChildItem 'tauri/src-tauri/vcruntime140*.dll','tauri/src-tauri/msvcp140*.dll' -ErrorAction SilentlyContinue
           if (-not $staged) { throw 'build.rs staged no runtime DLLs; the desktop zip would repeat #657' }
           $staged | ForEach-Object { Copy-Item $_.FullName $stage -Force }
+          $txDll = 'tauri/src-tauri/minutes_transcribe.dll'
+          if (-not (Test-Path $txDll)) { throw "missing $txDll; desktop zip would omit transcribe plugin" }
+          Copy-Item $txDll (Join-Path $stage 'minutes_transcribe.dll') -Force
           Compress-Archive -Path "$stage/*" -DestinationPath 'minutes-desktop-windows-x64.zip' -Force
           Write-Host ("desktop zip MB: {0:N2}" -f ((Get-Item 'minutes-desktop-windows-x64.zip').Length/1MB))
 

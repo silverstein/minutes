@@ -193,6 +193,10 @@ jobs:
         working-directory: crates/sherpa-plugin
         run: cargo build --release --locked
 
+      - name: Build isolated transcribe plugin
+        working-directory: crates/transcribe-plugin
+        run: cargo build --release --locked
+
       - name: Build semantic search worker
         working-directory: crates/embed-worker
         run: cargo build --release --locked
@@ -234,6 +238,14 @@ jobs:
             cp -f "crates/sherpa-plugin/target/release/$lib" "$app/Contents/MacOS/$lib"
             test -f "$app/Contents/MacOS/$lib" || { echo "ERROR: bundled $lib missing" >&2; exit 1; }
           done
+          transcribe_plugin="$app/Contents/MacOS/libminutes_transcribe.dylib"
+          cp -f crates/transcribe-plugin/target/release/libminutes_transcribe.dylib "$transcribe_plugin"
+          if [ -f crates/transcribe-plugin/target/release/default.metallib ]; then
+            mkdir -p "$app/Contents/Resources/transcribe"
+            cp -f crates/transcribe-plugin/target/release/default.metallib "$app/Contents/Resources/transcribe/default.metallib"
+          fi
+          test -f "$transcribe_plugin" || { echo "ERROR: bundled transcribe plugin missing" >&2; exit 1; }
+          file "$transcribe_plugin" | grep -q "Mach-O" || { echo "ERROR: bundled transcribe plugin is not a Mach-O binary" >&2; exit 1; }
           embed_worker="$app/Contents/MacOS/minutes-embed-worker"
           cp -f crates/embed-worker/target/release/minutes-embed-worker "$embed_worker"
           test -f "$embed_worker" || { echo "ERROR: bundled semantic search worker missing" >&2; exit 1; }
@@ -257,6 +269,8 @@ jobs:
 
           codesign --force --options runtime --timestamp \
             --sign "$APPLE_SIGNING_IDENTITY" "$sherpa_plugin"
+          codesign --force --options runtime --timestamp \
+            --sign "$APPLE_SIGNING_IDENTITY" "$transcribe_plugin"
           codesign --force --options runtime --timestamp \
             --sign "$APPLE_SIGNING_IDENTITY" "$embed_worker"
           for lib in "${sherpa_libs[@]}"; do
@@ -288,6 +302,10 @@ jobs:
             --sign "$APPLE_SIGNING_IDENTITY" "$app"
           codesign --verify --deep --strict --verbose=4 "$app"
           codesign --verify --strict --verbose=4 "$sherpa_plugin"
+          codesign --verify --strict --verbose=4 "$transcribe_plugin"
+          (cd /tmp && env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH python3 \
+            "$GITHUB_WORKSPACE/scripts/verify_transcribe_plugin.py" \
+            "$GITHUB_WORKSPACE/$transcribe_plugin")
           for lib in "${sherpa_libs[@]}"; do
             codesign --verify --strict --verbose=4 "$app/Contents/MacOS/$lib"
           done

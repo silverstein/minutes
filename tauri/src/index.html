@@ -9262,8 +9262,30 @@
                 <option value="auto">Auto</option>
                 <option value="whisper">Whisper — every language</option>
                 <option value="sherpa">Parakeet v3 — most accurate final text</option>
+                <option value="transcribe">Parakeet Unified EN (streaming, English)</option>
               </select>
               <div class="about-controls-meta" id="settings-dictation-backend-detail">Whisper shows words as you speak and writes the final text.</div>
+            </div>
+          </div>
+          <div class="about-controls" id="settings-dictation-transcribe-install-row" style="display: none;">
+            <div class="about-controls-group">
+              <div class="about-controls-copy">Parakeet Unified EN streaming model</div>
+              <div class="about-controls-meta" id="settings-dictation-transcribe-status">Optional English-only streaming dictation model via transcribe.cpp.</div>
+              <div class="about-controls-meta">Licensed by NVIDIA Corporation under the NVIDIA Open Model License.</div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="settings-dictation-transcribe-install-btn">Install Parakeet Unified EN (~697 MiB)</button>
+          </div>
+          <div class="about-controls" id="settings-dictation-transcribe-preset-row" style="display: none;">
+            <div class="about-controls-group">
+              <div class="about-controls-copy">Streaming latency preset</div>
+              <select id="settings-dictation-transcribe-preset" class="settings-field">
+                <option value="70-1-1">70-1-1 (lowest latency)</option>
+                <option value="70-2-2">70-2-2 (balanced default)</option>
+                <option value="70-2-4">70-2-4 (more context)</option>
+                <option value="70-7-7">70-7-7 (higher accuracy)</option>
+                <option value="70-13-13">70-13-13 (highest accuracy)</option>
+              </select>
+              <div class="about-controls-meta">Controls lookahead for live words while you dictate. Higher context improves accuracy with slightly more delay.</div>
             </div>
           </div>
           <div class="about-controls">
@@ -17775,20 +17797,80 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
       const detail = document.getElementById('settings-dictation-backend-detail');
       const autoOption = select.querySelector('option[value="auto"]');
       const sherpaOption = select.querySelector('option[value="sherpa"]');
+      const transcribeOption = select.querySelector('option[value="transcribe"]');
+      const installRow = document.getElementById('settings-dictation-transcribe-install-row');
+      const installStatus = document.getElementById('settings-dictation-transcribe-status');
+      const installBtn = document.getElementById('settings-dictation-transcribe-install-btn');
+      const presetRow = document.getElementById('settings-dictation-transcribe-preset-row');
+      const presetSelect = document.getElementById('settings-dictation-transcribe-preset');
+
       const available = dictation.sherpa_available === true;
       const autoParakeet = dictation.auto_uses_parakeet === true;
-      const backend = ['auto', 'whisper', 'sherpa'].includes(dictation.backend) ? dictation.backend : 'whisper';
+      const transcribeInBuild = dictation.transcribe_in_build === true;
+      const transcribePluginPresent = dictation.transcribe_plugin_present === true;
+      const transcribeModelInstalled = dictation.transcribe_model_installed === true;
+      const transcribeAvailable = dictation.transcribe_available === true;
+      const configuredLang = String(latestSettings?.transcription?.language || '').trim().toLowerCase();
+      const nonEnglish = configuredLang !== '' && configuredLang !== 'auto' && configuredLang !== 'en' && !configuredLang.startsWith('en-');
+
+      const backend = ['auto', 'whisper', 'sherpa', 'transcribe'].includes(dictation.backend) ? dictation.backend : 'whisper';
       autoOption.textContent = autoParakeet ? 'Auto (Parakeet v3)' : 'Auto (Whisper)';
       sherpaOption.disabled = !available && backend !== 'sherpa';
       const parakeetInBuild = dictation.sherpa_in_build !== false;
       sherpaOption.textContent = available
         ? 'Parakeet v3 — most accurate final text'
         : (parakeetInBuild ? 'Parakeet v3 — not installed' : 'Parakeet v3 — not in this build');
+
+      if (transcribeOption) {
+        transcribeOption.disabled = !transcribeAvailable && backend !== 'transcribe';
+        transcribeOption.textContent = transcribeAvailable
+          ? 'Parakeet Unified EN (streaming, English)'
+          : (!transcribeInBuild
+              ? 'Parakeet Unified EN (not in this build)'
+              : (!transcribePluginPresent
+                  ? 'Parakeet Unified EN (plugin missing)'
+                  : 'Parakeet Unified EN (not installed)'));
+      }
+
+      if (installRow && installStatus && installBtn) {
+        installRow.style.display = transcribeInBuild ? '' : 'none';
+        if (transcribeModelInstalled && transcribePluginPresent) {
+          installStatus.textContent = nonEnglish
+            ? 'Installed and verified. Note: Parakeet Unified EN supports English only; your configured language uses another engine.'
+            : 'Installed and verified on this device. Meeting transcription settings remain separate.';
+          installBtn.style.display = 'none';
+        } else if (!transcribePluginPresent) {
+          installStatus.textContent = 'The transcribe.cpp plugin library is not installed beside this app yet. Install a build that includes it to enable streaming dictation.';
+          installBtn.style.display = 'none';
+        } else {
+          installStatus.textContent = 'Not installed yet. Downloads and SHA-256 verifies ~697 MiB without changing your meeting transcription engine.';
+          installBtn.style.display = '';
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install Parakeet Unified EN (~697 MiB)';
+        }
+      }
+
+      if (presetRow && presetSelect) {
+        presetRow.style.display = (backend === 'transcribe' || transcribeAvailable) ? '' : 'none';
+        const presetVal = dictation.transcribe_stream_preset || '70-2-2';
+        presetSelect.value = ['70-1-1', '70-2-2', '70-2-4', '70-7-7', '70-13-13'].includes(presetVal) ? presetVal : '70-2-2';
+      }
+
       select.value = backend;
       if (backend === 'auto') {
         detail.textContent = autoParakeet
           ? 'Parakeet v3 writes the final text and Whisper shows words as you speak. Auto uses Whisper instead for languages Parakeet v3 does not cover.'
           : 'Whisper shows words as you speak and writes the final text. Auto switches to Parakeet v3 when it is installed and covers your language.';
+      } else if (backend === 'transcribe' && transcribeAvailable) {
+        detail.textContent = nonEnglish
+          ? 'Parakeet Unified EN is English-only. Switch language to English or Auto, or choose Whisper or Parakeet v3 for other languages.'
+          : 'Parakeet Unified EN runs in a persistent transcribe.cpp worker for live streaming words and fast finalization. Meeting transcription stays separate.';
+      } else if (backend === 'transcribe') {
+        detail.textContent = !transcribeInBuild
+          ? 'This build of Minutes does not include transcribe.cpp streaming dictation, so Whisper writes the final text.'
+          : (!transcribePluginPresent
+              ? 'The transcribe.cpp plugin library is missing beside this app, so Whisper writes the final text.'
+              : 'Parakeet Unified EN is not installed yet, so Whisper writes the final text. Install it below or run `minutes setup --transcribe-dictation`.');
       } else if (backend === 'sherpa' && available) {
         detail.textContent = 'Whisper still shows words as you speak; Parakeet v3 writes the final text. If Parakeet cannot, Whisper does.';
       } else if (backend === 'sherpa') {
@@ -17808,6 +17890,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         const writers = {
           model: () => invoke('cmd_set_setting', { section: 'dictation', key: 'model', value: String(value) }),
           backend: () => invoke('cmd_set_setting', { section: 'dictation', key: 'backend', value: String(value) }),
+          transcribe_stream_preset: () => invoke('cmd_set_setting', { section: 'dictation', key: 'transcribe_stream_preset', value: String(value) }),
           history_policy: () => invoke('cmd_set_setting', { section: 'dictation', key: 'history_policy', value: String(value) }),
           silence_timeout_ms: () => invoke('cmd_set_setting', { section: 'dictation', key: 'silence_timeout_ms', value: String(value) }),
           voice_commands_enabled: () => invoke('cmd_set_setting', { section: 'dictation', key: 'voice_commands_enabled', value: String(value) }),
@@ -17816,7 +17899,7 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         await writers[key]();
         if (latestSettings?.dictation) latestSettings.dictation[key] = value;
         window.MinutesDictation?.notify('Saved on this device.');
-        if (key === 'model') window.MinutesDictationReadiness?.refresh();
+        if (key === 'model' || key === 'backend') window.MinutesDictationReadiness?.refresh();
         return true;
       } catch (error) {
         if (previous !== undefined && control.tagName === 'SELECT') control.value = String(previous);
@@ -17830,6 +17913,63 @@ Mat" required maxlength="8192"></textarea></label><div class="dictation-form-act
         renderDictationBackend(latestSettings.dictation);
       }
     });
+    document.getElementById('settings-dictation-transcribe-preset').addEventListener('change', async (e) => {
+      await saveDictationSetting('transcribe_stream_preset', e.target.value, e.target);
+    });
+    document.getElementById('settings-dictation-transcribe-install-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('settings-dictation-transcribe-install-btn');
+      const status = document.getElementById('settings-dictation-transcribe-status');
+      btn.disabled = true;
+      btn.textContent = 'Installing...';
+      status.textContent = 'Downloading and SHA-256 verifying Parakeet Unified EN (~697 MiB)...';
+      try {
+        const result = await invoke('cmd_install_dictation_transcribe_model', { activate: true });
+        if (latestSettings?.dictation) {
+          latestSettings.dictation.transcribe_model_installed = true;
+          latestSettings.dictation.transcribe_plugin_present = result?.plugin_present === true;
+          latestSettings.dictation.transcribe_available = result?.ready === true;
+          if (result?.activated) latestSettings.dictation.backend = 'transcribe';
+          renderDictationBackend(latestSettings.dictation);
+        }
+        window.MinutesDictation?.notify(result?.activated ? 'Parakeet Unified EN installed and selected for dictation.' : 'Parakeet Unified EN installed.');
+        window.MinutesDictationReadiness?.refresh();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Retry install';
+        status.textContent = `Install failed: ${err}`;
+        window.MinutesDictation?.notify(String(err), true);
+      }
+    });
+    if (window.__TAURI__?.event?.listen) {
+      window.__TAURI__.event.listen('dictation:transcribe-install-state', (event) => {
+        const p = event?.payload || {};
+        const status = document.getElementById('settings-dictation-transcribe-status');
+        const btn = document.getElementById('settings-dictation-transcribe-install-btn');
+        if (!status || !btn) return;
+        if (p.state === 'installing') {
+          btn.disabled = true;
+          btn.textContent = 'Installing...';
+          status.textContent = 'Downloading and verifying Parakeet Unified EN...';
+        } else if (p.state === 'downloading') {
+          btn.disabled = true;
+          const doneMiB = Number.isFinite(p.done_bytes) ? (p.done_bytes / (1024 * 1024)).toFixed(1) : '0.0';
+          const totalMiB = Number.isFinite(p.total_bytes) && p.total_bytes > 0 ? (p.total_bytes / (1024 * 1024)).toFixed(1) : '?';
+          const pct = Number.isFinite(p.percent) ? p.percent : 0;
+          btn.textContent = `Downloading ${pct}%`;
+          status.textContent = `Downloading Parakeet Unified EN: ${doneMiB} / ${totalMiB} MiB (${pct}%)`;
+        } else if (p.state === 'installed' && latestSettings?.dictation) {
+          latestSettings.dictation.transcribe_model_installed = true;
+          latestSettings.dictation.transcribe_plugin_present = p.plugin_present === true;
+          latestSettings.dictation.transcribe_available = p.ready === true;
+          if (p.activated) latestSettings.dictation.backend = 'transcribe';
+          renderDictationBackend(latestSettings.dictation);
+        } else if (p.state === 'error') {
+          btn.disabled = false;
+          btn.textContent = 'Retry install';
+          status.textContent = `Install failed: ${p.error || 'unknown error'}`;
+        }
+      });
+    }
     document.getElementById('settings-dictation-history-policy').addEventListener('change', async (e) => {
       if (await saveDictationSetting('history_policy', e.target.value, e.target)) {
         document.getElementById('settings-dictation-recents-status').textContent = e.target.value === 'off' ? 'Routine history is off. Recoverable captures will still appear here.' : '';

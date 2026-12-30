@@ -28,6 +28,7 @@ mod context;
 mod customize_theme;
 mod dictation_experience;
 mod dictation_field;
+mod dictation_transcribe_commands;
 mod meeting_doc_commands;
 mod palette_dispatch;
 mod parakeet_install_commands;
@@ -493,6 +494,7 @@ fn cleanup_before_process_exit(app: &tauri::AppHandle) {
         .unwrap_or_default();
     crate::pty::kill_all(sessions);
     minutes_core::parakeet_sidecar::shutdown_global_parakeet_sidecar();
+    minutes_core::dictation_transcribe::shutdown_persistent_transcribe_worker();
 }
 
 fn exit_process_without_destructors(code: i32) -> ! {
@@ -3816,6 +3818,7 @@ fn main() {
             parakeet_install_commands::cmd_install_parakeet,
             transcribe_install_commands::cmd_transcribe_install_status,
             transcribe_install_commands::cmd_install_transcribe,
+            dictation_transcribe_commands::cmd_install_dictation_transcribe_model,
             semantic_commands::cmd_semantic_status,
             semantic_commands::cmd_semantic_set_enabled,
             semantic_commands::cmd_semantic_search,

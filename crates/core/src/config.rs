@@ -1089,8 +1089,15 @@ pub struct DictationConfig {
     pub experience: crate::dictation_experience::DictationExperience,
     /// Final-text engine: "auto" (Parakeet v3 where installed and the
     /// language fits, otherwise Whisper), "whisper", "sherpa" (Parakeet v3),
+    /// "transcribe" (opt-in persistent supervised transcribe.cpp worker),
     /// or the retained "apple-speech" / "parakeet" values.
     pub backend: String,
+    /// Catalog model ID used when `backend = "transcribe"` (RFC 0011).
+    /// Defaults to `parakeet-unified-en-0.6b-q8_0` (English streaming).
+    pub transcribe_model: String,
+    /// Streaming latency preset used when `backend = "transcribe"` selects a
+    /// streaming-capable model (RFC 0011 Section 3.4; `70-1-0` is excluded).
+    pub transcribe_stream_preset: String,
     /// Set once the one-time move from the old "whisper" default to "auto"
     /// has run, so a later deliberate choice of Whisper is left alone.
     pub auto_engine_migrated: bool,
@@ -1145,6 +1152,9 @@ impl Default for DictationConfig {
         Self {
             experience: Default::default(),
             backend: "auto".into(),
+            transcribe_model: crate::transcribe_engine::DEFAULT_DICTATION_STREAM_MODEL_ID.into(),
+            transcribe_stream_preset: crate::transcribe_engine::DEFAULT_DICTATION_STREAM_PRESET
+                .into(),
             auto_engine_migrated: false,
             destination: "insert".into(),
             accumulate: true,

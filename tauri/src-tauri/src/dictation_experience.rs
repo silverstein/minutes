@@ -50,6 +50,8 @@ pub fn cmd_dictation_preferences() -> PreferencesView {
     let model = ModelReadiness {
         name: if config.dictation.backend == "parakeet" {
             config.transcription.parakeet_model.clone()
+        } else if config.dictation.backend == "transcribe" {
+            config.dictation.transcribe_model.clone()
         } else {
             config.dictation.model.clone()
         },

@@ -518,6 +518,10 @@
     let stopCuePlayed = false;
     let partialText = '';
     let partialDebounce = null;
+    let streamingSessionGen = -1;
+    let streamingUtteranceId = -1;
+    let streamingRevision = -1;
+    let streamingResultClosed = false;
     let silenceTimeout = null;
     let silenceStartTime = null;
     let activeCaptureStyle = null;
@@ -760,8 +764,17 @@
         sessionStarted = false;
         stopCuePlayed = false;
         terminalCuePlayed = false;
+        streamingSessionGen = -1;
+        streamingUtteranceId = -1;
+        streamingRevision = -1;
+        streamingResultClosed = false;
+        if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
         lastAnnouncement = '';
         Object.values(cues).forEach((cue) => cue.pause());
+      }
+      if (stateChanged && isTerminalState(state)) {
+        streamingResultClosed = true;
+        if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
       }
       if (!isTerminalState(state)) {
         cancelDismissTimer();
@@ -846,6 +859,11 @@
           timer.style.display = '';
           showExpanded(false);
           partialText = '';
+          streamingSessionGen = -1;
+          streamingUtteranceId = -1;
+          streamingRevision = -1;
+          streamingResultClosed = false;
+          if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
           setTextContent('...', true);
           if (!startTime) startTimer();
           break;
@@ -1119,8 +1137,40 @@
       }, 150);
     });
 
+    // Listen for revision-gated committed/tentative updates from transcribe.cpp streaming
+    listen('dictation:streaming-partial', (e) => {
+      const p = e.payload;
+      if (streamingResultClosed) return;
+      if (!p || !Number.isFinite(p.sessionGen) || !Number.isFinite(p.utteranceId) || !Number.isFinite(p.revision)) return;
+      const isNewer = p.sessionGen > streamingSessionGen
+        || (p.sessionGen === streamingSessionGen && p.utteranceId > streamingUtteranceId)
+        || (p.sessionGen === streamingSessionGen && p.utteranceId === streamingUtteranceId && p.revision > streamingRevision);
+      if (!isNewer) return;
+      streamingSessionGen = p.sessionGen;
+      streamingUtteranceId = p.utteranceId;
+      streamingRevision = p.revision;
+      const snapGen = streamingSessionGen;
+      const snapUtt = streamingUtteranceId;
+      const snapRev = streamingRevision;
+      const committed = typeof p.committed === 'string' ? p.committed : '';
+      const tentative = typeof p.tentative === 'string' ? p.tentative : '';
+      const needsSpace = committed.length > 0 && tentative.length > 0 && !/\s$/.test(committed) && !/^\s/.test(tentative);
+      const combined = needsSpace ? `${committed} ${tentative}` : `${committed}${tentative}`;
+      if (!combined) return;
+      partialText = combined;
+      if (partialDebounce) return;
+      partialDebounce = setTimeout(() => {
+        partialDebounce = null;
+        if (streamingResultClosed) return;
+        if (snapGen !== streamingSessionGen || snapUtt !== streamingUtteranceId || snapRev > streamingRevision) return;
+        setTextContent(partialText, false);
+      }, 150);
+    });
+
     // Listen for final result text
     listen('dictation:result', (e) => {
+      streamingResultClosed = true;
+      if (partialDebounce) { clearTimeout(partialDebounce); partialDebounce = null; }
       const text = e.payload;
       if (text) {
         setTextContent(text, false);

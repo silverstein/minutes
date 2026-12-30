@@ -8,6 +8,8 @@ use crate::dictation_commands::{
     apply_explicit_voice_commands, DictationCommandProvenance, DictationCommandUtterance,
 };
 use crate::dictation_context::DictationTextMode;
+pub use crate::dictation_transcribe::shutdown_persistent_transcribe_worker;
+use crate::dictation_transcribe::{SessionCompleteness, UtteranceAudio, UtteranceOutcome};
 use crate::error::{DictationError, MinutesError, TranscribeError};
 use crate::markdown::{ContentType, Frontmatter, OutputStatus};
 use crate::pid;
@@ -81,6 +83,14 @@ pub fn preload_model(config: &Config) -> Result<(), MinutesError> {
         preload_sherpa_recognizer(config);
     } else {
         release_sherpa_dictation_recognizer();
+    }
+
+    // Opt-in persistent transcribe.cpp dictation worker (RFC 0011).
+    if dictation_final_backend(config) == DictationFinalBackend::Transcribe {
+        crate::dictation_transcribe::preload_dictation_transcribe_worker(config);
+        return Ok(());
+    } else {
+        shutdown_persistent_transcribe_worker();
     }
 
     // Check if already cached with the same model
@@ -225,6 +235,14 @@ pub enum DictationEvent {
     Processing,
     /// Partial transcription (streaming mode) — text updates progressively.
     PartialText(String),
+    /// Structured incremental streaming preview (RFC 0011 Section 5.5, P2-1).
+    StreamingPartial {
+        session_gen: u64,
+        utterance_id: u64,
+        committed: String,
+        tentative: String,
+        revision: i32,
+    },
     /// Input level 0-100 for lightweight UI feedback.
     AudioLevel(u32),
     /// Silence countdown: total timeout ms, remaining ms.
@@ -254,14 +272,28 @@ enum DictationFinalBackend {
     Parakeet,
     /// In-process Parakeet v3 (sherpa-onnx). Whisper still streams partials.
     Sherpa,
+    /// Isolated persistent supervised `transcribe.cpp` worker (RFC 0011).
+    Transcribe,
 }
 
 impl DictationFinalBackend {
     fn needs_utterance_samples(self) -> bool {
-        matches!(self, Self::AppleSpeech | Self::Parakeet | Self::Sherpa)
+        matches!(
+            self,
+            Self::AppleSpeech | Self::Parakeet | Self::Sherpa | Self::Transcribe
+        )
     }
 
+    #[cfg(test)]
     fn provenance(self, config: &Config) -> (String, Option<String>) {
+        self.provenance_with_resolved(config, None)
+    }
+
+    fn provenance_with_resolved(
+        self,
+        config: &Config,
+        resolved_model_id: Option<&str>,
+    ) -> (String, Option<String>) {
         match self {
             Self::Whisper => (
                 format!("whisper:{}", config.dictation.model),
@@ -270,6 +302,12 @@ impl DictationFinalBackend {
             Self::AppleSpeech => ("apple-speech".into(), Some("apple-speech".into())),
             Self::Parakeet => ("parakeet".into(), Some("parakeet".into())),
             Self::Sherpa => ("sherpa:parakeet-v3".into(), Some("parakeet-v3".into())),
+            Self::Transcribe => {
+                let model_id = resolved_model_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&config.dictation.transcribe_model);
+                (format!("transcribe:{model_id}"), Some(model_id.to_string()))
+            }
         }
     }
 }
@@ -277,6 +315,17 @@ impl DictationFinalBackend {
 struct FinalizedDictation {
     transcript: StreamingResult,
     backend: DictationFinalBackend,
+    resolved_model_id: Option<String>,
+}
+
+impl FinalizedDictation {
+    fn new(transcript: StreamingResult, backend: DictationFinalBackend) -> Self {
+        Self {
+            transcript,
+            backend,
+            resolved_model_id: None,
+        }
+    }
 }
 
 /// Check that the configured dictation model is installed and usable.
@@ -285,6 +334,53 @@ struct FinalizedDictation {
 /// device. A missing or truncated model is returned as the same event used by
 /// interactive dictation surfaces.
 pub fn preflight_model(config: &Config) -> Result<(), DictationEvent> {
+    if config.dictation.backend == "transcribe" {
+        if !cfg!(feature = "engine-transcribe") {
+            return Err(DictationEvent::ModelMissing {
+                model: config.dictation.transcribe_model.clone(),
+                expected_path: "engine-transcribe feature".into(),
+                setup_command: "Install a Minutes build compiled with engine-transcribe support"
+                    .into(),
+            });
+        }
+        if !crate::dictation_transcribe::transcribe_plugin_present() {
+            #[cfg(feature = "engine-transcribe")]
+            let expected_path = crate::transcribe_plugin::plugin_file_name().to_string();
+            #[cfg(not(feature = "engine-transcribe"))]
+            let expected_path = "minutes_transcribe plugin library".to_string();
+            return Err(DictationEvent::ModelMissing {
+                model: config.dictation.transcribe_model.clone(),
+                expected_path,
+                setup_command:
+                    "Install the matching minutes-transcribe-plugin archive beside Minutes".into(),
+            });
+        }
+        // Use the exact same language-resolved execution plan as runtime and
+        // Settings (Astra P1-7).
+        let plan = crate::dictation_transcribe::resolve_dictation_transcribe_plan(config).map_err(
+            |reason| DictationEvent::ModelMissing {
+                model: config.dictation.transcribe_model.clone(),
+                expected_path: reason,
+                setup_command: "minutes setup --transcribe-dictation".into(),
+            },
+        )?;
+        if !crate::transcribe_engine::model_installed_fast(config, plan.catalog) {
+            let setup_command = if plan.catalog.allow_streaming_dictation {
+                "minutes setup --transcribe-dictation"
+            } else {
+                "minutes setup --transcribe"
+            };
+            return Err(DictationEvent::ModelMissing {
+                model: plan.catalog.id.to_string(),
+                expected_path: crate::transcribe_engine::model_weights_path(config, plan.catalog)
+                    .display()
+                    .to_string(),
+                setup_command: setup_command.into(),
+            });
+        }
+        return Ok(());
+    }
+
     if config.dictation.backend == "parakeet" {
         let model = config.transcription.parakeet_model.clone();
         if crate::parakeet::resolve_model_file(config, &model).is_some() {
@@ -545,10 +641,15 @@ where
                         );
                         (Some(context), false)
                     }
-                    Err(error) if final_backend == DictationFinalBackend::Parakeet => {
+                    Err(error)
+                        if matches!(
+                            final_backend,
+                            DictationFinalBackend::Parakeet | DictationFinalBackend::Transcribe
+                        ) =>
+                    {
                         tracing::warn!(
                             error = %error,
-                            "whisper partial model could not load; continuing with configured Parakeet dictation"
+                            "whisper partial model could not load; continuing with configured non-Whisper dictation"
                         );
                         (None, false)
                     }
@@ -557,10 +658,15 @@ where
                     }
                 }
             }
-            Err(error) if final_backend == DictationFinalBackend::Parakeet => {
+            Err(error)
+                if matches!(
+                    final_backend,
+                    DictationFinalBackend::Parakeet | DictationFinalBackend::Transcribe
+                ) =>
+            {
                 tracing::info!(
                     error = %error,
-                    "whisper partials unavailable; continuing with configured Parakeet dictation"
+                    "whisper partials unavailable; continuing with configured non-Whisper dictation"
                 );
                 (None, false)
             }
@@ -688,7 +794,20 @@ where
                 config.dictation.experience.recognition_hint()
             },
         );
-        let mut final_utterance_samples: Vec<f32> = Vec::new();
+        let delivery_gate = cancellation::SessionDeliveryGate::new(options.cancel_flag.clone());
+        let mut completeness = SessionCompleteness::new();
+        #[cfg(feature = "engine-transcribe")]
+        let mut transcribe_latch = crate::transcribe_worker::SessionCrashLatch::default();
+        #[cfg(feature = "engine-transcribe")]
+        let mut active_stream_pump: Option<
+            crate::dictation_transcribe::StreamingUtterancePump,
+        > = None;
+        #[cfg(feature = "engine-transcribe")]
+        let mut transcribe_finalizer = (final_backend == DictationFinalBackend::Transcribe)
+            .then(|| TranscribeFinalizer::spawn(config.clone(), options.text_mode));
+        let mut utterance_id: u64 = 0;
+
+        let mut final_utterance_audio = UtteranceAudio::new();
         let mut pre_roll =
             crate::vad::AudioPreRollBuffer::new(crate::vad::DEFAULT_PRE_ROLL_SAMPLES);
         let mut accumulated_results: Vec<DictationResult> = Vec::new();
@@ -707,15 +826,40 @@ where
         );
 
         loop {
+            // Drain any coalesced streaming preview updates without blocking capture.
+            #[cfg(feature = "engine-transcribe")]
+            if options.emit_partials {
+                if let Some(pump) = active_stream_pump.as_ref() {
+                    if let Some(preview) = pump.drain_latest_preview() {
+                        on_event(DictationEvent::StreamingPartial {
+                            session_gen: delivery_gate.session_gen(),
+                            utterance_id,
+                            committed: preview.committed,
+                            tentative: preview.tentative,
+                            revision: preview.revision,
+                        });
+                    }
+                }
+            }
+
             // Check stop flag (Esc / Ctrl-C / MCP stop)
-            if stop_flag.load(Ordering::Relaxed)
-                || cancellation::requested(options.cancel_flag.as_deref())
-            {
-                if cancellation::requested(options.cancel_flag.as_deref()) {
+            if stop_flag.load(Ordering::Relaxed) || delivery_gate.is_cancelled() {
+                // Release microphone ownership immediately before draining or tearing down workers.
+                drop(stream);
+                if delivery_gate.is_cancelled() {
                     // Cancellation is a true discard boundary. In particular,
                     // do not flush accumulated results: that path writes the
                     // dictation file and daily note before delivering text.
-                    final_utterance_samples.clear();
+                    delivery_gate.cancel();
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(pump) = active_stream_pump.take() {
+                        pump.cancel();
+                    }
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(finalizer) = transcribe_finalizer.take() {
+                        finalizer.cancel();
+                    }
+                    final_utterance_audio.clear();
                     pre_roll.clear();
                     discard_accumulated_results(&mut accumulated_results);
                     settle_recovery_capture(
@@ -726,85 +870,177 @@ where
                     on_event(DictationEvent::Cancelled);
                     break;
                 }
-                // Finalize any in-progress transcription before exiting
+                // Finalize any in-progress transcription before exiting.
                 if utterance_samples > 0 {
+                    delivery_gate.begin_finalizing();
                     on_event(DictationEvent::Processing);
-                    if decode_and_handle_utterance(
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(finalizer) = transcribe_finalizer.as_mut() {
+                        finalizer.enqueue(
+                            final_utterance_audio.samples().to_vec(),
+                            final_utterance_audio.duration_secs(),
+                            active_stream_pump.take(),
+                            &delivery_gate,
+                        );
+                        final_utterance_audio.clear();
+                    } else {
+                        let finalized = finalize_active_utterance(
+                            config,
+                            options,
+                            final_backend,
+                            &apple_session,
+                            &final_utterance_audio,
+                            &mut streaming,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                            active_stream_pump.take(),
+                            &mut transcribe_latch,
+                        );
+                        if record_and_handle_outcome(
+                            finalized,
+                            config,
+                            options,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        ) {
+                            on_event(DictationEvent::Success);
+                        }
+                        final_utterance_audio.clear();
+                    }
+                    #[cfg(not(feature = "engine-transcribe"))]
+                    {
+                        let finalized = finalize_active_utterance(
+                            config,
+                            options,
+                            final_backend,
+                            &apple_session,
+                            &final_utterance_audio,
+                            &mut streaming,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                        );
+                        if record_and_handle_outcome(
+                            finalized,
+                            config,
+                            options,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        ) {
+                            on_event(DictationEvent::Success);
+                        }
+                        final_utterance_audio.clear();
+                    }
+                }
+                #[cfg(feature = "engine-transcribe")]
+                if let Some(finalizer) = transcribe_finalizer.take() {
+                    drain_transcribe_finalizer(
+                        finalizer,
                         config,
                         options,
+                        whisper_ctx.as_ref(),
+                        &delivery_gate,
+                        &mut completeness,
                         &mut accumulated_results,
+                        on_event,
                         on_result,
-                        || {
-                            finalize_dictation_transcription(
-                                config,
-                                final_backend,
-                                &apple_session,
-                                &final_utterance_samples,
-                                &mut streaming,
-                                whisper_ctx.as_ref(),
-                            )
-                        },
-                    ) {
-                        on_event(DictationEvent::Success);
-                    }
-                    if cancellation::requested(options.cancel_flag.as_deref()) {
-                        // Return to the shared discard path before settling audio or outputs.
-                        continue;
-                    }
-                    final_utterance_samples.clear();
+                    );
                 }
+                // Check cancellation atomically before committing recovery WAV or output (Astra P0-3).
+                if delivery_gate.is_cancelled() {
+                    discard_accumulated_results(&mut accumulated_results);
+                    settle_recovery_capture(
+                        &mut recovery_capture,
+                        options.recovery_audio_path.as_ref(),
+                        false,
+                    )?;
+                    on_event(DictationEvent::Cancelled);
+                    break;
+                }
+                let keep_wav = has_spoken || completeness.has_unresolved_failure();
                 settle_recovery_capture(
                     &mut recovery_capture,
                     options.recovery_audio_path.as_ref(),
-                    has_spoken,
+                    keep_wav,
                 )?;
-                flush_accumulated_results(
+                flush_accumulated_results_gated(
                     config,
                     options,
+                    &delivery_gate,
+                    &completeness,
                     &mut accumulated_results,
                     on_event,
                     on_result,
                 );
+                if delivery_gate.is_cancelled() {
+                    if let Some(path_slot) = options.recovery_audio_path.as_ref() {
+                        if let Some(path) =
+                            path_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+                        {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                    on_event(DictationEvent::Cancelled);
+                }
                 break;
             }
 
-            // Check if recording started (yield to recording)
+            // Check if recording started (yield to recording unconditionally, Astra P0-2, P1-8).
             if let Ok(Some(_)) = pid::check_recording() {
-                tracing::info!("recording started — yielding dictation");
-                if utterance_samples > 0 {
-                    on_event(DictationEvent::Processing);
-                    if decode_and_handle_utterance(
-                        config,
-                        options,
-                        &mut accumulated_results,
-                        on_result,
-                        || {
-                            finalize_dictation_transcription(
-                                config,
-                                final_backend,
-                                &apple_session,
-                                &final_utterance_samples,
-                                &mut streaming,
-                                whisper_ctx.as_ref(),
-                            )
-                        },
-                    ) {
-                        on_event(DictationEvent::Success);
-                    }
-                    if cancellation::requested(options.cancel_flag.as_deref()) {
-                        // Return to the shared discard path before settling audio or outputs.
-                        continue;
-                    }
-                    final_utterance_samples.clear();
+                tracing::info!("recording started - yielding dictation immediately");
+                // Release microphone ownership immediately BEFORE waiting on teardown.
+                drop(stream);
+                #[cfg(feature = "engine-transcribe")]
+                let in_flight_finalizations = transcribe_finalizer
+                    .as_ref()
+                    .map(|f| f.in_flight())
+                    .unwrap_or(0);
+                #[cfg(not(feature = "engine-transcribe"))]
+                let in_flight_finalizations = 0usize;
+                let interrupted_speech = (was_speaking && utterance_samples > 0)
+                    || !final_utterance_audio.is_empty()
+                    || in_flight_finalizations > 0;
+                #[cfg(feature = "engine-transcribe")]
+                if let Some(pump) = active_stream_pump.take() {
+                    pump.cancel();
                 }
+                #[cfg(feature = "engine-transcribe")]
+                if let Some(finalizer) = transcribe_finalizer.take() {
+                    finalizer.cancel();
+                }
+                shutdown_persistent_transcribe_worker();
+                final_utterance_audio.clear();
+                if interrupted_speech {
+                    // Never auto-paste utterance A and delete the recovery WAV containing B (P0-2).
+                    completeness.record_outcome(&UtteranceOutcome::<()>::RecoverableFailure(
+                        "recording started mid-utterance".into(),
+                    ));
+                }
+                if delivery_gate.is_cancelled() {
+                    discard_accumulated_results(&mut accumulated_results);
+                    settle_recovery_capture(
+                        &mut recovery_capture,
+                        options.recovery_audio_path.as_ref(),
+                        false,
+                    )?;
+                    on_event(DictationEvent::Cancelled);
+                    on_event(DictationEvent::Yielded);
+                    break;
+                }
+                let keep_wav = has_spoken || completeness.has_unresolved_failure();
                 settle_recovery_capture(
                     &mut recovery_capture,
                     options.recovery_audio_path.as_ref(),
-                    has_spoken,
+                    keep_wav,
                 )?;
-                flush_accumulated_results(
+                flush_accumulated_results_gated(
                     config,
                     options,
+                    &delivery_gate,
+                    &completeness,
                     &mut accumulated_results,
                     on_event,
                     on_result,
@@ -817,6 +1053,10 @@ where
             if stream.has_error() || device_monitor.has_device_changed() {
                 let old_name = stream.device_name.clone();
                 tracing::info!(device = %old_name, "dictation stream error or device change — reconnecting");
+                #[cfg(feature = "engine-transcribe")]
+                if let Some(pump) = active_stream_pump.take() {
+                    pump.cancel();
+                }
                 drop(stream);
                 match start_audio_stream(config) {
                     Ok(new_stream) => {
@@ -844,6 +1084,10 @@ where
                     // Stream died — try to reconnect
                     let old_name = stream.device_name.clone();
                     tracing::warn!("dictation audio stream disconnected — attempting reconnect");
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(pump) = active_stream_pump.take() {
+                        pump.cancel();
+                    }
                     match start_audio_stream(config) {
                         Ok(new_stream) => {
                             tracing::info!(
@@ -871,13 +1115,44 @@ where
 
             if vad_result.speaking {
                 if !was_speaking {
+                    utterance_id = utterance_id.saturating_add(1);
                     on_event(DictationEvent::Accumulating);
                     total_silence_ms = 0;
                     let pre_roll_samples = pre_roll.take();
+
+                    #[cfg(feature = "engine-transcribe")]
+                    if final_backend == DictationFinalBackend::Transcribe
+                        && transcribe_latch.allows_worker()
+                    {
+                        if let Ok(plan) =
+                            crate::dictation_transcribe::resolve_dictation_transcribe_plan(config)
+                        {
+                            if plan.mode
+                                == crate::dictation_transcribe::DictationTranscribeMode::Streaming
+                            {
+                                match crate::dictation_transcribe::StreamingUtterancePump::start(
+                                    plan,
+                                    config.clone(),
+                                    options.text_mode,
+                                    crate::transcribe_worker::AudioTrustBoundary::Standard,
+                                ) {
+                                    Ok(pump) => active_stream_pump = Some(pump),
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "could not start streaming transcribe pump; will recover from full utterance PCM");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if !pre_roll_samples.is_empty() {
                         utterance_samples += pre_roll_samples.len();
                         if final_backend.needs_utterance_samples() {
-                            final_utterance_samples.extend_from_slice(&pre_roll_samples);
+                            final_utterance_audio.push(&pre_roll_samples);
+                        }
+                        #[cfg(feature = "engine-transcribe")]
+                        if let Some(pump) = active_stream_pump.as_mut() {
+                            pump.try_push_chunk(pre_roll_samples.clone());
                         }
                         if whisper_ctx.is_some() {
                             // Prepend pre-roll without triggering a duplicate partial
@@ -890,20 +1165,36 @@ where
                 has_spoken = true;
                 utterance_samples += chunk.samples.len();
                 if final_backend.needs_utterance_samples() {
-                    final_utterance_samples.extend_from_slice(&chunk.samples);
+                    final_utterance_audio.push(&chunk.samples);
+                }
+
+                // Nonblocking push to decoupled streaming inference pump (Astra P0-1).
+                #[cfg(feature = "engine-transcribe")]
+                if let Some(pump) = active_stream_pump.as_mut() {
+                    pump.try_push_chunk(chunk.samples.clone());
                 }
 
                 // Do not block capture on previews the caller never displays.
                 // Both paths preserve the complete audio for final recognition.
-                if options.emit_partials {
+                let use_transcribe_stream = {
+                    #[cfg(feature = "engine-transcribe")]
+                    {
+                        active_stream_pump.is_some()
+                    }
+                    #[cfg(not(feature = "engine-transcribe"))]
+                    {
+                        false
+                    }
+                };
+                if options.emit_partials && !use_transcribe_stream {
                     if let Some(context) = whisper_ctx.as_ref() {
                         if let Some(sr) = streaming.feed(&chunk.samples, context) {
                             on_event(DictationEvent::PartialText(sr.text));
                         }
                     }
-                } else if whisper_ctx.is_some() {
+                } else if whisper_ctx.is_some() && !use_transcribe_stream {
                     // Parakeet can run without a Whisper model; that path
-                    // already owns its audio in final_utterance_samples.
+                    // already owns its audio in final_utterance_audio.
                     streaming.accumulate(&chunk.samples);
                 }
 
@@ -911,29 +1202,67 @@ where
                 if utterance_samples >= max_utterance_samples {
                     tracing::info!("max utterance duration reached, force-processing");
                     on_event(DictationEvent::Processing);
-                    if decode_and_handle_utterance(
-                        config,
-                        options,
-                        &mut accumulated_results,
-                        on_result,
-                        || {
-                            finalize_dictation_transcription(
-                                config,
-                                final_backend,
-                                &apple_session,
-                                &final_utterance_samples,
-                                &mut streaming,
-                                whisper_ctx.as_ref(),
-                            )
-                        },
-                    ) {
-                        on_event(DictationEvent::Success);
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(finalizer) = transcribe_finalizer.as_mut() {
+                        finalizer.enqueue(
+                            final_utterance_audio.samples().to_vec(),
+                            final_utterance_audio.duration_secs(),
+                            active_stream_pump.take(),
+                            &delivery_gate,
+                        );
+                    } else {
+                        let finalized = finalize_active_utterance(
+                            config,
+                            options,
+                            final_backend,
+                            &apple_session,
+                            &final_utterance_audio,
+                            &mut streaming,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                            active_stream_pump.take(),
+                            &mut transcribe_latch,
+                        );
+                        if record_and_handle_outcome(
+                            finalized,
+                            config,
+                            options,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        ) {
+                            on_event(DictationEvent::Success);
+                        }
                     }
-                    if cancellation::requested(options.cancel_flag.as_deref()) {
-                        // Return to the shared discard path before settling audio or outputs.
+                    #[cfg(not(feature = "engine-transcribe"))]
+                    {
+                        let finalized = finalize_active_utterance(
+                            config,
+                            options,
+                            final_backend,
+                            &apple_session,
+                            &final_utterance_audio,
+                            &mut streaming,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                        );
+                        if record_and_handle_outcome(
+                            finalized,
+                            config,
+                            options,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        ) {
+                            on_event(DictationEvent::Success);
+                        }
+                    }
+                    if delivery_gate.is_cancelled() {
                         continue;
                     }
-                    final_utterance_samples.clear();
+                    final_utterance_audio.clear();
                     pre_roll.clear();
                     streaming.reset();
                     utterance_samples = 0;
@@ -943,31 +1272,70 @@ where
             } else {
                 // Silence
                 if was_speaking && utterance_samples > 0 {
-                    // Speech just ended — finalize the streaming transcription
+                    // Speech just ended — hand off to async finalizer for transcribe
+                    // or finalize inline for legacy backends.
                     on_event(DictationEvent::Processing);
-                    if decode_and_handle_utterance(
-                        config,
-                        options,
-                        &mut accumulated_results,
-                        on_result,
-                        || {
-                            finalize_dictation_transcription(
-                                config,
-                                final_backend,
-                                &apple_session,
-                                &final_utterance_samples,
-                                &mut streaming,
-                                whisper_ctx.as_ref(),
-                            )
-                        },
-                    ) {
-                        on_event(DictationEvent::Success);
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(finalizer) = transcribe_finalizer.as_mut() {
+                        finalizer.enqueue(
+                            final_utterance_audio.samples().to_vec(),
+                            final_utterance_audio.duration_secs(),
+                            active_stream_pump.take(),
+                            &delivery_gate,
+                        );
+                    } else {
+                        let finalized = finalize_active_utterance(
+                            config,
+                            options,
+                            final_backend,
+                            &apple_session,
+                            &final_utterance_audio,
+                            &mut streaming,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                            active_stream_pump.take(),
+                            &mut transcribe_latch,
+                        );
+                        if record_and_handle_outcome(
+                            finalized,
+                            config,
+                            options,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        ) {
+                            on_event(DictationEvent::Success);
+                        }
                     }
-                    if cancellation::requested(options.cancel_flag.as_deref()) {
-                        // Return to the shared discard path before settling audio or outputs.
+                    #[cfg(not(feature = "engine-transcribe"))]
+                    {
+                        let finalized = finalize_active_utterance(
+                            config,
+                            options,
+                            final_backend,
+                            &apple_session,
+                            &final_utterance_audio,
+                            &mut streaming,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                        );
+                        if record_and_handle_outcome(
+                            finalized,
+                            config,
+                            options,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        ) {
+                            on_event(DictationEvent::Success);
+                        }
+                    }
+                    if delivery_gate.is_cancelled() {
                         continue;
                     }
-                    final_utterance_samples.clear();
+                    final_utterance_audio.clear();
                     pre_roll.clear();
                     streaming.reset();
                     utterance_samples = 0;
@@ -1003,36 +1371,99 @@ where
                 ) {
                     tracing::info!(
                         silence_ms = total_silence_ms,
-                        "silence timeout — ending dictation"
+                        "silence timeout - ending dictation"
                     );
+                    drop(stream);
+                    #[cfg(feature = "engine-transcribe")]
+                    if let Some(finalizer) = transcribe_finalizer.take() {
+                        drain_transcribe_finalizer(
+                            finalizer,
+                            config,
+                            options,
+                            whisper_ctx.as_ref(),
+                            &delivery_gate,
+                            &mut completeness,
+                            &mut accumulated_results,
+                            on_event,
+                            on_result,
+                        );
+                    }
+                    if delivery_gate.is_cancelled() {
+                        discard_accumulated_results(&mut accumulated_results);
+                        settle_recovery_capture(
+                            &mut recovery_capture,
+                            options.recovery_audio_path.as_ref(),
+                            false,
+                        )?;
+                        on_event(DictationEvent::Cancelled);
+                        break;
+                    }
+                    let keep_wav = has_spoken || completeness.has_unresolved_failure();
                     settle_recovery_capture(
                         &mut recovery_capture,
                         options.recovery_audio_path.as_ref(),
-                        has_spoken,
+                        keep_wav,
                     )?;
-                    flush_accumulated_results(
+                    flush_accumulated_results_gated(
                         config,
                         options,
+                        &delivery_gate,
+                        &completeness,
                         &mut accumulated_results,
                         on_event,
                         on_result,
                     );
+                    if delivery_gate.is_cancelled() {
+                        if let Some(path_slot) = options.recovery_audio_path.as_ref() {
+                            if let Some(path) =
+                                path_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+                            {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                        on_event(DictationEvent::Cancelled);
+                    }
                     break;
                 }
             }
         }
 
+        // Ensure any dangling pump or finalizer is torn down promptly on exit.
+        #[cfg(feature = "engine-transcribe")]
+        if let Some(pump) = active_stream_pump.take() {
+            pump.cancel();
+        }
+        #[cfg(feature = "engine-transcribe")]
+        if let Some(finalizer) = transcribe_finalizer.take() {
+            finalizer.cancel();
+        }
+
         // Stream/device failure paths break the loop without normal delivery.
-        // Keep speech-bearing audio recoverable; retire pure silence.
+        // Keep speech-bearing audio recoverable; retire pure silence or cancelled sessions.
+        let keep_exit_wav =
+            !delivery_gate.is_cancelled() && (has_spoken || completeness.has_unresolved_failure());
         settle_recovery_capture(
             &mut recovery_capture,
             options.recovery_audio_path.as_ref(),
-            has_spoken,
+            keep_exit_wav,
         )?;
 
         // Return model to cache for next session
         if let Some(context) = whisper_ctx {
             return_model_to_cache(context, model_name);
+        }
+
+        // CLI mode has no recovery WAV; return an error so unresolved failures
+        // never silently exit 0 (Astra P1-11).
+        if options.recovery_audio_path.is_none()
+            && !delivery_gate.is_cancelled()
+            && completeness.has_unresolved_failure()
+        {
+            return Err(MinutesError::Transcribe(
+                crate::error::TranscribeError::TranscriptionFailed(
+                    completeness.unresolved_failures().join("; "),
+                ),
+            ));
         }
 
         Ok(())
@@ -1122,6 +1553,13 @@ fn dictation_final_backend(config: &Config) -> DictationFinalBackend {
         "sherpa" => {
             if sherpa_dictation_ready(config) {
                 DictationFinalBackend::Sherpa
+            } else {
+                DictationFinalBackend::Whisper
+            }
+        }
+        "transcribe" => {
+            if transcribe_dictation_ready(config) {
+                DictationFinalBackend::Transcribe
             } else {
                 DictationFinalBackend::Whisper
             }
@@ -1225,6 +1663,60 @@ fn sherpa_dictation_ready(config: &Config) -> bool {
     }
 }
 
+/// Whether `engine = "transcribe"` dictation is installed and eligible for
+/// the configured language/backend (filesystem-only, quiet for settings).
+pub fn transcribe_dictation_available(config: &Config) -> bool {
+    #[cfg(feature = "engine-transcribe")]
+    {
+        if !crate::transcribe_plugin::plugin_available() {
+            return false;
+        }
+        let Ok(plan) = crate::dictation_transcribe::resolve_dictation_transcribe_plan(config)
+        else {
+            return false;
+        };
+        crate::transcribe_engine::model_installed_fast(config, plan.catalog)
+    }
+    #[cfg(not(feature = "engine-transcribe"))]
+    {
+        let _ = config;
+        false
+    }
+}
+
+fn transcribe_dictation_ready(config: &Config) -> bool {
+    #[cfg(feature = "engine-transcribe")]
+    {
+        let ready = transcribe_dictation_available(config);
+        if !ready {
+            crate::logging::append_log(&serde_json::json!({
+                "ts": chrono::Local::now().to_rfc3339(),
+                "level": "warn",
+                "step": "dictation_final_engine",
+                "file": "dictation",
+                "extra": {
+                    "requested": "transcribe",
+                    "result": "unavailable-using-whisper",
+                    "detail": "transcribe plugin, model, backend, or language eligibility check failed",
+                }
+            }))
+            .ok();
+            tracing::warn!(
+                "transcribe dictation requested but plugin/model/backend is not ready; using whisper fallback"
+            );
+        }
+        ready
+    }
+    #[cfg(not(feature = "engine-transcribe"))]
+    {
+        let _ = config;
+        tracing::warn!(
+            "transcribe dictation requested but this build has no engine-transcribe feature; using whisper"
+        );
+        false
+    }
+}
+
 fn parakeet_dictation_ready(config: &Config) -> bool {
     let status = crate::transcription_coordinator::parakeet_backend_status(config);
     if !status.ready {
@@ -1248,6 +1740,422 @@ fn dictation_should_attempt_apple(
     backend == DictationFinalBackend::AppleSpeech && session.should_attempt()
 }
 
+#[cfg(all(feature = "whisper", feature = "engine-transcribe"))]
+struct FinalizeJob {
+    samples: Vec<f32>,
+    duration_secs: f64,
+    stream_pump: Option<crate::dictation_transcribe::StreamingUtterancePump>,
+    cancelled: bool,
+}
+
+#[cfg(all(feature = "whisper", feature = "engine-transcribe"))]
+enum FinalizeReply {
+    Outcome(UtteranceOutcome<FinalizedDictation>),
+    NeedsWhisperFallback {
+        samples: Vec<f32>,
+        transcribe_err: Option<String>,
+    },
+}
+
+/// Ordered off-capture finalizer worker for `DictationFinalBackend::Transcribe`.
+/// Keeps microphone draining and recovery WAV writes completely non-blocking
+/// even across cold worker loads, streaming finalization, or retries (Astra P0-1).
+#[cfg(all(feature = "whisper", feature = "engine-transcribe"))]
+struct TranscribeFinalizer {
+    job_tx: Option<std::sync::mpsc::Sender<FinalizeJob>>,
+    reply_rx: std::sync::mpsc::Receiver<FinalizeReply>,
+    join: Option<std::thread::JoinHandle<()>>,
+    in_flight: usize,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(feature = "whisper", feature = "engine-transcribe"))]
+impl TranscribeFinalizer {
+    fn spawn(config: Config, text_mode: DictationTextMode) -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<FinalizeJob>();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<FinalizeReply>();
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancel_flag);
+        let join = std::thread::Builder::new()
+            .name("minutes-dictation-transcribe-finalizer".into())
+            .spawn(move || {
+                let mut latch = crate::transcribe_worker::SessionCrashLatch::default();
+                while let Ok(job) = job_rx.recv() {
+                    if job.cancelled || cancel_worker.load(Ordering::SeqCst) {
+                        if let Some(pump) = job.stream_pump {
+                            pump.cancel();
+                        }
+                        let _ = reply_tx.send(FinalizeReply::Outcome(UtteranceOutcome::Cancelled));
+                        continue;
+                    }
+                    let mut transcribe_err: Option<String> = None;
+                    if let Some(pump) = job.stream_pump {
+                        let resolved_id = pump.resolved_model_id().to_string();
+                        match pump.finalize(cancel_worker.load(Ordering::SeqCst), &mut latch) {
+                            Ok(update) => {
+                                if cancel_worker.load(Ordering::SeqCst) {
+                                    let _ = reply_tx
+                                        .send(FinalizeReply::Outcome(UtteranceOutcome::Cancelled));
+                                    continue;
+                                }
+                                let text = update.full_text.trim().to_string();
+                                let outcome = if !text.is_empty() {
+                                    UtteranceOutcome::Complete(FinalizedDictation {
+                                        transcript: StreamingResult {
+                                            text,
+                                            is_final: true,
+                                            duration_secs: job.duration_secs,
+                                        },
+                                        backend: DictationFinalBackend::Transcribe,
+                                        resolved_model_id: Some(resolved_id),
+                                    })
+                                } else {
+                                    UtteranceOutcome::NoSpeech
+                                };
+                                let _ = reply_tx.send(FinalizeReply::Outcome(outcome));
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "transcribe streaming finalize failed; attempting complete-audio fallback"
+                                );
+                                transcribe_err = Some(err.to_string());
+                            }
+                        }
+                    }
+
+                    if transcribe_err.is_none() && latch.allows_worker() {
+                        match crate::dictation_transcribe::decode_utterance_with_transcribe_offline(
+                            &job.samples,
+                            &config,
+                            text_mode,
+                            crate::transcribe_worker::AudioTrustBoundary::Standard,
+                            &mut latch,
+                        ) {
+                            Ok(Some((text, resolved_id))) => {
+                                let _ = reply_tx.send(FinalizeReply::Outcome(
+                                    UtteranceOutcome::Complete(FinalizedDictation {
+                                        transcript: StreamingResult {
+                                            text,
+                                            is_final: true,
+                                            duration_secs: job.duration_secs,
+                                        },
+                                        backend: DictationFinalBackend::Transcribe,
+                                        resolved_model_id: Some(resolved_id),
+                                    }),
+                                ));
+                                continue;
+                            }
+                            Ok(None) => {
+                                let _ = reply_tx
+                                    .send(FinalizeReply::Outcome(UtteranceOutcome::NoSpeech));
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "transcribe warm-offline decode failed; deferring Whisper fallback"
+                                );
+                                transcribe_err = Some(err.to_string());
+                            }
+                        }
+                    }
+
+                    let _ = reply_tx.send(FinalizeReply::NeedsWhisperFallback {
+                        samples: job.samples,
+                        transcribe_err,
+                    });
+                }
+            })
+            .ok();
+        Self {
+            job_tx: Some(job_tx),
+            reply_rx,
+            join,
+            in_flight: 0,
+            cancel_flag,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        samples: Vec<f32>,
+        duration_secs: f64,
+        stream_pump: Option<crate::dictation_transcribe::StreamingUtterancePump>,
+        delivery_gate: &cancellation::SessionDeliveryGate,
+    ) {
+        if let Some(tx) = self.job_tx.as_ref() {
+            if tx
+                .send(FinalizeJob {
+                    samples,
+                    duration_secs,
+                    stream_pump,
+                    cancelled: delivery_gate.is_cancelled(),
+                })
+                .is_ok()
+            {
+                self.in_flight = self.in_flight.saturating_add(1);
+            }
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    fn cancel(mut self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.job_tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(all(feature = "whisper", feature = "engine-transcribe"))]
+#[allow(clippy::too_many_arguments)]
+fn drain_transcribe_finalizer<F, G>(
+    mut finalizer: TranscribeFinalizer,
+    config: &Config,
+    options: &DictationRunOptions,
+    whisper_ctx: Option<&whisper_rs::WhisperContext>,
+    delivery_gate: &cancellation::SessionDeliveryGate,
+    completeness: &mut SessionCompleteness,
+    accumulated_results: &mut Vec<DictationResult>,
+    on_event: &mut F,
+    on_result: &mut G,
+) where
+    F: FnMut(DictationEvent),
+    G: FnMut(DictationResult),
+{
+    finalizer.job_tx.take();
+    while let Ok(reply) = finalizer.reply_rx.recv() {
+        if delivery_gate.is_cancelled() {
+            finalizer.cancel_flag.store(true, Ordering::SeqCst);
+            continue;
+        }
+        let outcome = match reply {
+            FinalizeReply::Outcome(outcome) => outcome,
+            FinalizeReply::NeedsWhisperFallback {
+                samples,
+                transcribe_err,
+            } => {
+                if let Some(ctx) = whisper_ctx {
+                    let mut fallback = StreamingWhisper::from_complete_audio(
+                        config.transcription.language.clone(),
+                        &samples,
+                    );
+                    if let Some(transcript) = fallback.finalize(ctx) {
+                        UtteranceOutcome::Complete(FinalizedDictation::new(
+                            transcript,
+                            DictationFinalBackend::Whisper,
+                        ))
+                    } else {
+                        UtteranceOutcome::RecoverableFailure(transcribe_err.unwrap_or_else(|| {
+                            "transcribe worker unavailable and Whisper fallback returned empty"
+                                .into()
+                        }))
+                    }
+                } else {
+                    UtteranceOutcome::RecoverableFailure(transcribe_err.unwrap_or_else(|| {
+                        "transcribe worker unavailable and no Whisper fallback".into()
+                    }))
+                }
+            }
+        };
+        if record_and_handle_outcome(
+            outcome,
+            config,
+            options,
+            completeness,
+            accumulated_results,
+            on_event,
+            on_result,
+        ) {
+            on_event(DictationEvent::Success);
+        }
+    }
+    if let Some(join) = finalizer.join.take() {
+        let _ = join.join();
+    }
+}
+
+#[cfg(feature = "whisper")]
+#[allow(clippy::too_many_arguments)]
+fn finalize_active_utterance(
+    config: &Config,
+    options: &DictationRunOptions,
+    final_backend: DictationFinalBackend,
+    apple_session: &AppleSpeechSession,
+    utterance_audio: &UtteranceAudio,
+    streaming: &mut StreamingWhisper,
+    whisper_ctx: Option<&whisper_rs::WhisperContext>,
+    delivery_gate: &cancellation::SessionDeliveryGate,
+    #[cfg(feature = "engine-transcribe")] stream_pump: Option<
+        crate::dictation_transcribe::StreamingUtterancePump,
+    >,
+    #[cfg(feature = "engine-transcribe")]
+    transcribe_latch: &mut crate::transcribe_worker::SessionCrashLatch,
+) -> UtteranceOutcome<FinalizedDictation> {
+    if delivery_gate.is_cancelled() {
+        #[cfg(feature = "engine-transcribe")]
+        if let Some(pump) = stream_pump {
+            pump.cancel();
+        }
+        return UtteranceOutcome::Cancelled;
+    }
+
+    #[cfg(feature = "engine-transcribe")]
+    if final_backend == DictationFinalBackend::Transcribe {
+        let mut transcribe_err: Option<String> = None;
+        if let Some(pump) = stream_pump {
+            let resolved_id = pump.resolved_model_id().to_string();
+            match pump.finalize(delivery_gate.is_cancelled(), transcribe_latch) {
+                Ok(update) => {
+                    if delivery_gate.is_cancelled() {
+                        return UtteranceOutcome::Cancelled;
+                    }
+                    let text = update.full_text.trim().to_string();
+                    if !text.is_empty() {
+                        return UtteranceOutcome::Complete(FinalizedDictation {
+                            transcript: StreamingResult {
+                                text,
+                                is_final: true,
+                                duration_secs: utterance_audio.duration_secs(),
+                            },
+                            backend: DictationFinalBackend::Transcribe,
+                            resolved_model_id: Some(resolved_id),
+                        });
+                    }
+                    return UtteranceOutcome::NoSpeech;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "transcribe streaming finalize failed; attempting complete-audio fallback"
+                    );
+                    transcribe_err = Some(err.to_string());
+                }
+            }
+        }
+
+        // Warm-offline mode OR fallback after streaming pump saturation/failure.
+        if transcribe_err.is_none() && transcribe_latch.allows_worker() {
+            match crate::dictation_transcribe::decode_utterance_with_transcribe_offline(
+                utterance_audio.samples(),
+                config,
+                options.text_mode,
+                crate::transcribe_worker::AudioTrustBoundary::Standard,
+                transcribe_latch,
+            ) {
+                Ok(Some((text, resolved_id))) => {
+                    if delivery_gate.is_cancelled() {
+                        return UtteranceOutcome::Cancelled;
+                    }
+                    return UtteranceOutcome::Complete(FinalizedDictation {
+                        transcript: StreamingResult {
+                            text,
+                            is_final: true,
+                            duration_secs: utterance_audio.duration_secs(),
+                        },
+                        backend: DictationFinalBackend::Transcribe,
+                        resolved_model_id: Some(resolved_id),
+                    });
+                }
+                Ok(None) => return UtteranceOutcome::NoSpeech,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "transcribe warm-offline decode failed; attempting Whisper fallback"
+                    );
+                    transcribe_err = Some(err.to_string());
+                }
+            }
+        }
+
+        // Deferred Whisper fallback uses complete retained UtteranceAudio
+        // (never an empty streaming.audio_buffer, Astra P1-10).
+        if let Some(ctx) = whisper_ctx {
+            let mut fallback = StreamingWhisper::from_complete_audio(
+                config.transcription.language.clone(),
+                utterance_audio.samples(),
+            );
+            if let Some(transcript) = fallback.finalize(ctx) {
+                if delivery_gate.is_cancelled() {
+                    return UtteranceOutcome::Cancelled;
+                }
+                return UtteranceOutcome::Complete(FinalizedDictation::new(
+                    transcript,
+                    DictationFinalBackend::Whisper,
+                ));
+            }
+        }
+        if delivery_gate.is_cancelled() {
+            return UtteranceOutcome::Cancelled;
+        }
+        return UtteranceOutcome::RecoverableFailure(
+            transcribe_err
+                .unwrap_or_else(|| "transcribe worker unavailable and no Whisper fallback".into()),
+        );
+    }
+
+    let _ = options;
+    let outcome = cancellation::decode_unless_cancelled(options.cancel_flag.as_deref(), || {
+        finalize_dictation_transcription(
+            config,
+            final_backend,
+            apple_session,
+            utterance_audio.samples(),
+            streaming,
+            whisper_ctx,
+        )
+    });
+    match outcome {
+        None => UtteranceOutcome::Cancelled,
+        Some(Some(finalized)) => UtteranceOutcome::Complete(finalized),
+        Some(None) => UtteranceOutcome::NoSpeech,
+    }
+}
+
+#[cfg(feature = "whisper")]
+fn record_and_handle_outcome<F, G>(
+    outcome: UtteranceOutcome<FinalizedDictation>,
+    config: &Config,
+    options: &DictationRunOptions,
+    completeness: &mut SessionCompleteness,
+    accumulated_results: &mut Vec<DictationResult>,
+    on_event: &mut F,
+    on_result: &mut G,
+) -> bool
+where
+    F: FnMut(DictationEvent),
+    G: FnMut(DictationResult),
+{
+    completeness.record_outcome(&outcome);
+    match outcome {
+        UtteranceOutcome::Complete(finalized) => {
+            handle_utterance_with_resolved(
+                &finalized.transcript.text,
+                finalized.transcript.duration_secs,
+                finalized.backend,
+                finalized.resolved_model_id.as_deref(),
+                config,
+                options.text_mode,
+                accumulated_results,
+                on_result,
+            );
+            true
+        }
+        UtteranceOutcome::RecoverableFailure(reason) => {
+            tracing::warn!(reason = %reason, "utterance failed without fallback; blocking incomplete auto-delivery");
+            on_event(DictationEvent::Error);
+            false
+        }
+        UtteranceOutcome::NoSpeech | UtteranceOutcome::Cancelled => false,
+    }
+}
+
 #[cfg(feature = "whisper")]
 fn finalize_dictation_transcription(
     _config: &Config,
@@ -1265,10 +2173,10 @@ fn finalize_dictation_transcription(
         match transcribe_utterance_with_apple_speech(_final_utterance_samples, _config) {
             Ok(Some(transcript)) => {
                 apple_session.record_success();
-                return Some(FinalizedDictation {
+                return Some(FinalizedDictation::new(
                     transcript,
-                    backend: DictationFinalBackend::AppleSpeech,
-                });
+                    DictationFinalBackend::AppleSpeech,
+                ));
             }
             // Empty result (e.g. sub-1s blip): not a failure, so don't latch the
             // session off Apple Speech; just yield nothing for this utterance.
@@ -1293,10 +2201,10 @@ fn finalize_dictation_transcription(
         log_sherpa_dictation_outcome(&outcome, _final_utterance_samples.len(), started);
         match outcome {
             Ok(Some(transcript)) => {
-                return Some(FinalizedDictation {
+                return Some(FinalizedDictation::new(
                     transcript,
-                    backend: DictationFinalBackend::Sherpa,
-                });
+                    DictationFinalBackend::Sherpa,
+                ));
             }
             Ok(None) => {}
             Err(error) => {
@@ -1312,10 +2220,10 @@ fn finalize_dictation_transcription(
     if _final_backend == DictationFinalBackend::Parakeet {
         match transcribe_utterance_with_parakeet(_final_utterance_samples, _config) {
             Ok(Some(transcript)) => {
-                return Some(FinalizedDictation {
+                return Some(FinalizedDictation::new(
                     transcript,
-                    backend: DictationFinalBackend::Parakeet,
-                });
+                    DictationFinalBackend::Parakeet,
+                ));
             }
             Ok(None) => {}
             Err(error) => {
@@ -1329,10 +2237,7 @@ fn finalize_dictation_transcription(
 
     whisper_ctx
         .and_then(|context| streaming.finalize(context))
-        .map(|transcript| FinalizedDictation {
-            transcript,
-            backend: DictationFinalBackend::Whisper,
-        })
+        .map(|transcript| FinalizedDictation::new(transcript, DictationFinalBackend::Whisper))
 }
 
 #[cfg(target_os = "macos")]
@@ -1707,6 +2612,36 @@ pub fn reprocess_recovery_audio_with_mode(
         backend = DictationFinalBackend::Whisper;
     }
 
+    // Reprocess via isolated persistent transcribe worker (bounded WAV reads,
+    // independent of engine-sherpa; Astra P0-4, P1-9).
+    #[cfg(feature = "engine-transcribe")]
+    if backend == DictationFinalBackend::Transcribe {
+        match crate::dictation_transcribe::decode_recovery_wav_with_transcribe(
+            &audio_path,
+            config,
+            text_mode,
+        ) {
+            Ok(Some((text, dur, resolved_id))) => {
+                if let Some(result) = prepare_result_with_resolved(
+                    &text,
+                    dur,
+                    backend,
+                    Some(&resolved_id),
+                    config,
+                    text_mode,
+                ) {
+                    return Ok(result);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "transcribe worker could not reprocess recovery audio; using whisper"
+            ),
+        }
+        backend = DictationFinalBackend::Whisper;
+    }
+
     let mut transcription_config = config.clone();
     match backend {
         DictationFinalBackend::Parakeet => {
@@ -1714,7 +2649,8 @@ pub fn reprocess_recovery_audio_with_mode(
         }
         DictationFinalBackend::Whisper
         | DictationFinalBackend::AppleSpeech
-        | DictationFinalBackend::Sherpa => {
+        | DictationFinalBackend::Sherpa
+        | DictationFinalBackend::Transcribe => {
             // Apple Speech's private-audio transport remains gated; its
             // retained preference already resolves through sealed Whisper.
             transcription_config.transcription.engine = "whisper".into();
@@ -1741,6 +2677,7 @@ pub fn reprocess_recovery_audio_with_mode(
 /// Decode is blocking. Escape during that work must win before any per-phrase
 /// output or combined-session output can be written. All live decode paths use
 /// this helper; no microphone or model is needed to test the output boundary.
+#[cfg(test)]
 fn decode_and_handle_utterance<D, G>(
     config: &Config,
     options: &DictationRunOptions,
@@ -1769,6 +2706,7 @@ where
     true
 }
 
+#[cfg(test)]
 fn handle_utterance<G>(
     text: &str,
     duration_secs: f64,
@@ -1780,7 +2718,39 @@ fn handle_utterance<G>(
 ) where
     G: FnMut(DictationResult),
 {
-    let Some(result) = prepare_result(text, duration_secs, backend, config, text_mode) else {
+    handle_utterance_with_resolved(
+        text,
+        duration_secs,
+        backend,
+        None,
+        config,
+        text_mode,
+        accumulated_results,
+        on_result,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_utterance_with_resolved<G>(
+    text: &str,
+    duration_secs: f64,
+    backend: DictationFinalBackend,
+    resolved_model_id: Option<&str>,
+    config: &Config,
+    text_mode: DictationTextMode,
+    accumulated_results: &mut Vec<DictationResult>,
+    on_result: &mut G,
+) where
+    G: FnMut(DictationResult),
+{
+    let Some(result) = prepare_result_with_resolved(
+        text,
+        duration_secs,
+        backend,
+        resolved_model_id,
+        config,
+        text_mode,
+    ) else {
         return;
     };
 
@@ -1806,6 +2776,7 @@ fn handle_utterance<G>(
     }
 }
 
+#[cfg(test)]
 fn flush_accumulated_results<F, G>(
     config: &Config,
     options: &DictationRunOptions,
@@ -1816,11 +2787,52 @@ fn flush_accumulated_results<F, G>(
     F: FnMut(DictationEvent),
     G: FnMut(DictationResult),
 {
-    if cancellation::requested(options.cancel_flag.as_deref()) {
+    let gate = cancellation::SessionDeliveryGate::new(options.cancel_flag.clone());
+    let completeness = SessionCompleteness::new();
+    flush_accumulated_results_gated(
+        config,
+        options,
+        &gate,
+        &completeness,
+        accumulated_results,
+        on_event,
+        on_result,
+    );
+}
+
+fn flush_accumulated_results_gated<F, G>(
+    config: &Config,
+    _options: &DictationRunOptions,
+    delivery_gate: &cancellation::SessionDeliveryGate,
+    completeness: &SessionCompleteness,
+    accumulated_results: &mut Vec<DictationResult>,
+    on_event: &mut F,
+    on_result: &mut G,
+) where
+    F: FnMut(DictationEvent),
+    G: FnMut(DictationResult),
+{
+    if delivery_gate.is_cancelled() {
         discard_accumulated_results(accumulated_results);
         return;
     }
     if !config.dictation.accumulate || accumulated_results.is_empty() {
+        return;
+    }
+    // Block automatic combined paste whenever any speech-bearing utterance in
+    // this session failed without fallback (RFC 0011 Section 5.2, Astra P0-3).
+    if !completeness.allows_automatic_delivery() {
+        tracing::warn!(
+            failures = completeness.unresolved_failures().len(),
+            "suppressing automatic combined delivery due to unresolved utterance failure"
+        );
+        on_event(DictationEvent::Error);
+        discard_accumulated_results(accumulated_results);
+        return;
+    }
+    // Atomic cancellation-vs-commit boundary (RFC 0011 Section 5.2, Astra P0-2).
+    if !delivery_gate.mark_ready_to_commit() || !delivery_gate.try_begin_commit() {
+        discard_accumulated_results(accumulated_results);
         return;
     }
 
@@ -1832,6 +2844,7 @@ fn flush_accumulated_results<F, G>(
         }
         enqueue_hook(hook);
     }
+    delivery_gate.mark_delivered();
     accumulated_results.clear();
 }
 
@@ -1855,23 +2868,48 @@ fn prepare_result(
     config: &Config,
     text_mode: DictationTextMode,
 ) -> Option<DictationResult> {
+    prepare_result_with_resolved(text, duration_secs, backend, None, config, text_mode)
+}
+
+fn prepare_result_with_resolved(
+    text: &str,
+    duration_secs: f64,
+    backend: DictationFinalBackend,
+    resolved_model_id: Option<&str>,
+    config: &Config,
+    text_mode: DictationTextMode,
+) -> Option<DictationResult> {
     let raw_text = text.trim().to_string();
     if raw_text.is_empty() {
         return None;
     }
 
-    // Polish the raw ASR output (capitalization, fillers, optional vocab/punctuation)
+    // Apply Parakeet currency spacing AFTER capturing verbatim `raw_text` so
+    // `DictationResult.raw_text` always reflects un-modified model output
+    // (RFC 0011 Section 6, Astra P2-2).
+    let normalized_for_cleanup = if matches!(
+        backend,
+        DictationFinalBackend::Parakeet
+            | DictationFinalBackend::Sherpa
+            | DictationFinalBackend::Transcribe
+    ) {
+        space_before_currency(&raw_text)
+    } else {
+        raw_text.clone()
+    };
+
+    // Polish the ASR output (capitalization, fillers, optional vocab/punctuation)
     // before it reaches the clipboard/file/daily-note. `raw_text` keeps the original.
     // If cleanup empties the text (e.g. an all-filler utterance), fall back to the raw
     // text rather than silently dropping content the user actually spoke.
     let cleanup_options = build_cleanup_options(config, text_mode);
     let cleaned = if config.dictation.accumulate {
-        crate::dictation_cleanup::clean_without_repairs(&raw_text, &cleanup_options)
+        crate::dictation_cleanup::clean_without_repairs(&normalized_for_cleanup, &cleanup_options)
     } else {
-        clean_dictation_text(&raw_text, &cleanup_options)
+        clean_dictation_text(&normalized_for_cleanup, &cleanup_options)
     };
     let text = if cleaned.is_empty() {
-        raw_text.clone()
+        normalized_for_cleanup
     } else {
         cleaned
     };
@@ -1882,7 +2920,8 @@ fn prepare_result(
         "dictation utterance finalized"
     );
 
-    let (engine_id, engine_descriptor_version) = backend.provenance(config);
+    let (engine_id, engine_descriptor_version) =
+        backend.provenance_with_resolved(config, resolved_model_id);
     Some(DictationResult {
         raw_text,
         text,
@@ -2554,6 +3593,7 @@ mod tests {
                 duration_secs: 1.0,
             },
             backend: DictationFinalBackend::Whisper,
+            resolved_model_id: None,
         }
     }
 
@@ -3496,5 +4536,157 @@ mod tests {
         } else {
             std::env::remove_var("USERPROFILE");
         }
+    }
+
+    #[test]
+    fn transcribe_preflight_reports_missing_model_without_spawning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dictation.backend = "transcribe".into();
+        config.transcription.model_path = tmp.path().to_path_buf();
+        let err = preflight_model(&config).unwrap_err();
+        if !cfg!(feature = "engine-transcribe") {
+            assert!(matches!(
+                err,
+                DictationEvent::ModelMissing { setup_command, .. }
+                    if setup_command.contains("engine-transcribe")
+            ));
+        } else if !crate::dictation_transcribe::transcribe_plugin_present() {
+            assert!(matches!(
+                err,
+                DictationEvent::ModelMissing { setup_command, .. }
+                    if setup_command.contains("minutes-transcribe-plugin")
+            ));
+        } else {
+            assert!(matches!(
+                err,
+                DictationEvent::ModelMissing { setup_command, .. }
+                    if setup_command == "minutes setup --transcribe-dictation"
+            ));
+        }
+    }
+
+    #[test]
+    fn mid_utterance_recording_yield_suppresses_partial_paste() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        config.dictation.accumulate = true;
+        let gate = cancellation::SessionDeliveryGate::new(None);
+        let mut completeness = SessionCompleteness::new();
+        let mut accumulated = vec![DictationResult {
+            text: "utterance A".into(),
+            raw_text: "utterance A".into(),
+            pre_command_text: None,
+            commands_applied: Vec::new(),
+            text_mode: DictationTextMode::Unknown,
+            duration_secs: 2.0,
+            engine_id: "test".into(),
+            engine_descriptor_version: None,
+            destination: "clipboard".into(),
+            file_path: None,
+            daily_note_appended: false,
+            clipboard_write: None,
+        }];
+        // Recording started while utterance B was active.
+        completeness.record_outcome(&UtteranceOutcome::<()>::RecoverableFailure(
+            "recording started mid-utterance".into(),
+        ));
+        let mut events = Vec::new();
+        let mut results = Vec::new();
+        flush_accumulated_results_gated(
+            &config,
+            &DictationRunOptions::default(),
+            &gate,
+            &completeness,
+            &mut accumulated,
+            &mut |e| events.push(e),
+            &mut |r| results.push(r),
+        );
+        assert!(
+            results.is_empty(),
+            "must never paste incomplete utterance A"
+        );
+        assert!(events.iter().any(|e| matches!(e, DictationEvent::Error)));
+    }
+
+    #[test]
+    fn auto_dictation_never_selects_transcribe_in_phase_1_5() {
+        let mut config = Config::default();
+        config.dictation.backend = "auto".into();
+        assert_ne!(
+            dictation_final_backend(&config),
+            DictationFinalBackend::Transcribe
+        );
+    }
+
+    #[test]
+    fn failed_middle_utterance_blocks_combined_paste() {
+        let mut config = Config::default();
+        config.dictation.accumulate = true;
+        config.dictation.destination = "clipboard".into();
+        let options = DictationRunOptions::default();
+        let gate = cancellation::SessionDeliveryGate::new(None);
+        let mut completeness = SessionCompleteness::new();
+        let mut acc = Vec::new();
+        let mut events = Vec::new();
+        let mut delivered = Vec::new();
+
+        handle_utterance(
+            "first sentence",
+            1.0,
+            DictationFinalBackend::Transcribe,
+            &config,
+            DictationTextMode::Unknown,
+            &mut acc,
+            &mut |r| delivered.push(r),
+        );
+        completeness.record_outcome(&UtteranceOutcome::<FinalizedDictation>::RecoverableFailure(
+            "worker crashed mid-utterance".into(),
+        ));
+        handle_utterance(
+            "third sentence",
+            1.0,
+            DictationFinalBackend::Transcribe,
+            &config,
+            DictationTextMode::Unknown,
+            &mut acc,
+            &mut |r| delivered.push(r),
+        );
+
+        flush_accumulated_results_gated(
+            &config,
+            &options,
+            &gate,
+            &completeness,
+            &mut acc,
+            &mut |e| events.push(e),
+            &mut |r| delivered.push(r),
+        );
+
+        assert!(delivered.is_empty(), "must not paste incomplete A+C output");
+        assert!(events.contains(&DictationEvent::Error));
+        assert!(acc.is_empty());
+    }
+
+    #[test]
+    fn prepare_result_preserves_verbatim_raw_text_before_currency_spacing() {
+        let mut config = Config::default();
+        config.dictation.cleanup_engine = "none".into();
+        let result = prepare_result_with_resolved(
+            "write off$300,000",
+            1.5,
+            DictationFinalBackend::Transcribe,
+            Some("parakeet-unified-en-0.6b-q8_0"),
+            &config,
+            DictationTextMode::Unknown,
+        )
+        .unwrap();
+        assert_eq!(result.raw_text, "write off$300,000");
+        assert_eq!(result.text, "write off $300,000");
+        assert_eq!(result.engine_id, "transcribe:parakeet-unified-en-0.6b-q8_0");
+        assert_eq!(
+            result.engine_descriptor_version.as_deref(),
+            Some("parakeet-unified-en-0.6b-q8_0")
+        );
     }
 }

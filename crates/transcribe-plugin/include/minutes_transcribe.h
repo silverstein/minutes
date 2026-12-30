@@ -141,6 +141,88 @@ char *minutes_transcribe_run_pcm(void *engine,
                                  char *err_buf,
                                  size_t err_len);
 
+/*
+ * Optional Streaming Extension ABI (RFC 0011 Section 3).
+ *
+ * Preserves binary compatibility with MINUTES_TRANSCRIBE_ABI_VERSION == 1:
+ * hosts that only need offline transcription continue using the 10 base symbols
+ * unchanged. Hosts wanting streaming dictation dynamically probe
+ * `minutes_transcribe_stream_abi_version()` and require it to equal
+ * MINUTES_TRANSCRIBE_STREAM_ABI_VERSION before resolving the four stream
+ * symbols below.
+ *
+ * Ownership & lifecycle rules:
+ * - Each admitted stream runs inside an owning plugin actor thread that holds
+ *   its native Session and Stream as stack locals (no self-reference).
+ * - `op_id` MUST be non-zero and strictly greater than every `op_id` previously
+ *   admitted on `engine`.
+ * - At most one offline op or stream may be active per `model_id` at a time.
+ * - Pre-native PCM validation failures on `stream_feed` leave the stream active.
+ *   Native terminal failures, `stream_finalize`, and `stream_reset` retire the
+ *   `stream_id` and release the model lease with an owner-`op_id` check.
+ * - `stream_feed` accepts 1..64000 finite f32 samples in [-1.0, 1.0]
+ *   (256000 bytes / exactly 250 KiB max per feed).
+ * - Returned JSON strings use `schema_version = 1` and native 4-state lifecycle
+ *   values ("idle", "active", "finished", "failed"). Caller frees every
+ *   non-NULL return via `minutes_transcribe_free_string`.
+ * - `stream_finalize` drops the Stream borrow before reading
+ *   `session.was_truncated()` so silent truncation cannot slip through.
+ */
+#define MINUTES_TRANSCRIBE_STREAM_ABI_VERSION 1u
+
+/* Report the optional streaming extension ABI version. */
+uint32_t minutes_transcribe_stream_abi_version(void);
+
+/*
+ * Begin a streaming session on `model_id` with engine-monotonic `op_id`.
+ * `options_json` is a JSON object:
+ *   {
+ *     "preset": "70-2-2",
+ *     "language": "en",
+ *     "commit_policy": "auto",
+ *     "max_audio_samples": 2880000,
+ *     "vocabulary": ["canonical term"]
+ *   }
+ * Returns a non-zero `stream_id` on success, or 0 on error (no stream ID is
+ * published and admission is released immediately on begin failure).
+ */
+uint64_t minutes_transcribe_stream_begin(void *engine,
+                                         uint64_t model_id,
+                                         uint64_t op_id,
+                                         const char *options_json,
+                                         char *err_buf,
+                                         size_t err_len);
+
+/*
+ * Feed 1..64000 samples of 16 kHz mono float32 PCM in [-1.0, 1.0] to
+ * `stream_id`. Returns a newly allocated UTF-8 JSON envelope (`schema_version = 1`)
+ * on success, or NULL on error.
+ */
+char *minutes_transcribe_stream_feed(void *engine,
+                                     uint64_t stream_id,
+                                     const float *samples,
+                                     size_t n_samples,
+                                     char *err_buf,
+                                     size_t err_len);
+
+/*
+ * Flush buffered audio, drop the native stream borrow, inspect
+ * `session.was_truncated()`, retire `stream_id`, release the model lease, and
+ * return a newly allocated UTF-8 JSON envelope (`schema_version = 1`) or NULL.
+ */
+char *minutes_transcribe_stream_finalize(void *engine,
+                                         uint64_t stream_id,
+                                         char *err_buf,
+                                         size_t err_len);
+
+/*
+ * Signal cancellation, retire `stream_id`, join its owning actor thread, and
+ * release the model lease if still owned by this stream's `op_id`.
+ * Returns 0 if an active stream was reset, 1 if stale/unknown (safe no-op),
+ * or negative on invalid arguments/panic.
+ */
+int32_t minutes_transcribe_stream_reset(void *engine, uint64_t stream_id);
+
 #ifdef __cplusplus
 }
 #endif

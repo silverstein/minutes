@@ -77,6 +77,7 @@ jobs:
               - 'crates/sherpa-plugin/**'
               # Excluded from the workspace (isolated transcribe.cpp cdylib).
               - 'crates/transcribe-plugin/**'
+              - 'crates/tinyasr-worker/**'
               # Also excluded from the workspace (it compiles a pinned llama.cpp).
               - 'crates/embed-worker/**'
               - 'crates/archive-convert/**'

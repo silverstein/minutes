@@ -272,6 +272,24 @@ fn detect_engine_fallback_warning(
             )),
         });
     }
+    if filter_stats.tinyasr_fell_back_to_whisper {
+        let model = whisper_model_suffix(config);
+        let detail = filter_stats
+            .engine_provenance
+            .as_ref()
+            .and_then(|p| p.fallback_reason.as_deref())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        return Some(ProcessingWarning {
+            retry_at: None,
+            step: "transcribe".to_string(),
+            reason: "engine_fallback".to_string(),
+            timeout_secs: None,
+            message: Some(format!(
+                "TinyASR could not complete transcription{detail}. Whisper transcribed some or all of the audio{model}."
+            )),
+        });
+    }
     if config.transcription.engine.eq_ignore_ascii_case("auto") {
         let resolution = crate::transcribe::auto_transcription_engine_resolution(config);
         return detect_engine_fallback_warning_with(
@@ -305,6 +323,8 @@ fn detect_engine_fallback_warning_with(
         crate::transcribe::sherpa_unavailable_reason(config)
     } else if requested.eq_ignore_ascii_case("transcribe") {
         crate::transcribe::transcribe_unavailable_reason(config)
+    } else if requested.eq_ignore_ascii_case("tinyasr") {
+        crate::transcribe::tinyasr_unavailable_reason(config)
     } else if requested.eq_ignore_ascii_case("auto") {
         // `auto` is a resolution strategy, not an engine that can be absent, so
         // "it is unavailable in this build" asserted something untrue and
@@ -10677,6 +10697,30 @@ exit 1
         );
         assert!(message.contains("worker timed out"), "{message}");
         assert!(message.contains("`large-v3`"), "{message}");
+    }
+
+    #[test]
+    fn engine_fallback_warning_reports_whisper_after_tinyasr_dispatch_fails() {
+        let mut config = Config::default();
+        config.transcription.engine = "tinyasr".into();
+        config.transcription.model = "small".into();
+        let stats = crate::transcribe::FilterStats {
+            tinyasr_fell_back_to_whisper: true,
+            engine_provenance: Some(crate::transcribe::EngineProvenance {
+                requested_engine: "tinyasr".into(),
+                actual_engine: "whisper".into(),
+                model_id: Some("small".into()),
+                fallback_reason: Some("worker exited unexpectedly".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let warning = detect_engine_fallback_warning(&config, &stats).unwrap();
+        assert_eq!(warning.reason, "engine_fallback");
+        let message = warning.message.unwrap();
+        assert!(message.contains("TinyASR could not complete"), "{message}");
+        assert!(message.contains("worker exited unexpectedly"), "{message}");
+        assert!(message.contains("`small`"), "{message}");
     }
 
     #[test]

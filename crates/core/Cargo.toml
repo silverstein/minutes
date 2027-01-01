@@ -53,6 +53,12 @@ engine-sherpa = ["dep:libloading", "whisper"]
 # Implies `whisper` so missing plugin/model or worker failure degrades honestly
 # to Whisper rather than returning a diagnostic placeholder.
 engine-transcribe = ["dep:libloading", "whisper"]
+# Opt-in pure-Rust TinyASR speech engine (RFC 0012, off by default).
+# Runs crates/tinyasr-worker inside a supervised child process so panics or
+# corrupt packs cannot affect capture and minutes-core stays crates.io-publishable.
+# Implies `whisper` so missing worker/pack or worker failure degrades honestly
+# to Whisper rather than returning a diagnostic placeholder.
+engine-tinyasr = ["whisper"]
 # Voice Live: push-to-talk spoken assistant over a realtime speech model (RFC 0007).
 # Implies `streaming` for the 16 kHz mic stream. Blocking WebSocket (tungstenite +
 # rustls) so core stays tokio-free. Off by default: it is a cloud provider.
@@ -100,6 +106,7 @@ rusqlite = { workspace = true }
 sys-locale = { workspace = true }
 tempfile = "3"
 sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 cap-std = { workspace = true }
 chacha20poly1305 = "0.10.1"
 zeroize = "1"

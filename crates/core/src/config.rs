@@ -283,6 +283,7 @@ impl Default for VoiceConfig {
 pub struct TranscriptionConfig {
     /// Transcription engine preference: "auto" (default), "whisper", "sherpa",
     /// "transcribe" (opt-in supervised transcribe.cpp GGUF plugin, RFC 0010),
+    /// "tinyasr" (opt-in pure-Rust supervised TinyASR worker, RFC 0012),
     /// "parakeet", "apple-speech", or "openai-compatible" (remote batch only).
     /// Auto selects sherpa Parakeet v3 only on
     /// Apple Silicon when the engine is compiled and the model is installed;
@@ -391,6 +392,10 @@ pub struct TranscriptionConfig {
     /// `"auto"` (default: GPU where supported with CPU fallback), `"metal"`, or `"cpu"`.
     #[serde(default = "default_transcribe_backend")]
     pub transcribe_backend: String,
+    /// Curated TinyASR language pack ID for `engine = "tinyasr"` (RFC 0012).
+    /// Default: `"en-es-it-pt"`.
+    #[serde(default = "default_tinyasr_pack")]
+    pub tinyasr_pack: String,
     /// Maximum number of knowledge-graph phrases to pass via `--boost`.
     /// Set to 0 to disable phrase boosting. Default: off until tuned further.
     pub parakeet_boost_limit: usize,
@@ -474,6 +479,10 @@ fn default_transcribe_model() -> String {
 
 fn default_transcribe_backend() -> String {
     crate::transcribe_engine::DEFAULT_TRANSCRIBE_BACKEND.into()
+}
+
+fn default_tinyasr_pack() -> String {
+    crate::tinyasr_engine::DEFAULT_TINYASR_PACK_ID.into()
 }
 
 pub const VALID_PARAKEET_MODELS: &[&str] = &["tdt-ctc-110m", "tdt-600m"];
@@ -1945,6 +1954,7 @@ impl Default for TranscriptionConfig {
             sherpa_model_dir: String::new(),
             transcribe_model: default_transcribe_model(),
             transcribe_backend: default_transcribe_backend(),
+            tinyasr_pack: default_tinyasr_pack(),
             parakeet_boost_limit: 0,
             parakeet_boost_score: 2.0,
             // Reserved for a future supported GPU transport. Current Linux

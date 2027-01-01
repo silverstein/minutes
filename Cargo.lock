@@ -3742,6 +3742,7 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-queue",
  "dirs 7.0.0",
+ "flate2",
  "fs2",
  "getrandom 0.4.4",
  "hound",

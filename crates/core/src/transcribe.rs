@@ -150,6 +150,9 @@ pub struct FilterStats {
     /// Whisper decoded audio after `engine = "transcribe"` could not complete
     /// dispatch (RFC 0010).
     pub transcribe_fell_back_to_whisper: bool,
+    /// Whisper decoded audio after `engine = "tinyasr"` could not complete
+    /// dispatch (RFC 0012).
+    pub tinyasr_fell_back_to_whisper: bool,
     /// Structured provenance recording requested vs. actual engine, model
     /// digest, backend, and fallback reason when applicable.
     pub engine_provenance: Option<EngineProvenance>,
@@ -185,6 +188,14 @@ impl FilterStats {
                 .and_then(|p| p.fallback_reason.as_deref())
                 .unwrap_or("transcribe worker fallback");
             parts.push(format!("transcribe_fell_back_to_whisper: {reason}"));
+        }
+        if self.tinyasr_fell_back_to_whisper {
+            let reason = self
+                .engine_provenance
+                .as_ref()
+                .and_then(|p| p.fallback_reason.as_deref())
+                .unwrap_or("tinyasr worker fallback");
+            parts.push(format!("tinyasr_fell_back_to_whisper: {reason}"));
         }
         if self.silero_found_no_speech {
             parts.push("Silero VAD heard no speech, so whisper did not run".into());
@@ -608,7 +619,10 @@ impl DecodeHints {
         self
     }
 
-    #[cfg_attr(not(feature = "engine-transcribe"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "engine-transcribe", feature = "engine-tinyasr")),
+        allow(dead_code)
+    )]
     pub(crate) fn restricted_audio_authority(&self) -> bool {
         self.restricted_audio_authority
     }
@@ -629,7 +643,14 @@ impl DecodeHints {
     }
 
     #[cfg_attr(
-        all(not(any(feature = "whisper", feature = "engine-sherpa")), not(test)),
+        all(
+            not(any(
+                feature = "whisper",
+                feature = "engine-sherpa",
+                feature = "engine-tinyasr"
+            )),
+            not(test)
+        ),
         allow(dead_code)
     )]
     pub(crate) fn purpose(&self) -> crate::audio_enhance::AudioPurpose {
@@ -656,6 +677,7 @@ impl DecodeHints {
         self.contextual_phrases.clone()
     }
 
+    #[cfg_attr(not(feature = "engine-tinyasr"), allow(dead_code))]
     fn combined_phrases(&self, limit: usize) -> Vec<String> {
         self.priority_phrases
             .iter()
@@ -907,6 +929,12 @@ struct ActiveTranscribeWorker {
     plugin_version: String,
 }
 
+#[cfg(feature = "engine-tinyasr")]
+struct ActiveTinyAsrWorker {
+    worker: crate::tinyasr_worker::SupervisedTinyAsrWorker,
+    pack: &'static crate::tinyasr_engine::TinyAsrPack,
+}
+
 /// Owns model state for one batch operation, never across meetings or configs.
 /// Each plugin decode still creates a fresh stream; only model weights are reused.
 struct BatchTranscriptionSession<'a> {
@@ -920,6 +948,10 @@ struct BatchTranscriptionSession<'a> {
     transcribe: Option<ActiveTranscribeWorker>,
     #[cfg(feature = "engine-transcribe")]
     transcribe_latched_failed: Option<String>,
+    #[cfg(feature = "engine-tinyasr")]
+    tinyasr: Option<ActiveTinyAsrWorker>,
+    #[cfg(feature = "engine-tinyasr")]
+    tinyasr_latched_failed: Option<String>,
 }
 
 impl<'a> BatchTranscriptionSession<'a> {
@@ -935,6 +967,10 @@ impl<'a> BatchTranscriptionSession<'a> {
             transcribe: None,
             #[cfg(feature = "engine-transcribe")]
             transcribe_latched_failed: None,
+            #[cfg(feature = "engine-tinyasr")]
+            tinyasr: None,
+            #[cfg(feature = "engine-tinyasr")]
+            tinyasr_latched_failed: None,
         }
     }
 
@@ -998,6 +1034,18 @@ impl<'a> BatchTranscriptionSession<'a> {
                         backend_used: None,
                         plugin_version: None,
                         fallback_reason: Some(transcribe_unavailable_reason(config).to_string()),
+                        components: Vec::new(),
+                    });
+                } else if requested_engine.eq_ignore_ascii_case("tinyasr") {
+                    result.stats.tinyasr_fell_back_to_whisper = true;
+                    result.stats.engine_provenance = Some(EngineProvenance {
+                        requested_engine: requested_engine.to_string(),
+                        actual_engine: "whisper".to_string(),
+                        model_id: Some(config.transcription.model.clone()),
+                        model_sha256: None,
+                        backend_used: None,
+                        plugin_version: None,
+                        fallback_reason: Some(tinyasr_unavailable_reason(config).to_string()),
                         components: Vec::new(),
                     });
                 }
@@ -1108,6 +1156,70 @@ impl<'a> BatchTranscriptionSession<'a> {
                 });
                 Ok(result)
             }
+            "tinyasr" => {
+                let fallback_reason: String;
+                #[cfg(feature = "engine-tinyasr")]
+                if let Some(ref latched) = self.tinyasr_latched_failed {
+                    fallback_reason = latched.clone();
+                } else if !tinyasr_selectable(config) {
+                    let reason = tinyasr_unavailable_reason(config);
+                    tracing::warn!(
+                        compiled = cfg!(feature = "engine-tinyasr"),
+                        reason,
+                        "engine = \"tinyasr\" selected but unavailable; falling back to whisper"
+                    );
+                    fallback_reason = reason.to_string();
+                } else {
+                    match self.transcribe_with_tinyasr(audio_path, hints) {
+                        Ok(result) => return Ok(result),
+                        Err(TranscribeError::EmptyAudio) => {
+                            return Err(TranscribeError::EmptyAudio)
+                        }
+                        Err(TranscribeError::EmptyTranscript(n)) => {
+                            return Err(TranscribeError::EmptyTranscript(n));
+                        }
+                        Err(TranscribeError::Cancelled(reason)) => {
+                            return Err(TranscribeError::Cancelled(reason));
+                        }
+                        Err(error) => {
+                            if let Some(active) = self.tinyasr.take() {
+                                active.worker.shutdown();
+                            }
+                            let reason = error.to_string();
+                            tracing::warn!(
+                                %error,
+                                "tinyasr supervised worker failed; latching fallback to whisper for remainder of batch"
+                            );
+                            self.tinyasr_latched_failed = Some(reason.clone());
+                            fallback_reason = reason;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "engine-tinyasr"))]
+                {
+                    fallback_reason = tinyasr_unavailable_reason(config).to_string();
+                }
+
+                let mut result =
+                    self.transcribe_whisper_reused(audio_path, hints)
+                        .map_err(|whisper_err| {
+                            TranscribeError::TranscriptionFailed(format!(
+                                "tinyasr failed ({fallback_reason}); Whisper fallback also failed ({whisper_err})"
+                            ))
+                        })?;
+                result.stats.tinyasr_fell_back_to_whisper = true;
+                result.stats.engine_provenance = Some(EngineProvenance {
+                    requested_engine: requested_engine.to_string(),
+                    actual_engine: "whisper".to_string(),
+                    model_id: Some(config.transcription.model.clone()),
+                    model_sha256: None,
+                    backend_used: None,
+                    plugin_version: None,
+                    fallback_reason: Some(fallback_reason),
+                    components: Vec::new(),
+                });
+                Ok(result)
+            }
             "apple-speech" => {
                 tracing::warn!(
                 "apple-speech is experimental and live-transcript-only today — falling back to whisper for batch/default transcription"
@@ -1143,6 +1255,7 @@ pub(crate) fn effective_batch_engine(config: &Config) -> &str {
         // and sherpa always answered "sherpa" no matter what actually ran.
         || (requested.eq_ignore_ascii_case("sherpa") && !sherpa_selectable(config))
         || (requested.eq_ignore_ascii_case("transcribe") && !transcribe_selectable(config))
+        || (requested.eq_ignore_ascii_case("tinyasr") && !tinyasr_selectable(config))
     {
         "whisper"
     } else if requested.eq_ignore_ascii_case("openai-compatible") {
@@ -1278,6 +1391,10 @@ pub fn transcription_engine_resolution(config: &Config) -> TranscriptionEngineRe
         "transcribe: configured and available"
     } else if requested.eq_ignore_ascii_case("transcribe") {
         transcribe_unavailable_reason(config)
+    } else if requested.eq_ignore_ascii_case("tinyasr") && engine == "tinyasr" {
+        "tinyasr: configured and available"
+    } else if requested.eq_ignore_ascii_case("tinyasr") {
+        tinyasr_unavailable_reason(config)
     } else if engine == "whisper" {
         "whisper: configured engine unavailable"
     } else {
@@ -1453,6 +1570,7 @@ impl ChunkLines {
         self.stats.prompt_echo_dropped += other.prompt_echo_dropped;
         self.stats.sherpa_fell_back_to_whisper |= other.sherpa_fell_back_to_whisper;
         self.stats.transcribe_fell_back_to_whisper |= other.transcribe_fell_back_to_whisper;
+        self.stats.tinyasr_fell_back_to_whisper |= other.tinyasr_fell_back_to_whisper;
         self.stats.engine_provenance = merge_engine_provenance(
             self.stats.engine_provenance.take(),
             other.engine_provenance.clone(),
@@ -1659,7 +1777,9 @@ pub(crate) fn should_bypass_meeting_chunk_rotation(
     // meeting chunks (preserving quiet speakers and silence short-circuit)
     // instead of bypassing VAD completely (Astra P1 #9).
     #[cfg(feature = "whisper")]
-    if effective == "transcribe" && resolve_vad_model_path(config).is_some() {
+    if (effective == "transcribe" || effective == "tinyasr")
+        && resolve_vad_model_path(config).is_some()
+    {
         return false;
     }
     !private_audio_available
@@ -1671,7 +1791,7 @@ pub(crate) fn should_bypass_meeting_chunk_rotation(
 /// (safely inside the 60 s plugin ceiling), and other engines keep one call
 /// per chunk (0).
 pub(crate) fn meeting_group_target(config: &Config) -> usize {
-    if effective_batch_engine(config) == "transcribe" {
+    if matches!(effective_batch_engine(config), "transcribe" | "tinyasr") {
         return 16_000 * 55;
     }
     match chunk_transcription_strategy(config) {
@@ -2264,6 +2384,51 @@ pub fn transcribe_unavailable_reason(config: &Config) -> &'static str {
     }
 }
 
+/// Whether `engine = "tinyasr"` is compiled in, its supervised worker binary
+/// exists, its configured pack is in the catalog, fits the configured language,
+/// and is completely installed on disk. Never spawns a worker.
+pub fn tinyasr_selectable(config: &Config) -> bool {
+    if !cfg!(feature = "engine-tinyasr") || !tinyasr_worker_present() {
+        return false;
+    }
+    let Some(pack) = crate::tinyasr_engine::configured_pack(config) else {
+        return false;
+    };
+    if !crate::tinyasr_engine::pack_fits_language(pack, config.transcription.language.as_deref()) {
+        return false;
+    }
+    crate::tinyasr_engine::pack_installed_fast(config, pack)
+}
+
+/// Whether a trusted `minutes-tinyasr-worker` executable is present on disk.
+pub fn tinyasr_worker_present() -> bool {
+    crate::tinyasr_engine::worker_available()
+}
+
+/// Stable user-facing reason why `engine = "tinyasr"` is unavailable.
+pub fn tinyasr_unavailable_reason(config: &Config) -> &'static str {
+    if !cfg!(feature = "engine-tinyasr") {
+        "whisper: configured tinyasr engine not compiled"
+    } else if !tinyasr_worker_present() {
+        "whisper: configured tinyasr worker binary missing"
+    } else if crate::tinyasr_engine::configured_pack(config).is_none() {
+        "whisper: configured tinyasr pack not in verified catalog"
+    } else if let Some(pack) = crate::tinyasr_engine::configured_pack(config) {
+        if !crate::tinyasr_engine::pack_fits_language(
+            pack,
+            config.transcription.language.as_deref(),
+        ) {
+            "whisper: configured language unsupported by tinyasr pack"
+        } else if !crate::tinyasr_engine::pack_installed_fast(config, pack) {
+            "whisper: configured tinyasr pack missing: run `minutes setup --tinyasr`"
+        } else {
+            "whisper: configured tinyasr worker failed"
+        }
+    } else {
+        "whisper: configured tinyasr engine unavailable"
+    }
+}
+
 /// Whether sherpa can actually run: compiled in, model installed, plugin
 /// loadable.
 ///
@@ -2640,10 +2805,197 @@ impl BatchTranscriptionSession<'_> {
             })
         }
     }
+
+    #[cfg(feature = "engine-tinyasr")]
+    fn transcribe_with_tinyasr(
+        &mut self,
+        audio_path: &Path,
+        hints: &DecodeHints,
+    ) -> Result<TranscribeResult, TranscribeError> {
+        const CHUNK_SAMPLES: usize = 16_000 * 60;
+        const WORKER_CHUNK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+        let config = self.config;
+        let pack = crate::tinyasr_engine::configured_pack(config).ok_or_else(|| {
+            TranscribeError::TranscriptionFailed(
+                "configured tinyasr_pack is not in the verified catalog".into(),
+            )
+        })?;
+        if !crate::tinyasr_engine::pack_fits_language(
+            pack,
+            config.transcription.language.as_deref(),
+        ) {
+            return Err(TranscribeError::TranscriptionFailed(format!(
+                "configured language '{}' is not supported by tinyasr pack '{}'",
+                config.transcription.language.as_deref().unwrap_or("auto"),
+                pack.id
+            )));
+        }
+
+        let restricted_audio = crate::sensitive::is_active() || hints.restricted_audio_authority();
+        #[cfg(target_os = "linux")]
+        if restricted_audio {
+            return Err(TranscribeError::TranscriptionFailed(
+                "authorized private audio cannot cross a Linux child-process boundary".into(),
+            ));
+        }
+        let _ = restricted_audio;
+
+        let samples =
+            load_audio_samples_with_format(audio_path, hints.audio_format_extension(), config)?;
+        if samples.is_empty() {
+            return Err(TranscribeError::EmptyAudio);
+        }
+        let samples = preprocess_samples_for_transcription(
+            &samples,
+            config,
+            hints.purpose(),
+            &mut self.front_end,
+        );
+        let audio_duration_secs = samples.len() as f64 / 16_000.0;
+
+        if self.tinyasr.is_none() {
+            let worker_bin = crate::tinyasr_engine::resolve_worker_binary().ok_or_else(|| {
+                TranscribeError::TranscriptionFailed(
+                    "trusted minutes-tinyasr-worker executable not found".into(),
+                )
+            })?;
+            let worker = crate::tinyasr_worker::SupervisedTinyAsrWorker::spawn(&worker_bin)
+                .map_err(|e| TranscribeError::TranscriptionFailed(e.to_string()))?;
+            self.tinyasr = Some(ActiveTinyAsrWorker { worker, pack });
+        }
+
+        let active = self.tinyasr.as_mut().expect("tinyasr worker initialized");
+        let model_path = crate::tinyasr_engine::pack_weights_path(config, active.pack);
+        let vad_path = crate::tinyasr_engine::shared_vad_path(config);
+        let lid_path = crate::tinyasr_engine::shared_lid_path(config);
+        let pack_languages: Vec<String> = active
+            .pack
+            .languages
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let hotwords = hints.combined_phrases(24);
+        let threads = config
+            .transcription
+            .whisper_threads
+            .map(|t| t.clamp(1, 16) as usize);
+
+        let params = crate::tinyasr_worker::TinyAsrTranscribeParams {
+            model_path,
+            vad_path,
+            lid_path: lid_path.is_file().then_some(lid_path),
+            pack_languages,
+            language: config.transcription.language.clone(),
+            hotwords,
+            threads,
+        };
+
+        let mut seg_data: Vec<SherpaSegData> = Vec::new();
+        let mut detected_language: Option<String> = None;
+        let mut all_no_speech = true;
+
+        let mut offset = 0usize;
+        while offset < samples.len() {
+            let end = (offset + CHUNK_SAMPLES).min(samples.len());
+            let chunk = &samples[offset..end];
+            let chunk_offset_secs = offset as f64 / 16_000.0;
+
+            let resp = active
+                .worker
+                .transcribe_pcm(chunk, &params, WORKER_CHUNK_DEADLINE)
+                .map_err(|e| TranscribeError::TranscriptionFailed(e.to_string()))?;
+
+            if !resp.no_speech_by_lid {
+                all_no_speech = false;
+            }
+            if detected_language.is_none() {
+                detected_language = resp.detected_language.clone();
+            }
+
+            for seg in crate::tinyasr_engine::group_words_into_segments(&resp.words) {
+                let clean_text = seg.text.trim();
+                if clean_text.is_empty() {
+                    continue;
+                }
+                let start_secs = chunk_offset_secs + seg.start_secs;
+                let end_secs = chunk_offset_secs + seg.end_secs;
+                let secs_int = start_secs.max(0.0).floor() as u64;
+                let line = format!("[{}:{:02}] {}", secs_int / 60, secs_int % 60, clean_text);
+                let words: Vec<crate::word_timing::WordTiming> = seg
+                    .words
+                    .into_iter()
+                    .filter(|w| !w.text.trim().is_empty())
+                    .map(|w| crate::word_timing::WordTiming {
+                        text: w.text,
+                        start: chunk_offset_secs + w.start as f64,
+                        end: chunk_offset_secs + w.end as f64,
+                    })
+                    .collect();
+                seg_data.push((line, start_secs, end_secs, clean_text.to_string(), words));
+            }
+
+            offset = end;
+        }
+
+        let lines: Vec<String> = seg_data.iter().map(|(l, ..)| l.clone()).collect();
+        let raw_segments = lines.len();
+        let cleanup = run_transcript_cleanup_pipeline(lines.clone());
+        let transcript = cleanup.lines.join("\n");
+        let transcript = if transcript.is_empty() {
+            transcript
+        } else {
+            format!("{transcript}\n")
+        };
+        let word_count = transcript.split_whitespace().count();
+        if word_count < config.transcription.min_words {
+            return Err(TranscribeError::EmptyTranscript(
+                config.transcription.min_words,
+            ));
+        }
+
+        let stats = FilterStats {
+            audio_duration_secs,
+            samples_after_silence_strip: samples.len(),
+            raw_segments,
+            after_no_speech_filter: raw_segments,
+            after_dedup: cleanup.after(TranscriptCleanupStage::DedupSegments),
+            after_interleaved: cleanup.after(TranscriptCleanupStage::DedupInterleaved),
+            after_script_filter: cleanup.after(TranscriptCleanupStage::StripForeignScript),
+            after_noise_markers: cleanup.after(TranscriptCleanupStage::CollapseNoiseMarkers),
+            after_trailing_trim: cleanup.after(TranscriptCleanupStage::TrimTrailingNoise),
+            final_words: word_count,
+            silero_found_no_speech: all_no_speech,
+            engine_provenance: Some(EngineProvenance {
+                requested_engine: config.transcription.engine.clone(),
+                actual_engine: "tinyasr".to_string(),
+                model_id: Some(active.pack.id.to_string()),
+                model_sha256: Some(active.pack.gz_sha256.to_string()),
+                backend_used: Some("cpu".to_string()),
+                plugin_version: Some(active.worker.worker_version.clone()),
+                fallback_reason: None,
+                components: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let transcript_segments = correlate_sherpa_segments(&cleanup.lines, &lines, &seg_data);
+        Ok(TranscribeResult {
+            text: transcript,
+            stats,
+            segments: transcript_segments,
+            acoustic_confidence: Vec::new(),
+            detected_language,
+        })
+    }
 }
 
-/// One sherpa or transcribe.cpp segment before cleanup: `(line, start_secs, end_secs, text, words)`.
-#[cfg(any(feature = "engine-sherpa", feature = "engine-transcribe", test))]
+/// One sherpa, transcribe.cpp, or TinyASR segment before cleanup: `(line, start_secs, end_secs, text, words)`.
+#[cfg(any(
+    feature = "engine-sherpa",
+    feature = "engine-transcribe",
+    feature = "engine-tinyasr",
+    test
+))]
 type SherpaSegData = (
     String,
     f64,
@@ -2660,7 +3012,12 @@ type SherpaSegData = (
 /// when available). Cleanup also adds annotation lines and changes lines. Such
 /// a line matches no raw line. It gets no segment, and the search for the next
 /// line continues from the same place, so the lines after it keep their timing.
-#[cfg(any(feature = "engine-sherpa", feature = "engine-transcribe", test))]
+#[cfg(any(
+    feature = "engine-sherpa",
+    feature = "engine-transcribe",
+    feature = "engine-tinyasr",
+    test
+))]
 fn correlate_sherpa_segments(
     cleanup_lines: &[String],
     all_lines: &[String],
@@ -2881,7 +3238,7 @@ pub(crate) fn plan_meeting_decode_chunks(
 
     #[cfg(feature = "whisper")]
     if chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::SharedWhisperContext
-        || effective_batch_engine(config) == "transcribe"
+        || matches!(effective_batch_engine(config), "transcribe" | "tinyasr")
     {
         if let Some(vad_path) = resolve_vad_model_path(config) {
             match detect_silero_meeting_chunks(&vad_path, samples) {
@@ -7468,6 +7825,22 @@ mod tests {
     }
 
     #[test]
+    fn tinyasr_resolution_reports_unavailable_reason_and_falls_back_to_whisper() {
+        let mut config = Config::default();
+        let temp = tempfile::tempdir().unwrap();
+        config.transcription.engine = "tinyasr".into();
+        config.transcription.model_path = temp.path().to_path_buf();
+        config.transcription.tinyasr_pack = "en-es-it-pt".into();
+        let res = transcription_engine_resolution(&config);
+        assert_eq!(res.engine, "whisper");
+        assert!(
+            res.reason.contains("tinyasr"),
+            "unexpected resolution reason: {}",
+            res.reason
+        );
+    }
+
+    #[test]
     fn dedup_collapses_exact_repetition() {
         let lines = vec![
             "[0:00] Hello world".into(),
@@ -8233,6 +8606,7 @@ Hello there.
             cross_source_echo_suppressed: 0,
             sherpa_fell_back_to_whisper: false,
             transcribe_fell_back_to_whisper: false,
+            tinyasr_fell_back_to_whisper: false,
             engine_provenance: None,
             silero_found_no_speech: false,
             prompt_echo_dropped: 0,
@@ -8273,6 +8647,7 @@ Hello there.
             cross_source_echo_suppressed: 0,
             sherpa_fell_back_to_whisper: false,
             transcribe_fell_back_to_whisper: false,
+            tinyasr_fell_back_to_whisper: false,
             engine_provenance: None,
             silero_found_no_speech: false,
             prompt_echo_dropped: 0,

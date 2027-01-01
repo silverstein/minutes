@@ -881,7 +881,7 @@ enum Commands {
         model: Option<String>,
 
         /// Install --model without changing any saved model or engine selection
-        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "transcribe", "transcribe_dictation", "demo"])]
+        #[arg(long, requires = "model", conflicts_with_all = ["vad", "list", "diarization", "enhance", "parakeet", "sherpa", "sherpa_model", "transcribe", "transcribe_dictation", "tinyasr", "tinyasr_pack", "demo"])]
         download_only: bool,
 
         /// Download only the Silero VAD model(s) into the configured model directory; takes precedence over --model
@@ -913,16 +913,24 @@ enum Commands {
         sherpa: bool,
 
         /// Download and select a verified model for the sherpa engine (~672 MB)
-        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "transcribe", "transcribe_dictation", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        #[arg(long, value_parser = ["orukeet"], conflicts_with_all = ["sherpa", "transcribe", "transcribe_dictation", "tinyasr", "tinyasr_pack", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         sherpa_model: Option<String>,
 
         /// Download the verified Parakeet v3 Q8_0 GGUF model for `engine = "transcribe"` (~740 MB, CC BY 4.0)
-        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe_dictation", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe_dictation", "tinyasr", "tinyasr_pack", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         transcribe: bool,
 
         /// Download the verified Parakeet Unified EN Q8_0 GGUF model for opt-in streaming dictation (~697 MiB, NVIDIA Open Model License)
-        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe", "tinyasr", "tinyasr_pack", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
         transcribe_dictation: bool,
+
+        /// Download a verified TinyASR multilingual pack for opt-in `engine = "tinyasr"` (~31-38 MiB, Apache-2.0)
+        #[arg(long, conflicts_with_all = ["sherpa", "sherpa_model", "transcribe", "transcribe_dictation", "parakeet", "model", "vad", "list", "diarization", "enhance", "demo"])]
+        tinyasr: bool,
+
+        /// Curated TinyASR pack ID to install with `--tinyasr` (default: en-es-it-pt)
+        #[arg(long, requires = "tinyasr")]
+        tinyasr_pack: Option<String>,
 
         /// Install the bundled 5-meeting fixture corpus for demoing search, graph, and MCP flows
         #[arg(long)]
@@ -2676,6 +2684,8 @@ fn main() -> Result<()> {
             sherpa_model,
             transcribe,
             transcribe_dictation,
+            tinyasr,
+            tinyasr_pack,
             demo,
         } => {
             if vad {
@@ -2688,6 +2698,8 @@ fn main() -> Result<()> {
                 cmd_setup_transcribe(&config)
             } else if transcribe_dictation {
                 cmd_setup_transcribe_dictation(&config)
+            } else if tinyasr {
+                cmd_setup_tinyasr(&config, tinyasr_pack.as_deref())
             } else if sherpa_model.is_some() {
                 cmd_setup_orukeet(&config)
             } else if sherpa {
@@ -9170,6 +9182,19 @@ fn cmd_setup(model: &str, list: bool, diarization: bool, select_model: bool) -> 
             );
         }
         eprintln!();
+        eprintln!("TinyASR engine (opt-in instant multilingual tier, --tinyasr):");
+        eprintln!(
+            "  13 curated packs (~31-38 MiB each, Apache-2.0, CPU): {}",
+            minutes_core::tinyasr_engine::PACK_CATALOG
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        eprintln!(
+            "  Install with: `minutes setup --tinyasr --tinyasr-pack en-es-it-pt` (requires `--features engine-tinyasr` + `minutes-tinyasr-worker`)"
+        );
+        eprintln!();
         eprintln!("Parakeet.cpp (currently unavailable in Minutes):");
         eprintln!("  --parakeet is retained for CLI compatibility but installs nothing until");
         eprintln!("  the subprocess supports Minutes' sealed private-audio transport.");
@@ -9967,6 +9992,89 @@ fn cmd_setup_sherpa(config: &Config, select_sherpa: bool) -> Result<()> {
             "Note: the sherpa plugin library is not installed, so transcription falls back to \
              whisper until it is. Install `minutes-macos-arm64-sherpa-shared.tar.gz` or the signed \
              desktop app, or build `crates/sherpa-plugin`."
+        );
+    }
+    Ok(())
+}
+
+/// Update ONLY meeting transcription settings for `engine = "tinyasr"`.
+/// Never mutates `dictation.*` so streaming dictation stays isolated (RFC 0012).
+fn apply_tinyasr_setup(cfg: &mut Config, pack_id: &str) {
+    cfg.transcription.engine = "tinyasr".to_string();
+    cfg.transcription.tinyasr_pack = pack_id.to_string();
+}
+
+fn cmd_setup_tinyasr(config: &Config, pack_id: Option<&str>) -> Result<()> {
+    if !cfg!(feature = "engine-tinyasr") {
+        anyhow::bail!(
+            "This build of Minutes was compiled without `engine-tinyasr`, so it cannot run \
+             TinyASR multilingual packs. Nothing was downloaded and your config was not changed.\n\n\
+             Build with `--features engine-tinyasr` and build/install `minutes-tinyasr-worker`."
+        );
+    }
+
+    let requested = pack_id.unwrap_or(&config.transcription.tinyasr_pack);
+    let pack = minutes_core::tinyasr_engine::find_pack(requested).ok_or_else(|| {
+        let valid = minutes_core::tinyasr_engine::PACK_CATALOG
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::anyhow!("unknown TinyASR pack '{requested}'. Available packs: {valid}")
+    })?;
+
+    let dir = minutes_core::tinyasr_engine::pack_generation_dir(config, pack);
+    eprintln!(
+        "Installing {} ({}, ~{} MiB compressed)",
+        pack.display_name,
+        minutes_core::tinyasr_engine::TINYASR_LICENSE_ID,
+        pack.gz_bytes / (1024 * 1024)
+    );
+    eprintln!("  Languages: {}", pack.languages.join(", "));
+    eprintln!("  Dir: {}", dir.display());
+    let paths = minutes_core::tinyasr_engine::install_pack(config, pack)
+        .map_err(|e| anyhow::anyhow!("tinyasr pack install failed: {e}"))?;
+    eprintln!(
+        "\nVerified TinyASR pack ready at {}",
+        paths.model_path.display()
+    );
+    eprintln!("  Shared VAD: {}", paths.vad_path.display());
+    eprintln!("  Shared LID: {}", paths.lid_path.display());
+
+    if minutes_core::tinyasr_engine::worker_available() {
+        let mut cfg = Config::load();
+        apply_tinyasr_setup(&mut cfg, pack.id);
+        match cfg.save() {
+            Ok(()) => eprintln!(
+                "Set transcription.engine = \"tinyasr\" and transcription.tinyasr_pack = \"{}\" in {} (dictation settings unchanged).",
+                pack.id,
+                Config::config_path().display()
+            ),
+            Err(e) => eprintln!(
+                "(could not write config: {e}). Set transcription.engine = \"tinyasr\" and transcription.tinyasr_pack = \"{}\" manually in {}",
+                pack.id,
+                Config::config_path().display()
+            ),
+        }
+    } else {
+        eprintln!(
+            "Note: the supervised worker binary ({}) is not installed beside this binary yet, so \
+             your active engine in {} was left unchanged.\n\
+             Build `cargo build --release --manifest-path crates/tinyasr-worker/Cargo.toml` and \
+             place `{}` beside `minutes` (or set `{}`), then re-run `minutes setup --tinyasr --tinyasr-pack {}`.",
+            minutes_core::tinyasr_engine::worker_file_name(),
+            Config::config_path().display(),
+            minutes_core::tinyasr_engine::worker_file_name(),
+            minutes_core::tinyasr_engine::WORKER_BIN_ENV,
+            pack.id,
+        );
+    }
+
+    if !minutes_core::transcribe::whisper_model_installed(config) {
+        eprintln!(
+            "Note: Whisper fallback model '{}' is not installed yet. Run `minutes setup` so \
+             Whisper fallback is ready if TinyASR cannot decode a clip.",
+            config.transcription.model
         );
     }
     Ok(())
@@ -11210,6 +11318,24 @@ mod tests {
         assert_eq!(
             cfg.transcription.transcribe_model,
             "parakeet-tdt-0.6b-v3-q8_0"
+        );
+    }
+
+    #[test]
+    fn tinyasr_setup_preserves_dictation_settings() {
+        let mut cfg = Config::default();
+        cfg.transcription.engine = "whisper".to_string();
+        cfg.dictation.backend = "transcribe".to_string();
+        cfg.dictation.transcribe_model = "parakeet-unified-en-0.6b-q8_0".to_string();
+
+        apply_tinyasr_setup(&mut cfg, "ja");
+
+        assert_eq!(cfg.transcription.engine, "tinyasr");
+        assert_eq!(cfg.transcription.tinyasr_pack, "ja");
+        assert_eq!(cfg.dictation.backend, "transcribe");
+        assert_eq!(
+            cfg.dictation.transcribe_model,
+            "parakeet-unified-en-0.6b-q8_0"
         );
     }
 

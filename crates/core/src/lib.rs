@@ -235,6 +235,12 @@ pub mod transcribe_engine;
 pub mod transcribe_plugin;
 /// Supervised child-process execution boundary for `engine = "transcribe"` (RFC 0010).
 pub mod transcribe_worker;
+// Always compiled: curated multilingual pack catalog, immutable content-addressed
+// storage, and SHA-256 verification for `engine = "tinyasr"` (RFC 0012).
+pub mod tinyasr_engine;
+/// Supervised child-process client for the pure-Rust TinyASR worker (RFC 0012).
+#[cfg(feature = "engine-tinyasr")]
+pub mod tinyasr_worker;
 // Always compiled: the path/resolution helpers are pure std/Config so `setup`
 // can install models without the engine. Only `transcribe_samples` is gated.
 pub mod sherpa_engine;

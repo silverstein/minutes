@@ -37,6 +37,8 @@ engine-sherpa = ["minutes-core/engine-sherpa"]
 # Explicitly enables CLI's local `whisper` feature alongside core's fallback
 # because downstream core features do not activate CLI's own cfg(feature = "whisper").
 engine-transcribe = ["minutes-core/engine-transcribe", "whisper"]
+# Opt-in pure-Rust TinyASR speech engine (RFC 0012, off by default).
+engine-tinyasr = ["minutes-core/engine-tinyasr", "whisper"]
 pocketstation-capture = ["minutes-core/pocketstation-capture"]
 # Streaming Silero VAD via ort. Pulls minutes-core's vad-ort. Also
 # wires the setup-time download for silero-vad-v6.2.0.onnx.

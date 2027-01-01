@@ -711,6 +711,13 @@ fn assemble_source(
             out.segments.extend(span.segments.iter().cloned());
             out.stats.sherpa_fell_back_to_whisper |= span.sherpa_fell_back_to_whisper;
             out.stats.transcribe_fell_back_to_whisper |= span.transcribe_fell_back_to_whisper;
+            if span.engine_provenance.as_ref().is_some_and(|p| {
+                p.requested_engine.eq_ignore_ascii_case("tinyasr")
+                    && p.actual_engine.eq_ignore_ascii_case("whisper")
+                    && p.fallback_reason.is_some()
+            }) {
+                out.stats.tinyasr_fell_back_to_whisper = true;
+            }
             out.stats.engine_provenance = transcribe::merge_engine_provenance(
                 out.stats.engine_provenance.take(),
                 span.engine_provenance.clone(),
@@ -832,6 +839,11 @@ fn fingerprint_with_strategy(config: &Config, hints: &DecodeHints, strategy: &st
     if engine == "transcribe" {
         if let Some(model) = crate::transcribe_engine::configured_catalog_model(config) {
             hasher.update(model.weights.sha256.as_bytes());
+            hasher.update([0]);
+        }
+    } else if engine == "tinyasr" {
+        if let Some(pack) = crate::tinyasr_engine::configured_pack(config) {
+            hasher.update(pack.gz_sha256.as_bytes());
             hasher.update([0]);
         }
     }

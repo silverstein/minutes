@@ -284,6 +284,13 @@ jobs:
           cargo check -p minutes-core --no-default-features --features vad-ort,engine-transcribe
           cargo check -p minutes-core --no-default-features --features engine-sherpa,engine-transcribe
 
+      - name: TinyASR feature coexists with every engine feature (RFC 0012)
+        run: |
+          cargo check -p minutes-core --no-default-features --features engine-tinyasr
+          cargo check -p minutes-core --no-default-features --features diarize,engine-tinyasr
+          cargo check -p minutes-core --no-default-features --features vad-ort,engine-tinyasr
+          cargo check -p minutes-core --no-default-features --features engine-sherpa,engine-transcribe,engine-tinyasr
+
       - name: The host image must not link transcribe-cpp directly (RFC 0010)
         shell: bash
         run: |

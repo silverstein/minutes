@@ -22,7 +22,7 @@
     "optional-engines": {
       "workflow": ".github/workflows/ci.yml",
       "job": "test",
-      "features": ["streaming-diarize", "vad-ort", "engine-sherpa", "engine-transcribe"],
+      "features": ["streaming-diarize", "vad-ort", "engine-sherpa", "engine-transcribe", "engine-tinyasr"],
       "selection": "feature-modules",
       "platforms": ["linux", "macos", "windows"]
     },

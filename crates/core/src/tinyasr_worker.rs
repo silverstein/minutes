@@ -338,3 +338,60 @@ impl Drop for SupervisedTinyAsrWorker {
         self.shutdown_inner();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_wav_writes_valid_16k_mono_pcm_and_cleans_up_on_drop() {
+        let samples = vec![0.0f32, 0.25, -0.5, 1.0, -1.0];
+        let path = {
+            let guard = write_temp_wav_16k_i16(&samples).unwrap();
+            let p = guard.path.clone();
+            let mut reader = hound::WavReader::open(&p).unwrap();
+            let spec = reader.spec();
+            assert_eq!(spec.sample_rate, 16_000);
+            assert_eq!(spec.channels, 1);
+            assert_eq!(spec.bits_per_sample, 16);
+            assert_eq!(reader.samples::<i16>().count(), samples.len());
+            p
+        };
+        assert!(!path.exists(), "temp wav should be removed on drop");
+    }
+
+    #[test]
+    fn worker_request_serializes_expected_op_tags() {
+        let health = serde_json::to_value(WorkerRequest::Health).unwrap();
+        assert_eq!(health["op"], "health");
+
+        let tr = serde_json::to_value(WorkerRequest::Transcribe {
+            wav_path: "/tmp/a.wav",
+            model_path: "/tmp/m.tzf",
+            vad_path: "/tmp/v.onnx",
+            lid_path: None,
+            pack_languages: &["en".to_string()],
+            language: Some("en"),
+            hotwords: &["Minutes".to_string()],
+            threads: Some(4),
+        })
+        .unwrap();
+        assert_eq!(tr["op"], "transcribe");
+        assert!(tr.get("lid_path").is_none());
+        assert_eq!(tr["threads"], 4);
+    }
+
+    #[test]
+    fn spawn_missing_binary_returns_error() {
+        let err = match SupervisedTinyAsrWorker::spawn(Path::new(
+            "/nonexistent/minutes-tinyasr-worker-test-missing",
+        )) {
+            Ok(_) => panic!("expected spawn error for missing worker binary"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("failed spawning TinyASR worker"),
+            "unexpected error: {err}"
+        );
+    }
+}

@@ -6,6 +6,7 @@
 
 mod battle_card;
 mod clock;
+mod cloud_provider;
 mod control;
 pub mod eval;
 mod latency;
@@ -24,6 +25,7 @@ mod window_contract;
 pub use crate::ollama::CancelToken;
 pub use battle_card::{BattleCard, BattleCardError, GroundingSource, RepositoryGrounding};
 pub use clock::{CopilotClock, SystemCopilotClock};
+pub use cloud_provider::CloudCopilotModel;
 pub use control::{
     clear_session_controls, copilot_feedback_path, copilot_pause_path, copilot_pid_path,
     copilot_status_path, copilot_stop_path, create_session_guard, read_session_status,
@@ -36,8 +38,8 @@ pub use mode::{MeetingMode, MeetingModePolicy, OpportunityKind};
 pub use ollama_provider::OllamaCopilotModel;
 pub use policy::{CopilotFeedback, NudgePolicy, PolicySnapshot};
 pub use provider::{
-    AppleFoundationCopilotModel, CloudCopilotModel, CopilotModel, ModelError, ModelErrorKind,
-    ModelEventSink, ModelHealth, ModelHealthStatus, ModelPrivacyClass, ModelStreamEvent,
+    AppleFoundationCopilotModel, CopilotModel, ModelError, ModelErrorKind, ModelEventSink,
+    ModelHealth, ModelHealthStatus, ModelPrivacyClass, ModelStreamEvent,
 };
 pub use relay::{
     capture_relay_discovery_path, current_capture_owner_pid, plan_capture_attachment,

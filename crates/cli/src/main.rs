@@ -17173,8 +17173,8 @@ fn cmd_copilot_start(
         Arc::new(minutes_core::copilot::AppleFoundationCopilotModel::new(
             "apple-foundation-model",
         )),
-        Arc::new(minutes_core::copilot::CloudCopilotModel::new(
-            config.copilot.fast_model.clone(),
+        Arc::new(minutes_core::copilot::CloudCopilotModel::from_config(
+            &config.copilot,
         )),
     ];
     let requested_provider = match config.copilot.resolved_fast_provider() {
@@ -17218,6 +17218,12 @@ fn cmd_copilot_start(
             return Ok(());
         }
     };
+    if model.privacy_class() == minutes_core::copilot::ModelPrivacyClass::Cloud {
+        eprintln!(
+            "Coach is using the online model {}: short transcript excerpts from this meeting are sent to it. Make sure everyone on the call has agreed to this.",
+            model.model_name()
+        );
+    }
 
     let session_guard = minutes_core::copilot::create_session_guard().map_err(|error| {
         tracing::debug!(%error, "Coach session lock failed");
@@ -18820,7 +18826,7 @@ fn finish_copilot_setup(config: &minutes_core::config::CopilotConfig) -> Result<
             OLLAMA_SETUP_PREWARM_TIMEOUT,
         )),
         Arc::new(AppleFoundationCopilotModel::new("apple-foundation-model")),
-        Arc::new(CloudCopilotModel::new(config.fast_model.clone())),
+        Arc::new(CloudCopilotModel::from_config(config)),
     ];
     let requested_provider = match config.resolved_fast_provider() {
         "auto-local" => None,
